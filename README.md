@@ -115,7 +115,7 @@ tab or its row in the list, puts the cursor in its message box. Replies render a
 markdown with coloured code, a run of tool calls folds to one line, a thought folds to a line that
 says what it is about, an edit shows as a diff, and
 permission requests, questions and plans appear as cards with buttons (a plan is approved into the
-mode you pick; a permission can be allowed for the rest of the session when Claude offers that). Enter sends, Shift+Enter adds a line, Esc or **Stop** interrupts, and Up on the first line brings back earlier messages (Down goes forward again). Typing `/` lists the
+mode you pick; a permission can be allowed for the rest of the session when Claude offers that). Enter sends, Shift+Enter adds a line, Esc or **Stop** interrupts, and Up on the top row of the box brings back earlier messages (Down on the bottom row goes forward again; anywhere else they move the cursor, a wrapped line included). Typing `/` lists the
 session's commands (arrows to move, Tab to complete, Enter to run); the model, effort and permission
 mode under the message box change the running session; a pasted image is attached and sent with
 the message. Typing `/resume` lists the other conversations in the session's folder, whether a chat or a

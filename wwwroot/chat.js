@@ -1965,17 +1965,40 @@
       paintStatus();
       return true;
     }
-    // Up on the first line of the box brings back the message before; Down on its last line, the one after.
+    // How far down the box a place in its text is drawn. A long line wraps into rows with no line break in them, so
+    // the rows are measured: the text up to that place is laid out at the box's width, and a mark after it read.
+    // Only Up and Down ask, so this layout is one a key at most.
+    let rowRuler = null;
+    function rowTop(at) {
+      if (!rowRuler) {
+        rowRuler = document.createElement('div');
+        rowRuler.setAttribute('aria-hidden', 'true');
+        rowRuler.style.cssText = 'position: absolute; top: 0; left: 0; visibility: hidden; pointer-events: none;';
+        el.appendChild(rowRuler);
+      }
+      const look = getComputedStyle(input);
+      for (const name of ['fontFamily', 'fontSize', 'fontWeight', 'fontStyle', 'letterSpacing', 'wordSpacing', 'lineHeight', 'textTransform', 'tabSize', 'wordBreak', 'overflowWrap'])
+        rowRuler.style[name] = look[name];
+      rowRuler.style.whiteSpace = 'pre-wrap';
+      rowRuler.style.width = `${input.clientWidth - parseFloat(look.paddingLeft) - parseFloat(look.paddingRight)}px`;
+      rowRuler.textContent = input.value.slice(0, at);
+      const mark = document.createElement('span');
+      mark.textContent = '​';
+      rowRuler.appendChild(mark);
+      return mark.offsetTop;
+    }
+    // Up on the top row of the box brings back the message before; Down on its bottom row, the one after. A row is
+    // what the box shows, not what is between line breaks: Up anywhere lower moves the cursor up, as in any box.
     function recallKey(ev) {
       if ((ev.key !== 'ArrowUp' && ev.key !== 'ArrowDown') || ev.shiftKey || ev.altKey || ev.ctrlKey || ev.metaKey || ev.isComposing) return false;
       const start = input.selectionStart, end = input.selectionEnd;
       if (start !== end) return false;
       if (ev.key === 'ArrowUp') {
-        if (input.value.slice(0, start).includes('\n')) return false;
+        if (input.value.slice(0, start).includes('\n') || rowTop(start) !== rowTop(0)) return false;
         seedRecall();
         if (!showRecalled(recall.older(input.value))) return false;
       } else {
-        if (input.value.slice(end).includes('\n')) return false;
+        if (input.value.slice(end).includes('\n') || rowTop(end) !== rowTop(input.value.length)) return false;
         if (!showRecalled(recall.newer())) return false;
       }
       ev.preventDefault();

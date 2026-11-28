@@ -1644,3 +1644,13 @@ test('a pane behind another tab is moved out of sight, never hidden with visibil
   const chat = fs.readFileSync(path.join(__dirname, '../../wwwroot/chat.js'), 'utf8');
   assert.match(chat, /if \(onTimer && \(away\(\) \|\|/);
 });
+
+test('Up and Down recall only from the top and bottom rows the box shows, not only between line breaks', () => {
+  // A long line wraps into rows with no line break in them; Up on the second of those moves the cursor up. Checked in
+  // a real page by C:\Temp\chatlab\recall-check.mjs; this keeps the rule from going back to line breaks alone.
+  const fs = require('node:fs'), path = require('node:path');
+  const chat = fs.readFileSync(path.join(__dirname, '../../wwwroot/chat.js'), 'utf8');
+  const recallKey = chat.slice(chat.indexOf('function recallKey(ev)'), chat.indexOf('async function submit()'));
+  assert.match(recallKey, /ArrowUp'\) \{\s*if \(input\.value\.slice\(0, start\)\.includes\('\\n'\) \|\| rowTop\(start\) !== rowTop\(0\)\) return false;/);
+  assert.match(recallKey, /else \{\s*if \(input\.value\.slice\(end\)\.includes\('\\n'\) \|\| rowTop\(end\) !== rowTop\(input\.value\.length\)\) return false;/);
+});
