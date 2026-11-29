@@ -53,6 +53,8 @@ internal sealed class HostSpec
     public string ClaudeSessionsDir { get; set; } = "";
     /// <summary>The launcher names the model (a wrapper): none is added to the command that moves to another conversation.</summary>
     public bool ChatModelFixed { get; set; }
+    /// <summary>Where Antigravity keeps its conversations, when not in its usual folder (an isolated rig's); empty for the usual one.</summary>
+    public string AgyBrain { get; set; } = "";
 }
 
 /// <summary>
@@ -267,7 +269,7 @@ internal static class HostProgram
         if (chat) _pipe = new PipeChild(commandLine, spec.Cwd);
         int seedBytes = Math.Max(spec.RingBytes, 64 * 1024) / 2;
         if (chat && spec.Provider == "Codex") _agent = new CodexChat(spec.Cwd, spec.SessionId, spec.RestoreModel, spec.RestoreEffort, spec.RestoreMode, seedBytes);
-        else if (chat && AcpChat.Speaks(spec.Provider)) _agent = new AcpChat(spec.Provider, spec.Cwd, spec.SessionId, spec.RestoreModel, spec.RestoreEffort, spec.RestoreMode, seedBytes, new ChatNames(Path.GetDirectoryName(spec.HostsDir)!, spec.Provider), spec.Provider == "Agy" ? new AgyDisk() : null);
+        else if (chat && AcpChat.Speaks(spec.Provider)) _agent = new AcpChat(spec.Provider, spec.Cwd, spec.SessionId, spec.RestoreModel, spec.RestoreEffort, spec.RestoreMode, seedBytes, new ChatNames(Path.GetDirectoryName(spec.HostsDir)!, spec.Provider), spec.Provider == "Agy" ? new AgyDisk(spec.AgyBrain.Length > 0 ? spec.AgyBrain : null) : null);
         // A terminal only: a chat's CLI is the one on the pipes, whoever speaks its protocol.
         if (!chat)
         {
@@ -500,11 +502,11 @@ internal static class HostProgram
                     try { if (!_exited) Agent(c => c.Tick(_record, DateTime.UtcNow)); }
                     catch (Exception ex) { Log($"tick: {ex.Message}"); }
                 }, null, 1000, 1000);
-                // Antigravity says nothing of a subagent after starting it and writes its steps to disk: they are read
-                // there, on a thread of their own, and handed to the translator like anything else it is told.
+                // Antigravity says nothing of a subagent or a swarm after starting it and writes their steps to disk: they
+                // are read there, on a thread of their own, and handed to the translator like anything else it is told.
                 if (_agent is AcpChat acp && spec.Provider == "Agy")
                 {
-                    var watch = new AgyWatch(new AgyDisk());
+                    var watch = new AgyWatch(new AgyDisk(spec.AgyBrain.Length > 0 ? spec.AgyBrain : null));
                     _agentWatch = new System.Threading.Timer(_ =>
                     {
                         if (_exited || Interlocked.Exchange(ref _agentWatching, 1) == 1) return;
@@ -512,7 +514,7 @@ internal static class HostProgram
                         {
                             string session;
                             lock (_record) session = _record.SessionId;
-                            if (watch.Look(session) is { } news) Agent(_ => acp.Outside(news, _record, DateTime.UtcNow));
+                            if (watch.Look(session, DateTime.UtcNow) is { } news) Agent(_ => acp.Outside(news, _record, DateTime.UtcNow));
                         }
                         catch (Exception ex) { Log($"subagents: {ex.Message}"); }
                         finally { Volatile.Write(ref _agentWatching, 0); }

@@ -40,8 +40,8 @@ public class AgyDiskTests : IDisposable
     internal static string Calling(int index, string at, string name, params (string Arg, string Value)[] args) =>
         JsonSerializer.Serialize(new Dictionary<string, object?> { ["step_index"] = index, ["source"] = "MODEL", ["type"] = "PLANNER_RESPONSE", ["status"] = "DONE", ["created_at"] = at, ["model"] = "some-model", ["tool_calls"] = new[] { new { name, args = args.ToDictionary(a => a.Arg, a => a.Value) } } });
 
-    internal static string Outcome(int index, string at, string content) =>
-        JsonSerializer.Serialize(new { step_index = index, source = "MODEL", type = "GENERIC", status = "DONE", created_at = at, content });
+    internal static string Outcome(int index, string at, string content, string status = "DONE") =>
+        JsonSerializer.Serialize(new { step_index = index, source = "MODEL", type = "GENERIC", status, created_at = at, content });
 
     internal static string Notice(int index, string at, string content) =>
         JsonSerializer.Serialize(new { step_index = index, source = "SYSTEM", type = "SYSTEM_MESSAGE", status = "DONE", created_at = at, content });
@@ -218,5 +218,195 @@ public class AgyDiskTests : IDisposable
         Assert.Null(watch.Look(Talk));
         Assert.Null(watch.Look("not a conversation"));
         Assert.Null(watch.Look(""));
+    }
+
+    // ---- a swarm, in the shapes Antigravity 1.5.13 was seen to write them (made-up content) ----
+
+    const string Parser = "c1c1c1c1-0000-4000-8000-000000000001", Docs = "c2c2c2c2-0000-4000-8000-000000000002", Verifier = "c3c3c3c3-0000-4000-8000-000000000003";
+    static readonly DateTime S0 = new(2026, 3, 4, 10, 0, 0, DateTimeKind.Utc);
+
+    internal static Dictionary<string, object> Member(string conversation, string role = "worker", string wake = "working", bool killed = false, string desired = "RUNNING") => new()
+    {
+        ["conversation_id"] = conversation, ["role"] = role, ["desired_state"] = desired, ["desired_model"] = "some-model", ["applied_model"] = "some-model",
+        ["workspace_mode"] = "inherit", ["phase"] = "RUNNING", ["wake_mode"] = wake, ["wait_since"] = 0, ["last_read_seq"] = 0, ["last_nudged_seq"] = 0,
+        ["last_park_blocked_seq"] = 0, ["killed"] = killed, ["model"] = "some-model",
+    };
+
+    void Roster(string coordinator, string title, params (string Name, Dictionary<string, object> Member)[] members)
+    {
+        Directory.CreateDirectory(Kept(coordinator, "swarm"));
+        File.WriteAllText(Kept(coordinator, "swarm", "members.json"), JsonSerializer.Serialize(new { title, members = members.ToDictionary(m => m.Name, m => m.Member) }), new UTF8Encoding(false));
+    }
+
+    void Board(string coordinator, string text)
+    {
+        Directory.CreateDirectory(Kept(coordinator, "swarm"));
+        File.WriteAllText(Kept(coordinator, "swarm", "board.jsonl"), text, new UTF8Encoding(false));
+    }
+
+    internal static string Post(long seq, string agent, string text, string time) =>
+        JsonSerializer.Serialize(new { seq, agent, text, time, kind = "post", request_id = "00000000-0000-4000-8000-0000000000" + seq.ToString("00") });
+
+    static DateTime LocalBoardTime(int hour, int minute, int second) => new DateTime(2026, 3, 4, hour, minute, second, DateTimeKind.Local).ToUniversalTime();
+
+    void Coordinated(params (string Name, Dictionary<string, object> Member)[] workers)
+    {
+        Transcript(Talk, Asked(0, "2026-03-04T10:00:05Z", "start a swarm") + "\n");
+        Roster(Talk, "Made-up swarm", new[] { ("coordinator", Member(Talk, role: "coordinator", wake: "mentions")) }.Concat(workers).ToArray());
+    }
+
+    [Fact]
+    public void A_swarms_posts_are_told_of_once_each_in_order_from_the_first_look_and_one_half_written_waits()
+    {
+        Coordinated(("parser", Member(Parser)));
+        Board(Talk, Post(1, "coordinator", "**Brief**\nparse it", "2026-03-04 11:00:05") + "\n" + Post(2, "parser", "on it", "2026-03-04 11:01:00") + "\n");
+        var watch = new AgyWatch(new AgyDisk(_root));
+        // The first look at a conversation already says what is on its board: nothing there is anyone else's to tell.
+        var first = watch.Look(Talk, S0)!.Swarm!;
+        Assert.Equal(new[] { (1L, "coordinator", "**Brief**\nparse it"), (2L, "parser", "on it") }, first.Posts.Select(p => (p.Seq, p.Agent, p.Text)));
+        Assert.Equal(LocalBoardTime(11, 0, 5), first.Posts[0].At);
+        Assert.Equal(DateTimeKind.Utc, first.Posts[0].At!.Value.Kind);
+        Assert.Null(watch.Look(Talk, S0.AddSeconds(1)));
+
+        string third = Post(3, "coordinator", "@parser next", "2026-03-04 11:02:00");
+        File.AppendAllText(Kept(Talk, "swarm", "board.jsonl"), third[..20]);
+        Assert.Null(watch.Look(Talk, S0.AddSeconds(2)));
+        File.AppendAllText(Kept(Talk, "swarm", "board.jsonl"), third[20..] + "\n");
+        var next = watch.Look(Talk, S0.AddSeconds(3))!.Swarm!;
+        Assert.Equal(new[] { 3L }, next.Posts.Select(p => p.Seq));
+        Assert.Null(next.Members);
+
+        // A board written again, shorter than what was read of it, is read again from the start and tells nothing twice.
+        Board(Talk, Post(1, "coordinator", "x", "2026-03-04 11:00:05") + "\n" + Post(3, "coordinator", "y", "2026-03-04 11:02:00") + "\n");
+        Assert.Null(watch.Look(Talk, S0.AddSeconds(4)));
+        File.AppendAllText(Kept(Talk, "swarm", "board.jsonl"), Post(4, "parser", "z", "2026-03-04 11:03:00") + "\n");
+        Assert.Equal(new[] { 4L }, watch.Look(Talk, S0.AddSeconds(5))!.Swarm!.Posts.Select(p => p.Seq));
+        // Read whole, for a conversation reopened, it is every post.
+        Assert.Equal(new[] { 1L, 3L, 4L }, new AgyDisk(_root).Swarm(Talk)!.Posts.Select(p => p.Seq));
+    }
+
+    [Fact]
+    public void A_swarms_roster_leaves_the_coordinator_out_and_is_told_of_only_when_what_it_shows_changes()
+    {
+        Coordinated(("parser", Member(Parser)), ("docs", Member(Docs, wake: "mentions")), ("lead", Member(Verifier, role: "coordinator")));
+        Transcript(Parser, Notice(0, "2026-03-04T10:00:06Z", "your brief") + "\n");
+        var watch = new AgyWatch(new AgyDisk(_root));
+        var roster = watch.Look(Talk, S0)!.Swarm!;
+        Assert.Equal("Made-up swarm", roster.Title);
+        Assert.Empty(roster.Posts);
+        Assert.Equal(new[] { ("docs", "worker", "waiting", 0), ("parser", "worker", "working", 1) }, roster.Members!.Select(m => (m.Name, m.Role, m.State, m.Steps)));
+        Assert.Null(watch.Look(Talk, S0.AddSeconds(1)));
+
+        File.AppendAllText(Kept(Parser, "logs", "transcript.jsonl"), Planned(1, "2026-03-04T10:00:09Z", thinking: "**Reading the grammar**", calls: new[] { ("run_command", "toolSummary", "\"Print the grammar\"") }) + "\n");
+        var moved = watch.Look(Talk, S0.AddSeconds(2))!.Swarm!.Members!.Single(m => m.Name == "parser");
+        Assert.Equal(("working", "Print the grammar", 2), (moved.State, moved.Activity, moved.Steps));
+        // A thought with no call, and the turn going on after it: what the thought is about.
+        File.AppendAllText(Kept(Parser, "logs", "transcript.jsonl"), Outcome(2, "2026-03-04T10:00:10Z", "grammar") + "\n"
+            + Planned(3, "2026-03-04T10:00:11Z", thinking: "Weighing it.\n\n**Choosing a parser**\n\nRecursive descent fits.") + "\n" + Notice(4, "2026-03-04T10:00:12Z", "a task ended") + "\n");
+        var thinking = watch.Look(Talk, S0.AddSeconds(3))!.Swarm!.Members!.Single(m => m.Name == "parser");
+        Assert.Equal(("working", "Choosing a parser", 5), (thinking.State, thinking.Activity, thinking.Steps));
+        Assert.Null(watch.Look(Talk, S0.AddSeconds(4)));
+    }
+
+    [Fact]
+    public void A_member_is_working_until_its_run_stops_on_a_reply_or_on_a_wait_that_is_done()
+    {
+        string Steps(params string[] lines) => string.Join("\n", lines) + "\n";
+        const string Replier = "d1d1d1d1-0000-4000-8000-000000000001", Parked = "d2d2d2d2-0000-4000-8000-000000000002", Background = "d3d3d3d3-0000-4000-8000-000000000003",
+            StillWaiting = "d4d4d4d4-0000-4000-8000-000000000004", Busy = "d5d5d5d5-0000-4000-8000-000000000005", Woken = "d6d6d6d6-0000-4000-8000-000000000006",
+            Failing = "d7d7d7d7-0000-4000-8000-000000000007", Erred = "d8d8d8d8-0000-4000-8000-000000000008";
+        Transcript(Replier, Steps(Notice(0, "2026-03-04T10:00:00Z", "brief"), Planned(1, "2026-03-04T10:00:01Z", calls: new[] { ("run_command", "CommandLine", "\"build\"") }),
+            Outcome(2, "2026-03-04T10:00:02Z", "ok"), Planned(3, "2026-03-04T10:00:03Z", "Built.")));
+        Transcript(Parked, Steps(Notice(0, "2026-03-04T10:00:00Z", "brief"), Planned(1, "2026-03-04T10:00:01Z", calls: new[] { ("swarm_wait", "since", "\"2\"") }),
+            Outcome(2, "2026-03-04T10:00:02Z", "woken")));
+        // A command sent to the background in the batch is logged RUNNING and does not hold the turn; the wait's own result does.
+        Transcript(Background, Steps(Planned(0, "2026-03-04T10:00:01Z", calls: new[] { ("run_command", "toolSummary", "\"Serve the docs\""), ("swarm_wait", "since", "\"2\"") }),
+            Outcome(1, "2026-03-04T10:00:02Z", "started", "RUNNING"), Outcome(2, "2026-03-04T10:00:03Z", "woken")));
+        Transcript(StillWaiting, Steps(Planned(0, "2026-03-04T10:00:01Z", calls: new[] { ("run_command", "toolSummary", "\"Serve the docs\""), ("swarm_wait", "since", "\"2\"") }),
+            Outcome(1, "2026-03-04T10:00:02Z", "started", "RUNNING")));
+        Transcript(Busy, Steps(Notice(0, "2026-03-04T10:00:00Z", "brief"), Planned(1, "2026-03-04T10:00:01Z", thinking: "**Reading the lexer**", calls: new[] { ("view_file", "AbsolutePath", "\"C:\\\\src\\\\lexer.rs\"") })));
+        // Parked and then woken by something that is not a post: at work, with nothing to say yet of what it does.
+        Transcript(Woken, Steps(Planned(0, "2026-03-04T10:00:01Z", calls: new[] { ("swarm_wait", "since", "\"2\"") }), Outcome(1, "2026-03-04T10:00:02Z", "woken"),
+            Notice(2, "2026-03-04T10:00:03Z", "a background task finished")));
+        Transcript(Failing, Steps(Planned(0, "2026-03-04T10:00:01Z", calls: new[] { ("run_command", "CommandLine", "\"test\"") }), Outcome(1, "2026-03-04T10:00:02Z", "exit 1", "ERROR")));
+        Transcript(Erred, Steps(Planned(0, "2026-03-04T10:00:01Z", calls: new[] { ("run_command", "CommandLine", "\"test\"") }),
+            JsonSerializer.Serialize(new { step_index = 1, source = "SYSTEM", type = "ERROR_MESSAGE", status = "DONE", created_at = "2026-03-04T10:00:02Z", error = "quota" })));
+        // A wait that came back failed lets the turn go on.
+        const string BadWait = "dadadada-0000-4000-8000-00000000000a";
+        Transcript(BadWait, Steps(Planned(0, "2026-03-04T10:00:01Z", calls: new[] { ("swarm_wait", "since", "\"2\"") }), Outcome(1, "2026-03-04T10:00:02Z", "invalid since", "ERROR")));
+        const string Summarised = "d9d9d9d9-0000-4000-8000-000000000009";
+        Transcript(Summarised, Steps(Planned(0, "2026-03-04T10:00:01Z", thinking: "**Planning**", calls: new[] { ("run_command", "toolSummary", "\"Build the `parser`  crate\"") })));
+        Coordinated(("replier", Member(Replier)), ("parked", Member(Parked)), ("background", Member(Background)), ("stillwaiting", Member(StillWaiting)),
+            ("busy", Member(Busy)), ("summarised", Member(Summarised)), ("badwait", Member(BadWait)), ("woken", Member(Woken, wake: "mentions")), ("failing", Member(Failing)), ("erred", Member(Erred)),
+            ("killed", Member(Verifier, killed: true)), ("ended", Member(Docs, desired: "KILLED")),
+            ("unwritten", Member("e1e1e1e1-0000-4000-8000-000000000001", wake: "mentions")), ("starting", Member("e2e2e2e2-0000-4000-8000-000000000002")));
+
+        var members = new AgyDisk(_root).Swarm(Talk)!.Members!.ToDictionary(m => m.Name);
+        Assert.Equal(("waiting", ""), (members["replier"].State, members["replier"].Activity));
+        Assert.Equal("waiting", members["parked"].State);
+        Assert.Equal("waiting", members["background"].State);
+        Assert.Equal("working", members["badwait"].State);
+        // Until the wait comes back the turn goes on; a batch that waits on the board says nothing of what the member does.
+        Assert.Equal(("working", ""), (members["stillwaiting"].State, members["stillwaiting"].Activity));
+        Assert.Equal(("working", "Read lexer.rs", 2), (members["busy"].State, members["busy"].Activity, members["busy"].Steps));
+        Assert.Equal(("working", "Build the parser crate"), (members["summarised"].State, members["summarised"].Activity));
+        Assert.Equal(("working", ""), (members["woken"].State, members["woken"].Activity));
+        Assert.Equal(("killed", "killed"), (members["killed"].State, members["ended"].State));
+        // With no transcript to go on, what the roster says it waits for.
+        Assert.Equal(("waiting", "working"), (members["unwritten"].State, members["starting"].State));
+        // A model error is a failure at once; a failed call only once it has stayed the last step a while.
+        Assert.True(members["erred"].Failed);
+        Assert.True(members["failing"].Failed);
+        Assert.False(members["busy"].Failed);
+        var watch = new AgyWatch(new AgyDisk(_root));
+        Assert.False(watch.Look(Talk, new DateTime(2026, 3, 4, 10, 0, 30, DateTimeKind.Utc))!.Swarm!.Members!.Single(m => m.Name == "failing").Failed);
+        Assert.True(watch.Look(Talk, new DateTime(2026, 3, 4, 10, 1, 5, DateTimeKind.Utc))!.Swarm!.Members!.Single(m => m.Name == "failing").Failed);
+    }
+
+    [Fact]
+    public void Only_a_member_seen_writing_by_this_process_is_heard_from()
+    {
+        Coordinated(("parser", Member(Parser)));
+        Transcript(Parser, Notice(0, "2026-03-04T10:00:06Z", "your brief") + "\n");
+        var watch = new AgyWatch(new AgyDisk(_root));
+        // What was there at the first look was written by whatever ran before.
+        Assert.Null(watch.Look(Talk, S0)!.Swarm!.Members!.Single().HeardAt);
+        File.AppendAllText(Kept(Parser, "logs", "transcript.jsonl"), Planned(1, "2026-03-04T10:00:09Z", thinking: "Looking.") + "\n");
+        Assert.Equal(S0.AddSeconds(5), watch.Look(Talk, S0.AddSeconds(5))!.Swarm!.Members!.Single().HeardAt);
+        // One added since is heard from when it is first seen.
+        Coordinated(("parser", Member(Parser)), ("docs", Member(Docs)));
+        var both = watch.Look(Talk, S0.AddSeconds(9))!.Swarm!.Members!.ToDictionary(m => m.Name);
+        Assert.Equal((S0.AddSeconds(5), S0.AddSeconds(9)), (both["parser"].HeardAt, both["docs"].HeardAt));
+        // Read whole, for a conversation reopened, nobody has been heard from.
+        Assert.All(new AgyDisk(_root).Swarm(Talk)!.Members!, m => Assert.Null(m.HeardAt));
+    }
+
+    [Fact]
+    public void What_is_half_written_or_missing_is_passed_over_and_the_rest_is_read()
+    {
+        var watch = new AgyWatch(new AgyDisk(_root));
+        Transcript(Talk, Asked(0, "2026-03-04T10:00:05Z", "start a swarm") + "\n");
+        // No swarm yet.
+        Assert.Null(watch.Look(Talk, S0));
+        Assert.Null(new AgyDisk(_root).Swarm(Talk));
+        // A board with lines that are not posts, and no roster yet: the posts, and nothing of the members.
+        Board(Talk, "not json\n{\"agent\":\"coordinator\",\"text\":\"no seq\"}\n" + Post(1, "coordinator", "brief", "sometime") + "\n[1]\n");
+        var posts = watch.Look(Talk, S0.AddSeconds(1))!.Swarm!;
+        Assert.Equal((1L, (DateTime?)null), (posts.Posts.Single().Seq, posts.Posts.Single().At));
+        Assert.Null(posts.Members);
+        // A roster still being written is not read, and one whole is.
+        File.WriteAllText(Kept(Talk, "swarm", "members.json"), "{\"title\":\"Made-up swarm\",\"members\":{\"parser\":{\"conversation_id\":\"" + Parser);
+        Assert.Null(watch.Look(Talk, S0.AddSeconds(2)));
+        // A member whose conversation is not one, and one whose transcript is not there yet or ends half written.
+        Coordinated(("parser", Member(Parser)), ("odd", Member(@"..\..\x", wake: "mentions")), ("docs", Member(Docs)));
+        Transcript(Parser, Notice(0, "2026-03-04T10:00:06Z", "your brief") + "\n" + Planned(1, "2026-03-04T10:00:09Z", thinking: "Looking.")[..30]);
+        var members = watch.Look(Talk, S0.AddSeconds(3))!.Swarm!.Members!.ToDictionary(m => m.Name);
+        Assert.Equal((1, "working"), (members["parser"].Steps, members["parser"].State));
+        Assert.Equal((0, "waiting"), (members["odd"].Steps, members["odd"].State));
+        Assert.Equal((0, "working"), (members["docs"].Steps, members["docs"].State));
+        // A roster that is not one is passed over.
+        File.WriteAllText(Kept(Talk, "swarm", "members.json"), "[1,2]");
+        Assert.Null(watch.Look(Talk, S0.AddSeconds(4)));
+        Assert.Null(new AgyDisk(_root).Swarm(Talk)!.Members);
     }
 }

@@ -119,7 +119,7 @@
 .chat-column > .time-mark { margin-top: 38px; }
 /* At the top there is nothing to stand clear of (the two before it there are the button for earlier messages and the empty note). */
 .chat-column > .chat-empty + .time-mark { margin-top: 22px; }
-.chat-column > .time-mark + :where(.msg, details, .plan, .note, .working, .time-tail, .host-behind), .chat-column > .time-mark + .msg.user, .chat-column > .time-mark + details { margin-top: 10px; }
+.chat-column > .time-mark + :where(.msg, details, .plan, .note, .working, .time-tail, .host-behind, .swarm, .swarm-post), .chat-column > .time-mark + .msg.user, .chat-column > .time-mark + details { margin-top: 10px; }
 .chat .note.error { color: var(--pr-red); white-space: pre-wrap; overflow-wrap: anywhere; }
 
 .chat details.thinking, .chat details.tool { min-width: 0; }
@@ -238,6 +238,34 @@
 .chat .run-body { margin: 6px 0 4px 16px; display: flex; flex-direction: column; gap: 4px; }
 .chat .sub { display: flex; flex-direction: column; gap: 4px; padding-left: 12px; border-left: 1px solid var(--pr-line); }
 .chat .sub-said { color: var(--fg3); font-size: 0.875em; overflow-wrap: anywhere; }
+
+/* A swarm this conversation runs (Antigravity): one card for who is in it, and the posts on its board. */
+.chat .swarm { display: flex; flex-direction: column; gap: 8px; min-width: 0; padding: 12px 16px; background: var(--chat-raised); border-radius: 14px; font-size: 0.9em; }
+.chat .swarm-head { display: flex; flex-wrap: wrap; align-items: baseline; column-gap: 10px; row-gap: 2px; min-width: 0; }
+.chat .swarm-word { font-weight: 600; }
+.chat .swarm-title { min-width: 0; overflow-wrap: anywhere; }
+.chat .swarm-count { margin-left: auto; color: var(--fg3); white-space: nowrap; }
+.chat .swarm-none { color: var(--fg3); }
+.chat .swarm-member { display: flex; flex-direction: column; min-width: 0; padding-top: 8px; border-top: 1px solid var(--pr-line); }
+.chat .swarm-who { display: flex; flex-wrap: wrap; align-items: baseline; column-gap: 10px; min-width: 0; }
+.chat .swarm-name { font-weight: 600; overflow-wrap: anywhere; }
+.chat .swarm-role, .chat .swarm-steps { color: var(--fg3); }
+.chat .swarm-state { color: var(--fg2); }
+.chat .swarm-member[data-state="working"] .swarm-state { color: var(--pr-blue); }
+.chat .swarm-member[data-failed] .swarm-state { color: var(--pr-red); }
+.chat .swarm-activity { color: var(--fg2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.chat .swarm-post { min-width: 0; padding-left: 14px; border-left: 2px solid var(--pr-line-strong); }
+.chat .post-head { display: flex; align-items: baseline; gap: 8px; margin-bottom: 4px; font-size: 0.875em; }
+.chat .post-agent { font-weight: 600; }
+.chat .post-seq { color: var(--fg3); }
+.chat .post-text { min-width: 0; overflow-wrap: anywhere; }
+.chat details.post-fold > summary { display: list-item; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.chat details.post-fold[open] > summary .post-gist { display: none; }
+.chat .post-more { margin-left: 8px; color: var(--fg3); font-size: 0.875em; }
+.chat .post-more::after { content: "show all"; }
+.chat details.post-fold[open] > summary .post-more { margin-left: 0; }
+.chat details.post-fold[open] > summary .post-more::after { content: "show less"; }
+.chat details.post-fold > .post-text { margin-top: 6px; }
 .chat button.load-earlier { display: block; margin-left: auto; margin-right: auto; padding: 6px 14px; }
 .chat button.load-earlier[hidden] { display: none; }
 .chat button.load-earlier:disabled { cursor: default; color: var(--fg2); }

@@ -124,7 +124,7 @@ internal sealed class AcpChat : IChatAgent
     }
 
     /// <summary>What a session with no turn running is: waiting for the person, or for a timer or a subagent of its own.</summary>
-    string Rest(DateTime now) => Waking || Going(now).Any() || Helping(now) ? "scheduled" : "idle";
+    string Rest(DateTime now) => Waking || Going(now).Any() || Helping(now) || Swarming(now) ? "scheduled" : "idle";
 
     /// <summary>A session at rest is what <see cref="Rest"/> says now: a subagent can finish, or go quiet, with the agent saying nothing.</summary>
     void Settle(HostRecord record, DateTime now)
@@ -868,6 +868,9 @@ internal sealed class AcpChat : IChatAgent
         _spawns.Clear();
         _unclaimed.Clear();
         _strangers.Clear();
+        _posted = long.MinValue;
+        _roster = "";
+        _members = new List<AgyMember>();
     }
 
     /// <summary>What the open conversation's subagents wrote to disk since the last look.</summary>
@@ -897,6 +900,7 @@ internal sealed class AcpChat : IChatAgent
             else _unclaimed.Add((one.Subagent, new List<AgyStep>(one.Steps), now));
         }
         Claim(now, effects);
+        if (news.Swarm is { } swarm) foreach (var line in Swarmed(swarm, history: false)) effects.Add(new Effect(Kind.Durable, line));
         // A subagent that has had its say has reported to the agent, which goes on from there (measured: it speaks
         // within seconds, and can be a second behind the subagent's last words): the session is at work, not done.
         if (reported && !_prompting && !_unasked)
@@ -1095,6 +1099,123 @@ internal sealed class AcpChat : IChatAgent
             return with;
         }
         catch (Exception e) when (e is JsonException or InvalidOperationException or FormatException or ArgumentException) { return lines; }
+    }
+
+    // ---- a swarm ----
+
+    /// <summary>The newest board post kept, and the roster line last kept, for the open conversation: neither is kept twice.</summary>
+    long _posted = long.MinValue;
+    string _roster = "";
+    /// <summary>The swarm's members as last read.</summary>
+    List<AgyMember> _members = new();
+
+    /// <summary>
+    /// A member at work holds the session as a subagent does: only one this process has seen write. A member's
+    /// transcript ends mid-turn for good when its process is gone, and after a restart nothing runs it until a
+    /// post names it (Antigravity's <c>native_swarm</c> skill: "stopped: not loaded, e.g. after a restart").
+    /// </summary>
+    bool Swarming(DateTime now) => _members.Any(m => m.State == AgySwarmReader.Working && m.HeardAt is { } heard && now - heard < HelperQuiet);
+
+    /// <summary>What is new of the swarm as lines: the roster when anything shown of it changed, then each post not yet kept.</summary>
+    List<byte[]> Swarmed(AgySwarmNews swarm, bool history)
+    {
+        var lines = new List<byte[]>();
+        if (swarm.Members != null)
+        {
+            _members = swarm.Members.ToList();
+            var roster = RosterOf(swarm.Title, swarm.Members);
+            string shown = JsonSerializer.Serialize(roster);
+            if (shown != _roster)
+            {
+                _roster = shown;
+                lines.Add(Line(roster, history));
+            }
+        }
+        foreach (var post in swarm.Posts.OrderBy(p => p.Seq))
+        {
+            if (post.Seq <= _posted) continue;
+            _posted = post.Seq;
+            lines.Add(PostLine(post, history));
+        }
+        return lines;
+    }
+
+    static Dictionary<string, object?> RosterOf(string title, IEnumerable<AgyMember> members) => new()
+    {
+        ["type"] = "system", ["subtype"] = "swarm_roster", ["title"] = title,
+        ["members"] = members.Select(m => new { name = m.Name, role = m.Role, state = m.State, activity = m.Activity, steps = m.Steps, failed = m.Failed }).ToArray(),
+    };
+
+    static byte[] PostLine(AgyPost post, bool history)
+    {
+        var line = new Dictionary<string, object?> { ["type"] = "system", ["subtype"] = "swarm_post", ["seq"] = post.Seq, ["agent"] = post.Agent, ["text"] = post.Text };
+        if (post.At is { } at) line["timestamp"] = at.ToString("yyyy-MM-dd'T'HH:mm:ss.fff'Z'", CultureInfo.InvariantCulture);
+        return Line(line, history);
+    }
+
+    /// <summary>
+    /// A reopened conversation with the board and roster of the swarm it coordinates, read from disk: the roster
+    /// after the first call that set the swarm up, each post ahead of the first message of the conversation said
+    /// after it, and never one ahead of the roster. A post with no time goes at the end. <paramref name="roster"/>
+    /// is the roster line, so it can be kept in what is shown when the start of the conversation is not.
+    /// </summary>
+    List<byte[]> WithSwarm(List<byte[]> lines, string session, out byte[]? roster)
+    {
+        roster = null;
+        if (_provider != "Agy" || _disk.Swarm(session) is not { } swarm) return lines;
+        var posts = swarm.Posts.DistinctBy(p => p.Seq).OrderBy(p => p.Seq).ToList();
+        if (posts.Count > 0) _posted = posts[^1].Seq;
+        if (swarm.Members != null)
+        {
+            _members = swarm.Members.ToList();
+            var line = RosterOf(swarm.Title, swarm.Members);
+            _roster = JsonSerializer.Serialize(line);
+            roster = Line(line, true);
+        }
+        if (posts.Count == 0 && roster == null) return lines;
+
+        var shape = new List<(bool Top, DateTime? At)>(lines.Count);
+        int setUp = -1;
+        string call = "";
+        for (int i = 0; i < lines.Count; i++)
+        {
+            using var doc = JsonDocument.Parse(lines[i]);
+            var root = doc.RootElement;
+            var (id, _, top) = Shape(lines[i]);
+            DateTime? at = DateTime.TryParse(Text(root, "timestamp"), CultureInfo.InvariantCulture, DateTimeStyles.AdjustToUniversal | DateTimeStyles.AssumeUniversal, out var when) ? when : null;
+            shape.Add((top, at));
+            if (setUp >= 0) continue;
+            if (call.Length > 0)
+            {
+                setUp = id == call + ":r" ? i + 1 : i;
+                continue;
+            }
+            if (top && Text(root, "type") == "assistant" && Get(root, "message", out var message) && Get(message, "content", out var content) && content.ValueKind == JsonValueKind.Array)
+                foreach (var block in content.EnumerateArray())
+                    if (call.Length == 0 && Text(block, "type") == "tool_use" && Text(block, "name") == "Swarm") call = Text(block, "id");
+        }
+        if (setUp < 0 && call.Length > 0) setUp = lines.Count;
+
+        var slots = new List<byte[]>?[lines.Count + 1];
+        var places = new List<int>(posts.Count);
+        int from = Math.Max(setUp, 0);
+        foreach (var post in posts)
+        {
+            int i = from;
+            if (post.At is { } said) while (i < lines.Count && !(shape[i].Top && shape[i].At > said)) i++;
+            else i = lines.Count;
+            places.Add(from = i);
+        }
+        if (roster != null) (slots[setUp >= 0 ? setUp : places.Count > 0 ? places[0] : lines.Count] ??= new()).Add(roster);
+        for (int k = 0; k < posts.Count; k++) (slots[places[k]] ??= new()).Add(PostLine(posts[k], true));
+
+        var with = new List<byte[]>(lines.Count + posts.Count + 1);
+        for (int i = 0; i <= lines.Count; i++)
+        {
+            if (slots[i] is { } here) with.AddRange(here);
+            if (i < lines.Count) with.Add(lines[i]);
+        }
+        return with;
     }
 
     // ---- tool calls ----
@@ -1326,7 +1447,7 @@ internal sealed class AcpChat : IChatAgent
                 _first = new List<byte[]>(_replay);
                 var timed = Timed(_first, session);
                 _firstTimed = timed.Count;
-                var lines = Helped(timed, session);
+                var lines = WithSwarm(Helped(timed, session), session, out var roster);
                 _replay.Clear();
                 _tail.Clear();
                 _tailing = true;
@@ -1337,7 +1458,11 @@ internal sealed class AcpChat : IChatAgent
                 // What is shown begins at a message of the conversation itself: a subagent's lines stay with their
                 // call, in the page before.
                 while (drop < lines.Count - 1 && !Shape(lines[drop]).Top) drop++;
+                // An unchanged roster is never said again: one cut off with the start would leave what is shown without its card.
+                int rosterAt = roster == null ? -1 : lines.IndexOf(roster);
+                bool rosterCut = rosterAt >= 0 && rosterAt < drop;
                 lines.RemoveRange(0, drop);
+                if (rosterCut) lines.Insert(Math.Min(1, lines.Count), roster!);
                 _given = _names.Of(session);
                 string title = _given.Length > 0 ? _given : _titles.GetValueOrDefault(session, "");
                 bool named = title.Length > 0;

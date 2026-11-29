@@ -8,7 +8,7 @@ namespace SessionDeck.Host;
 internal sealed record AgyCall(string Name, IReadOnlyDictionary<string, string> Args);
 
 /// <summary>One step of a conversation as Antigravity writes it to its own transcript.</summary>
-internal sealed record AgyStep(int Index, string Type, DateTime? At, string Content, string Thinking, IReadOnlyList<AgyCall> Calls)
+internal sealed record AgyStep(int Index, string Type, DateTime? At, string Content, string Thinking, IReadOnlyList<AgyCall> Calls, string Status = "")
 {
     public const string UserInput = "USER_INPUT", Planner = "PLANNER_RESPONSE", Outcome = "GENERIC";
 
@@ -33,7 +33,7 @@ internal sealed record AgyStep(int Index, string Type, DateTime? At, string Cont
                         foreach (var arg in given.EnumerateObject()) args[arg.Name] = Plain(arg.Value);
                     calls.Add(new AgyCall(name, args));
                 }
-            return new AgyStep(index, type, at, Text(root, "content"), Text(root, "thinking"), calls);
+            return new AgyStep(index, type, at, Text(root, "content"), Text(root, "thinking"), calls, Text(root, "status"));
         }
         catch (JsonException) { return null; }
     }
@@ -63,12 +63,16 @@ internal interface IAgentDisk
 
     /// <summary>The subagents the conversation has started, in the order it started them.</summary>
     IReadOnlyList<AgySubagent> Subagents(string conversation);
+
+    /// <summary>The swarm the conversation coordinates, read whole: every post on its board and its members as they stand. Null when it has none.</summary>
+    AgySwarmNews? Swarm(string conversation);
 }
 
 internal sealed class NoAgentDisk : IAgentDisk
 {
     public IReadOnlyList<AgyStep> Steps(string conversation) => Array.Empty<AgyStep>();
     public IReadOnlyList<AgySubagent> Subagents(string conversation) => Array.Empty<AgySubagent>();
+    public AgySwarmNews? Swarm(string conversation) => null;
 }
 
 /// <summary>
@@ -105,15 +109,20 @@ internal sealed class AgyDisk : IAgentDisk
     /// The steps written after byte <paramref name="offset"/>, which moves past the whole lines read:
     /// a line still being written is left for the next look.
     /// </summary>
-    public List<AgyStep> Since(string conversation, ref long offset)
+    public List<AgyStep> Since(string conversation, ref long offset) =>
+        IsConversation(conversation) ? Lines(Path.Combine(Kept(conversation), "logs", "transcript.jsonl"), ref offset, AgyStep.Parse) : new List<AgyStep>();
+
+    delegate T? LineOf<T>(ReadOnlySpan<byte> line) where T : class;
+
+    /// <summary>What the whole lines after byte <paramref name="offset"/> hold; a line still being written is left for the next look.</summary>
+    static List<T> Lines<T>(string path, ref long offset, LineOf<T> parse) where T : class
     {
-        var steps = new List<AgyStep>();
-        if (!IsConversation(conversation)) return steps;
+        var found = new List<T>();
         try
         {
-            using var file = new FileStream(Path.Combine(Kept(conversation), "logs", "transcript.jsonl"), FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            using var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
             long length = file.Length;
-            if (length <= offset || length - offset > Most) return steps;
+            if (length <= offset || length - offset > Most) return found;
             file.Seek(offset, SeekOrigin.Begin);
             var bytes = new byte[length - offset];
             file.ReadExactly(bytes);
@@ -121,13 +130,50 @@ internal sealed class AgyDisk : IAgentDisk
             for (int i = 0; i < bytes.Length; i++)
             {
                 if (bytes[i] != (byte)'\n') continue;
-                if (AgyStep.Parse(bytes.AsSpan(start, i - start)) is { } step) steps.Add(step);
+                if (parse(bytes.AsSpan(start, i - start)) is { } one) found.Add(one);
                 start = i + 1;
             }
             offset += start;
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
-        return steps;
+        return found;
+    }
+
+    string SwarmDir(string conversation) => Path.Combine(Kept(conversation), "swarm");
+
+    /// <summary>Whether the conversation coordinates a swarm: the swarm's folder is under the coordinator's conversation.</summary>
+    public bool HasSwarm(string conversation) => IsConversation(conversation) && Directory.Exists(SwarmDir(conversation));
+
+    public AgySwarmNews? Swarm(string conversation) => new AgySwarmReader(this, conversation).Read(DateTime.UtcNow);
+
+    /// <summary>
+    /// The posts on the swarm's board after byte <paramref name="offset"/>. The board is appended to; one that is
+    /// shorter than what was read of it was written again, and is read from the start.
+    /// </summary>
+    public List<AgyPost> Posts(string conversation, ref long offset)
+    {
+        if (!IsConversation(conversation)) return new List<AgyPost>();
+        string path = Path.Combine(SwarmDir(conversation), "board.jsonl");
+        try
+        {
+            if (new FileInfo(path) is { Exists: true } info && info.Length < offset) offset = 0;
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+        return Lines(path, ref offset, AgyPost.Parse);
+    }
+
+    /// <summary>Who is in the swarm, as its <c>members.json</c> says; null when it cannot be read whole.</summary>
+    public AgyRoster? Roster(string conversation)
+    {
+        if (!IsConversation(conversation)) return null;
+        try
+        {
+            using var file = new FileStream(Path.Combine(SwarmDir(conversation), "members.json"), FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            if (file.Length is 0 or > 1024 * 1024) return null;
+            using var doc = JsonDocument.Parse(file);
+            return AgyRoster.Parse(doc.RootElement);
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException) { return null; }
     }
 
     IReadOnlyList<AgySubagent> IAgentDisk.Subagents(string conversation) => Subagents(conversation);

@@ -815,6 +815,64 @@ public class ChatHostTests : IDisposable
         Assert.True(_host!.WaitForExit(15000), "host did not exit after it was told to end");
     }
 
+    [Fact]
+    public async Task An_antigravity_chat_host_shows_the_swarm_its_conversation_coordinates_and_each_post_once_to_whoever_attaches()
+    {
+        const string Session = "5a5a5a5a-1111-4222-8333-444444444444", Member = "6b6b6b6b-1111-4222-8333-444444444444";
+        string brain = Path.Combine(_dir, "brain"), swarm = Path.Combine(brain, Session, ".system_generated", "swarm"), board = Path.Combine(swarm, "board.jsonl");
+        Directory.CreateDirectory(swarm);
+        File.WriteAllText(Path.Combine(swarm, "members.json"), JsonSerializer.Serialize(new { title = "Made-up swarm", members = new Dictionary<string, object>
+        {
+            ["coordinator"] = AgyDiskTests.Member(Session, role: "coordinator", wake: "mentions"), ["parser"] = AgyDiskTests.Member(Member),
+        } }));
+        File.WriteAllText(board, AgyDiskTests.Post(1, "coordinator", "**Brief**", "2026-03-04 11:00:05") + "\n");
+        string script = Path.Combine(_dir, "fake-acp.ps1");
+        File.WriteAllText(script, FakeAcp.Replace("ses_fakeacp00000000000000001", Session));
+        await Start(new HostSpec
+        {
+            Id = "chattest0001", SessionId = "", Provider = "Agy", Kind = ChatStream.Kind,
+            CommandLine = $"\"{SessionLauncher.ResolvePowerShell()}\" -NoLogo -NoProfile -File \"{script}\"",
+            Cwd = _dir, HostsDir = Path.Combine(_dir, "hosts"), RingBytes = 256 * 1024, AgyBrain = brain,
+        });
+        static string? Sub(JsonElement l) => Type(l) == "system" && l.TryGetProperty("subtype", out var s) ? s.GetString() : null;
+        static IEnumerable<long> Posts(IEnumerable<JsonElement> lines) => lines.Where(l => Sub(l) == "swarm_post").Select(l => l.GetProperty("seq").GetInt64());
+
+        var record = await RecordWhen(r => r.SessionId == Session && r.Model == "fake-model");
+        using var viewer = await Viewer.Attach(record, after: 0);
+        var first = await viewer.Until(l => Sub(l) == "swarm_post");
+        Assert.Equal(new[] { "swarm_roster", "swarm_post" }, first.Select(Sub).OfType<string>().Where(s => s.StartsWith("swarm_")));
+        var roster = first.Single(l => Sub(l) == "swarm_roster");
+        Assert.Equal(("Made-up swarm", "parser"), (roster.GetProperty("title").GetString(), roster.GetProperty("members").EnumerateArray().Single().GetProperty("name").GetString()));
+        Assert.Equal("idle", Record().AgentStatus);
+
+        // The member writes its first step and a post is made: the roster again, the new post once, and the session at work.
+        Directory.CreateDirectory(Path.Combine(brain, Member, ".system_generated", "logs"));
+        File.WriteAllText(Path.Combine(brain, Member, ".system_generated", "logs", "transcript.jsonl"), AgyDiskTests.Notice(0, "2026-03-04T11:00:06Z", "your brief") + "\n");
+        File.AppendAllText(board, AgyDiskTests.Post(2, "parser", "on it", "2026-03-04 11:01:00") + "\n");
+        var next = await viewer.Until(l => Sub(l) == "swarm_post");
+        Assert.Equal(new[] { 2L }, Posts(next));
+        await RecordWhen(r => r.AgentStatus == "scheduled");
+
+        // A viewer that attaches now (a phone) reads each post once, and the scrollback has what the first one was sent.
+        using (var later = await Viewer.Attach(Record(), after: 0))
+        {
+            await later.Pump(() => Posts(later.Lines).Count() >= 2);
+            Assert.Equal(new[] { 1L, 2L }, Posts(later.Lines));
+            Assert.InRange(later.Lines.Count(l => Sub(l) == "swarm_roster"), 1, 2);
+        }
+        // Nothing new on disk, nothing more said.
+        await Task.Delay(2500);
+        using (var again = await Viewer.Attach(Record(), after: 0))
+        {
+            await again.Pump(() => Posts(again.Lines).Count() >= 2);
+            Assert.Equal(new[] { 1L, 2L }, Posts(again.Lines));
+        }
+
+        await viewer.SendFrame("""{"type":"kill"}""");
+        await viewer.Exited();
+        Assert.True(_host!.WaitForExit(15000), "host did not exit after it was told to end");
+    }
+
     HostRecord Record() => HostManager.ReadRecord(Path.Combine(_dir, "hosts", "chattest0001.json")) ?? throw new IOException("the host record could not be read");
 
     async Task<HostRecord> RecordWhen(Func<HostRecord, bool> ready)

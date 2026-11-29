@@ -636,7 +636,53 @@ default login only; desktop only. Measured against Claude Code 2.1.322.
     following its subagents until the other one is open: if it cannot be opened, the timers
     and subagents of the one still open are as they were.
     Not covered: a subagent's own subagents (they show as its calls), its thinking, and
-    `/swarm`, `/teamwork` and `/boost`, which were not run (Antigravity marks them quota-heavy).
+    `/teamwork` and `/boost`, which were not run (Antigravity marks them quota-heavy).
+  - **A swarm** (`/swarm`; `Host/AgySwarm.cs`, read on `AgyWatch`'s looks, no timer of its own). The spec followed
+    is Antigravity's own Swarm pane: `builtin\plugins\swarm\sidecars\swarm_board\README.md` and `main.mjs` under
+    `%USERPROFILE%\.gemini\antigravity-cli` (1.5.13). The coordinator's conversation owns `.system_generated\swarm\`:
+    `board.jsonl` (a post a line, `{seq, agent, text, time, kind, request_id}`; `time` is the agent's local time with
+    no zone, "2026-11-28 21:04:05"), `members.json` (`{title, members: {<name>: {conversation_id, role, killed,
+    desired_state, phase, wake_mode, …}}}`, the coordinator among them), `plan.json` and `swarm.json`. Each member is a
+    conversation with a transcript of its own. Over the protocol a chat hears only the coordinator's `Swarm` calls.
+    - What the host keeps: `{"type":"system","subtype":"swarm_post","seq","agent","text","timestamp"}` once for each
+      post, by `seq` (the board's time made UTC; none when it does not read), and
+      `{"type":"system","subtype":"swarm_roster","title","members":[{"name","role","state","activity","steps","failed"}]}`
+      when anything in it has changed. The coordinator is left out. `state` is the pane's `statusOf`: `killed` (killed,
+      or `KILLED` as desired state or phase); `waiting` when the member's run has stopped (its newest step is a reply
+      with no calls, or the results of a batch with `swarm_wait` whose own result is `DONE`); else `working`. With no
+      transcript, `wake_mode` `mentions` or `anything` is waiting. `activity` (only while working) comes from the newest
+      planner step of the turn: its last call's `toolSummary`, a word for a board call, `Read <file>`, the call's name,
+      else the thought's heading; a `swarm_wait` batch or a new request clears it. `failed`: the newest step is a model
+      error, or a failed call that has stayed the last step for 60 s.
+    - Posts are never baselined away: the first look at a conversation tells them. `AcpChat` keeps the highest `seq`
+      and the last roster and says neither twice, so what a reopened conversation read and what the watch reads agree.
+      `steps` is in the roster, so a member at work makes a roster line a step (a few hundred bytes for a few
+      members), as `task_progress` does for a subagent.
+    - A member at work holds the session `scheduled` (`Rest`) only if this process saw its transcript grow
+      (`AgyMember.HeardAt`), and for up to `HelperQuiet` after that. What a reopened conversation finds was left by an
+      earlier process.
+    - A reopened conversation (`AcpChat.WithSwarm`) reads its posts and latest roster from disk: the roster after the
+      first `Swarm` call, each post ahead of the first message of the conversation said after it. A roster cut off
+      with the start of the conversation is put after the first message shown, so what is shown has its card.
+      Not covered: replay that arrives after the answer to `session/load` is not put among the posts.
+    - The pane: one `swarm` item, a card updated in place through `touch` (`prepend` keeps the earliest card's place
+      and the newest roster); a `post` item each (name, `#seq`, the text as markdown, folded to its `thoughtGist` past
+      700 characters or 12 lines). Once the session has ended every member reads `stopped`.
+    - No `ChatStream.Revision` bump, against the rule under *Every viewer shows the same*, as for the Antigravity
+      changes above: only an Antigravity host says these lines, a pane from before ignores a `system` line it does
+      not know, and a bump restarts every idle Claude and Codex chat. An Antigravity chat whose host started before
+      this build shows no swarm until it is restarted, and nothing on the page says so.
+    - **Restarting the coordinator's chat host stops its swarm's members.** Ending the host ends its `agy` process.
+      Observed 2026-11-28: each `agy acp` the deck starts is a process of its own (19 of them, whose children were
+      only `conhost`, `pwsh` and `cmd`; no language server or other Antigravity process), so the members run inside
+      the coordinator's (an interpretation; not tried against a live swarm). Antigravity's `native_swarm` skill says
+      what follows: after a restart a member is "`stopped`: not loaded, e.g. after a restart. A post naming it revives
+      it"; the monitor's timer is gone until it is named; the board and the roster stay. A member cut off mid-turn
+      still reads `working` on the card until a post revives it: its transcript ends mid-turn, and nothing on disk
+      says it is not loaded.
+    - `HostSpec.AgyBrain` points a host at another brain folder (`ChatHostTests`, rigs); empty is the person's own.
+    - Not covered: a worker's own conversation (the swarm folder is under the coordinator's), remote boards
+      (`remote_board.json`), channels, and the narrator's `view.json`.
 - **Quirks each agent has, each with a test in `AcpChatTests`:** Antigravity lists every
   folder's conversations whatever folder is asked for, writes a real folder as `/C:/…`, and
   gives the ones it has no folder for its own working folder, so where any folder is written

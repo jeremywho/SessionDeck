@@ -1654,3 +1654,97 @@ test('Up and Down recall only from the top and bottom rows the box shows, not on
   assert.match(recallKey, /ArrowUp'\) \{\s*if \(input\.value\.slice\(0, start\)\.includes\('\\n'\) \|\| rowTop\(start\) !== rowTop\(0\)\) return false;/);
   assert.match(recallKey, /else \{\s*if \(input\.value\.slice\(end\)\.includes\('\\n'\) \|\| rowTop\(end\) !== rowTop\(input\.value\.length\)\) return false;/);
 });
+
+// ---- a swarm an Antigravity chat coordinates: the lines its host keeps (made-up content) ----
+
+const { postFolds, swarmWord } = require('../../wwwroot/chat.js');
+const roster = (members, title = 'Made-up swarm') => ({ type: 'system', subtype: 'swarm_roster', title, members });
+const member = (name, state = 'working', activity = '', steps = 1, failed = false) => ({ name, role: 'worker', state, activity, steps, failed });
+const posted = (seq, agent, text, timestamp) => Object.assign({ type: 'system', subtype: 'swarm_post', seq, agent, text }, timestamp ? { timestamp } : {});
+
+test('a swarm is one card, where its first roster came, brought up to date in place by each roster after it', () => {
+  const m = new ChatModel();
+  m.durable(echo('start a swarm'));
+  m.durable(used('s1', 'Swarm', { description: 'add' }));
+  m.durable(roster([member('parser')]));
+  m.durable(said('The swarm is up.'));
+  const card = m.items[2];
+  m.dirty.clear();
+  const rev = card.rev || 0;
+  m.durable(roster([member('docs', 'waiting', '', 0), member('parser', 'working', 'Run the tests', 5, true)], 'Renamed'));
+  assert.deepEqual(kinds(m), ['user', 'tools', 'swarm', 'assistant']);
+  assert.equal(m.items[2], card);
+  assert.equal(card.title, 'Renamed');
+  assert.deepEqual(card.members.map(x => [x.name, x.state, x.activity, x.steps, x.failed]), [['docs', 'waiting', '', 0, false], ['parser', 'working', 'Run the tests', 5, true]]);
+  // Drawn again where it is, as a call is: its rev moves and it is the one thing to draw.
+  assert.ok(card.rev > rev);
+  assert.deepEqual([...m.dirty], [card]);
+  // A member the host could not name is left out, and so is anything that is not a list of members.
+  m.durable(roster([member('parser'), { role: 'worker' }, null]));
+  assert.deepEqual(card.members.map(x => x.name), ['parser']);
+  m.durable(Object.assign(roster(null), { title: 'Still here' }));
+  assert.deepEqual([card.title, card.members], ['Still here', []]);
+  // Starting over forgets it.
+  m.reset();
+  m.durable(roster([member('parser')]));
+  assert.notEqual(m.swarm, card);
+  assert.deepEqual(kinds(m), ['swarm']);
+});
+
+test('posts on the board are shown in the order they come, each once, and say when they were posted', () => {
+  const m = new ChatModel();
+  m.durable(roster([member('parser')]));
+  m.durable(posted(1, 'coordinator', '**Brief**', '2026-03-04T10:05:00.000Z'));
+  m.durable(posted(2, 'parser', 'on it'));
+  m.durable(posted(1, 'coordinator', '**Brief**', '2026-03-04T10:05:00.000Z'));
+  m.durable(posted('x', 'nobody', 'not a post'));
+  const posts = m.items.filter(i => i.kind === 'post');
+  assert.deepEqual(posts.map(p => [p.seq, p.agent, p.text]), [[1, 'coordinator', '**Brief**'], [2, 'parser', 'on it']]);
+  assert.deepEqual(posts.map(p => p.at), [Date.parse('2026-03-04T10:05:00.000Z'), null]);
+  // When it was posted is when the conversation was last heard from, as for a message; a post starts no turn.
+  assert.equal(m.lastAt, Date.parse('2026-03-04T10:05:00.000Z'));
+  assert.deepEqual(kinds(m), ['swarm', 'time', 'post', 'post']);
+  assert.equal(m.state, 'idle');
+});
+
+test('a page of earlier conversation with the swarm in it leaves one card, where the earliest roster put it, and no post twice', () => {
+  const m = new ChatModel();
+  m.durable(Object.assign(said('Later.'), { uuid: 'a2' }));
+  m.durable(roster([member('parser', 'working', 'Run the tests', 5)]));
+  m.durable(posted(2, 'parser', 'on it'));
+  const shown = m.swarm;
+  m.prepend([echo('start a swarm'), roster([member('parser', 'working', '', 1)]), posted(1, 'coordinator', 'brief'), posted(2, 'parser', 'on it')], null);
+  assert.deepEqual(kinds(m), ['user', 'swarm', 'post', 'assistant', 'post']);
+  assert.ok(shown.removed);
+  assert.notEqual(m.swarm, shown);
+  assert.deepEqual(m.swarm.members.map(x => [x.activity, x.steps]), [['Run the tests', 5]]);
+  assert.deepEqual(m.items.filter(i => i.kind === 'post').map(p => p.seq), [1, 2]);
+  // What comes after is drawn on that card, and a post the page had is not shown again when it comes.
+  m.durable(roster([member('parser', 'waiting', '', 6)]));
+  m.durable(posted(1, 'coordinator', 'brief'));
+  assert.deepEqual(kinds(m), ['user', 'swarm', 'post', 'assistant', 'post']);
+  assert.equal(m.swarm.members[0].state, 'waiting');
+  // A page without the swarm changes nothing about the card.
+  const card = m.swarm;
+  m.prepend([echo('earlier still')], null);
+  assert.equal(m.swarm, card);
+  assert.equal(m.items.filter(i => i.kind === 'swarm').length, 1);
+});
+
+test('a member reads as working, waiting or stopped, and none is at work once the session has ended', () => {
+  const m = new ChatModel();
+  m.durable(roster([member('parser'), member('docs', 'waiting'), member('old', 'killed')]));
+  assert.deepEqual(m.swarm.members.map(x => swarmWord(x, m.swarm.ended)), ['working', 'waiting', 'stopped']);
+  const rev = m.swarm.rev || 0;
+  m.exited(0);
+  assert.ok(m.swarm.rev > rev);
+  assert.deepEqual(m.swarm.members.map(x => swarmWord(x, m.swarm.ended)), ['stopped', 'stopped', 'stopped']);
+});
+
+test('a long post is folded to its gist and a short one is shown whole', () => {
+  assert.equal(postFolds('on it'), false);
+  assert.equal(postFolds('x'.repeat(700)), false);
+  assert.equal(postFolds('x'.repeat(701)), true);
+  assert.equal(postFolds(Array(12).fill('line').join('\n')), false);
+  assert.equal(postFolds(Array(13).fill('line').join('\n')), true);
+});

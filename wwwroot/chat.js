@@ -145,6 +145,9 @@
       // (the conversation's start, or where it picks up after a pause).
       this.lastAt = null;
       this.markAt = null;
+      // The swarm this conversation coordinates (Antigravity): its one card, and the board posts already shown.
+      this.swarm = null;
+      this.posted = new Set();
     }
 
     // Something was said at `at`. Times that go backwards (a queued message, results of calls made together) are
@@ -192,6 +195,14 @@
     prepend(lines, next) {
       const older = new ChatModel();
       for (const line of lines) older.durable(line);
+      // One card for the swarm, where its earliest roster put it, saying what the newest says; and no post twice.
+      if (older.swarm && this.swarm) {
+        Object.assign(older.swarm, { title: this.swarm.title, members: this.swarm.members, ended: this.swarm.ended });
+        this.remove(this.swarm);
+        this.swarm = older.swarm;
+      } else if (older.swarm) this.swarm = older.swarm;
+      older.items = older.items.filter(i => i.kind !== 'post' || !this.posted.has(i.seq));
+      for (const seq of older.posted) this.posted.add(seq);
       for (const [id, tool] of older.tools) {
         if (!tool.result) {
           const late = this.orphans.get(id);
@@ -496,7 +507,31 @@
       }
     }
 
+    // Who is in the swarm and what each is doing: drawn where the first roster came, and brought up to date in place.
+    roster(line) {
+      const members = (Array.isArray(line.members) ? line.members : []).filter(m => m && typeof m.name === 'string').map(m => ({
+        name: m.name, role: String(m.role || ''), state: String(m.state || ''), activity: String(m.activity || ''),
+        steps: typeof m.steps === 'number' ? m.steps : 0, failed: m.failed === true,
+      }));
+      const title = String(line.title || '');
+      if (!this.swarm) { this.swarm = this.add({ kind: 'swarm', title, members, ended: false }); return; }
+      this.swarm.title = title;
+      this.swarm.members = members;
+      this.touch(this.swarm);
+    }
+
+    post(line) {
+      const seq = Number(line.seq);
+      if (!Number.isFinite(seq) || this.posted.has(seq)) return;
+      this.posted.add(seq);
+      const at = stampOf(line);
+      this.clock(at);
+      this.add({ kind: 'post', seq, agent: String(line.agent || ''), text: String(line.text || ''), at });
+    }
+
     system(line) {
+      if (line.subtype === 'swarm_roster') { this.roster(line); return; }
+      if (line.subtype === 'swarm_post') { this.post(line); return; }
       if (line.subtype === 'task_started' || line.subtype === 'task_progress' || line.subtype === 'task_notification') {
         // A subagent (or a command left running) reports as a task of the call that started it.
         const tool = this.tools.get(line.tool_use_id);
@@ -530,6 +565,8 @@
         tool.stopped = true;
         this.touch(tool);
       }
+      // The swarm's members ran in the agent's process: none is at work once it has ended.
+      if (this.swarm && !this.swarm.ended) { this.swarm.ended = true; this.touch(this.swarm); }
     }
 
     get state() {
@@ -616,6 +653,19 @@
     // Cut between characters, never through one that takes two units (an emoji).
     const cut = /[\uD800-\uDBFF]/.test(s[GIST_MOST - 2]) ? GIST_MOST - 2 : GIST_MOST - 1;
     return s.slice(0, cut).trimEnd() + '…';
+  }
+
+  // A swarm's board post longer than this is folded to its gist: a coordinator's brief runs to thousands of characters.
+  const POST_FOLD_CHARS = 700, POST_FOLD_LINES = 12;
+  function postFolds(text) {
+    const s = String(text || '');
+    return s.length > POST_FOLD_CHARS || s.split('\n').length > POST_FOLD_LINES;
+  }
+
+  // What a member's row says it is doing. Its run was in the agent's process, so once the session has ended none is.
+  function swarmWord(member, ended) {
+    if (ended || member.state === 'killed') return 'stopped';
+    return member.state === 'waiting' ? 'waiting' : 'working';
   }
 
   function toolBrief(name, input) {
@@ -946,7 +996,7 @@
     if (input.value) input.value = '';
   }
 
-  const api = { HOST_REPLAYS, emptyBox, briefIsProse, thoughtGist, workingText, cellKind, mathAt, ChatModel, timeLabel, since, pauseBefore, PAUSE_MS, LineReader, Wire, toolBrief, textOf, commandQuery, matchCommands, modelInForce, shortModel, lineDiff, runOverview, alwaysOffer, planExits, planText, liveStep, taskRunning, asks, offeredCommands, renameAsked, skillsAsked, skillsNote, reloadNote, modelLabel, Recall, filterSessions, ago, startsOver, clampWide, diffKind };
+  const api = { HOST_REPLAYS, emptyBox, briefIsProse, thoughtGist, postFolds, swarmWord, workingText, cellKind, mathAt, ChatModel, timeLabel, since, pauseBefore, PAUSE_MS, LineReader, Wire, toolBrief, textOf, commandQuery, matchCommands, modelInForce, shortModel, lineDiff, runOverview, alwaysOffer, planExits, planText, liveStep, taskRunning, asks, offeredCommands, renameAsked, skillsAsked, skillsNote, reloadNote, modelLabel, Recall, filterSessions, ago, startsOver, clampWide, diffKind };
   if (typeof module !== 'undefined' && module.exports) { module.exports = api; return; }
 
   // ================= the page side =================
@@ -1584,8 +1634,60 @@
         }
         case 'tools': return renderRun(item, node);
         case 'tool': return renderTool(item, openIn(node));
+        case 'swarm': return renderSwarm(item, node);
+        case 'post': return node || renderPost(item);
       }
       return node || h('div');
+    }
+
+    // The swarm's card, redrawn inside the element it already has: a title, and a row for each member.
+    function renderSwarm(item, node) {
+      node = node || h('div', 'swarm');
+      node.textContent = '';
+      const words = item.members.map(m => swarmWord(m, item.ended));
+      const working = words.filter(w => w === 'working').length;
+      const head = h('div', 'swarm-head');
+      head.append(h('span', 'swarm-word', 'Swarm'), h('span', 'swarm-title', item.title));
+      head.appendChild(h('span', 'swarm-count', `${item.members.length} ${item.members.length === 1 ? 'member' : 'members'}` + (working ? `, ${working} working` : '')));
+      node.appendChild(head);
+      if (!item.members.length) node.appendChild(h('div', 'swarm-none', 'No members yet'));
+      item.members.forEach((m, i) => {
+        const row = h('div', 'swarm-member');
+        row.dataset.state = words[i];
+        if (m.failed && words[i] !== 'stopped') row.dataset.failed = '';
+        const who = h('div', 'swarm-who');
+        who.appendChild(h('span', 'swarm-name', m.name));
+        if (m.role) who.appendChild(h('span', 'swarm-role', m.role));
+        who.append(h('span', 'swarm-state', m.failed && words[i] !== 'stopped' ? words[i] + ', last step failed' : words[i]),
+          h('span', 'swarm-steps', m.steps === 1 ? '1 step' : `${m.steps} steps`));
+        row.appendChild(who);
+        if (words[i] === 'working' && m.activity) {
+          const doing = h('div', 'swarm-activity', m.activity);
+          doing.title = m.activity;
+          row.appendChild(doing);
+        }
+        node.appendChild(row);
+      });
+      return node;
+    }
+
+    // A post on the swarm's board: who posted it, then what it says. A long one opens from its first sentence.
+    function renderPost(item) {
+      const node = h('div', 'swarm-post');
+      const head = h('div', 'post-head');
+      head.append(h('span', 'post-agent', item.agent || 'unnamed'), h('span', 'post-seq', '#' + item.seq));
+      if (item.at) head.title = fullTime(item.at);
+      node.appendChild(head);
+      const body = h('div', 'md post-text');
+      body.innerHTML = markdown(item.text, !opts.touch);
+      decorate(body, true);
+      if (!postFolds(item.text)) { node.appendChild(body); return node; }
+      const fold = h('details', 'post-fold');
+      const summary = h('summary');
+      summary.append(h('span', 'post-gist', thoughtGist(item.text)), h('span', 'post-more'));
+      fold.append(summary, body);
+      node.appendChild(fold);
+      return node;
     }
 
     // Links open outside, code blocks get a copy button, and a finished block in a named language is coloured.
