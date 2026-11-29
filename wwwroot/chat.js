@@ -1238,7 +1238,14 @@
     addImage.hidden = true;
     row.append(addImage, picker, modelPick, effortPick, modePick, stateText, action);
     card.append(menu, shelf, input, row);
-    compose.appendChild(card);
+    // Back to the latest message, for a reader who has scrolled up; it carries a dot once something new has come below.
+    const toLatest = h('button', 'chat-to-latest');
+    toLatest.type = 'button';
+    toLatest.title = 'Jump to the latest message';
+    toLatest.setAttribute('aria-label', 'Jump to the latest message');
+    toLatest.innerHTML = '<svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path d="M8 3v10M3.5 8.5 8 13l4.5-4.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+    toLatest.hidden = true;
+    compose.append(toLatest, card);
     el.append(scroll, compose);
 
     const ARROW = '<svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path d="M8 13V3.5M3.5 8 8 3.5 12.5 8" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>';
@@ -1277,7 +1284,25 @@
     let atLatest = true, heightSeen = scroll.clientHeight;
     // A scroll reported while the area is changing height (a phone's keyboard coming up) is the browser's doing,
     // not the reader's: it must not be read as their having left the latest message, or they are left behind.
-    scroll.addEventListener('scroll', () => { if (scroll.clientHeight === heightSeen) atLatest = nearBottom(); });
+    scroll.addEventListener('scroll', () => {
+      const below = scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight;
+      if (scroll.clientHeight === heightSeen) atLatest = below < 60;
+      showToLatest(below > TO_LATEST_FROM);
+    }, { passive: true });
+    // A few lines up is still reading the latest; the button shows from about this far.
+    const TO_LATEST_FROM = 240;
+    let newBelow = false;
+    function showToLatest(show) {
+      if (!show) newBelow = false;
+      if (toLatest.hidden === show) toLatest.hidden = !show;
+      if (toLatest.classList.contains('news') !== (show && newBelow)) toLatest.classList.toggle('news', show && newBelow);
+    }
+    toLatest.addEventListener('click', () => {
+      atLatest = true;
+      scroll.scrollTop = scroll.scrollHeight;
+      showToLatest(false);
+      if (!opts.touch && !input.disabled) input.focus({ preventScroll: true });
+    });
     // A table too wide for the pane scrolls sideways (chat.css). The edge it is cut at fades, so it reads as going on
     // and not as all there is. Every table is read before any is written to, so it is one layout however many there are.
     function edges(tables) {
@@ -1428,6 +1453,8 @@
       paintTail();
       unsettled = hidden;
       if (stick && !hidden) scroll.scrollTop = scroll.scrollHeight;
+      // Something came while the reader was further up: the button says so, without anyone measuring for it.
+      if (!stick && drawn.length && !newBelow) { newBelow = true; if (!toLatest.hidden) toLatest.classList.add('news'); }
     }
 
     function markText(item) { return timeLabel(item.at, now()); }

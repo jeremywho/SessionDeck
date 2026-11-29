@@ -120,7 +120,7 @@ session's commands (arrows to move, Tab to complete, Enter to run); the model, e
 mode under the message box change the running session; a pasted image is attached and sent with
 the message. Typing `/resume` lists the other conversations in the session's folder, whether a chat or a
 terminal session had them (type to filter, Enter to open): the chat moves to the one you pick, in
-the same tab. Drag the thin line at either edge of the conversation (it shows when the pointer is over the
+the same tab. Scrolled up in a chat, a round button above the message box takes you back to the latest message; a dot on it means something new came below. Drag the thin line at either edge of the conversation (it shows when the pointer is over the
 pane) to make the text wider or narrower; double-click it to go back. A subagent is a line of its
 own that says what it is doing now and opens to its
 calls. **Load earlier messages** at the top reads back through the whole conversation, a page at a

@@ -169,7 +169,11 @@
 .chat .answer { color: var(--fg2); }
 .chat .answer b { color: var(--fg); font-weight: 600; }
 
-.chat-compose { flex: none; max-width: var(--chat-wide); width: 100%; box-sizing: border-box; margin: 0 auto; padding: 4px var(--chat-side) 16px; }
+.chat-compose { position: relative; flex: none; max-width: var(--chat-wide); width: 100%; box-sizing: border-box; margin: 0 auto; padding: 4px var(--chat-side) 16px; }
+.chat button.chat-to-latest { position: absolute; left: 50%; bottom: calc(100% + 6px); transform: translateX(-50%); z-index: 4; display: grid; place-items: center; width: 34px; height: 34px; padding: 0; border-radius: 50%; background: var(--chat-raised); border: 1px solid var(--pr-line-strong); color: var(--fg2); cursor: pointer; box-shadow: 0 2px 8px rgba(0, 0, 0, 0.35); }
+.chat button.chat-to-latest:hover { color: var(--fg); }
+.chat button.chat-to-latest[hidden] { display: none; }
+.chat button.chat-to-latest.news::after { content: ""; position: absolute; top: 1px; right: 1px; width: 9px; height: 9px; border-radius: 50%; background: var(--pr-blue); }
 .chat .composer { position: relative; background: var(--chat-raised); border: 1px solid var(--pr-line-strong); border-radius: 16px; padding: 12px 12px 8px 16px; }
 .chat .composer:focus-within { border-color: var(--pr-blue); }
 .chat .composer textarea { display: block; width: 100%; box-sizing: border-box; font: inherit; color: var(--fg); background: transparent; border: 0; outline: 0; padding: 0; margin: 0; resize: none; min-height: 1.65em; scrollbar-width: thin; }
@@ -316,6 +320,7 @@
 .pane.chat.touch .composer-row > * { grid-row: 2; }
 .pane.chat.touch .composer-state { grid-row: 1; grid-column: 1 / -1; margin: 0; padding: 0 2px 6px; font-size: 0.9375em; }
 .pane.chat.touch .composer-state:empty { display: none; }
+.pane.chat.touch button.chat-to-latest { width: 40px; height: 40px; }
 .pane.chat.touch button.chat-attach { width: 36px; height: 36px; margin: 0; background: var(--chat-tint); }
 .pane.chat.touch select.pick { max-width: 100%; min-height: 36px; font-size: 16px; padding: 6px 20px 6px 8px; border-radius: 8px; background-color: var(--chat-tint); background-position: right 6px center; }
 .pane.chat.touch .pick-ruler { font-size: 16px; }
