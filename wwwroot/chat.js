@@ -145,7 +145,6 @@
       // (the conversation's start, or where it picks up after a pause).
       this.lastAt = null;
       this.markAt = null;
-      // The swarm this conversation coordinates (Antigravity): its one card, and the board posts already shown.
       this.swarm = null;
       this.posted = new Set();
     }
@@ -507,7 +506,6 @@
       }
     }
 
-    // Who is in the swarm and what each is doing: drawn where the first roster came, and brought up to date in place.
     roster(line) {
       const members = (Array.isArray(line.members) ? line.members : []).filter(m => m && typeof m.name === 'string').map(m => ({
         name: m.name, role: String(m.role || ''), state: String(m.state || ''), activity: String(m.activity || ''),
@@ -565,7 +563,6 @@
         tool.stopped = true;
         this.touch(tool);
       }
-      // The swarm's members ran in the agent's process: none is at work once it has ended.
       if (this.swarm && !this.swarm.ended) { this.swarm.ended = true; this.touch(this.swarm); }
     }
 
@@ -1640,7 +1637,6 @@
       return node || h('div');
     }
 
-    // The swarm's card, redrawn inside the element it already has: a title, and a row for each member.
     function renderSwarm(item, node) {
       node = node || h('div', 'swarm');
       node.textContent = '';
@@ -1671,7 +1667,6 @@
       return node;
     }
 
-    // A post on the swarm's board: who posted it, then what it says. A long one opens from its first sentence.
     function renderPost(item) {
       const node = h('div', 'swarm-post');
       const head = h('div', 'post-head');

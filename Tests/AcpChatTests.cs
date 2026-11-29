@@ -2535,7 +2535,6 @@ public class AcpChatTests
         Assert.Equal("call_sp1", Str(lines[0], "uuid"));
     }
 
-    // ---- a swarm ----
 
     static AgyMember Worker(string name, string state = "working", string activity = "", int steps = 1, DateTime? heard = null, string role = "worker") => new(name, role, state, activity, steps, false, heard);
     static AgyPost Posted(long seq, string agent, string text, DateTime? at = null) => new(seq, agent, text, at);
@@ -2543,7 +2542,6 @@ public class AcpChatTests
     static string? Sub(JsonElement line) => Type(line) == "system" ? Str(line, "subtype") : null;
     static long Seq(JsonElement line) => line.GetProperty("seq").GetInt64();
 
-    /// <summary>A chat whose first turn, in which the agent set a swarm going, is over.</summary>
     static (AcpChat Chat, HostRecord Record) Rested()
     {
         var (chat, record, _) = OpenWith("Agy");
@@ -2566,19 +2564,15 @@ public class AcpChatTests
         Assert.Equal(new[] { "name", "role", "state", "activity", "steps", "failed" }, roster.GetProperty("members")[0].EnumerateObject().Select(p => p.Name));
         Assert.Equal(new[] { ("docs", "worker", "waiting", "", 0, false), ("parser", "worker", "working", "Read lexer.rs", 4, false) },
             roster.GetProperty("members").EnumerateArray().Select(m => (Str(m, "name"), Str(m, "role"), Str(m, "state"), Str(m, "activity"), m.GetProperty("steps").GetInt32(), m.GetProperty("failed").GetBoolean())));
-        // Each post with when it was posted; one with no time has none.
         Assert.Equal((1L, "coordinator", "**Brief**", "2026-11-13T13:00:07.000Z"), (Seq(first[1]), Str(first[1], "agent"), Str(first[1], "text"), When(first[1])));
         Assert.Equal((2L, "on it", (string?)null), (Seq(first[2]), Str(first[2], "text"), When(first[2])));
         Assert.False(first[1].TryGetProperty("history", out _));
 
-        // Told again with what was told before, only what is new is kept.
         Assert.Empty(Kept(chat.Outside(Swarmed(AgyId, null, Posted(1, "coordinator", "**Brief**", said), Posted(2, "parser", "on it")), record, After(9))));
         Assert.Equal(new[] { 3L }, Kept(chat.Outside(Swarmed(AgyId, null, Posted(2, "parser", "on it"), Posted(3, "coordinator", "@parser next")), record, After(10))).Select(Seq));
-        // A roster that shows nothing new is not kept again; one that does is.
         Assert.Empty(Kept(chat.Outside(Swarmed(AgyId, new[] { docs, Worker("parser", activity: "Read lexer.rs", steps: 4, heard: After(11)) }), record, After(11))));
         var moved = Kept(chat.Outside(Swarmed(AgyId, new[] { docs, Worker("parser", activity: "Run the tests", steps: 5, heard: After(12)) }), record, After(12))).Single();
         Assert.Equal(("swarm_roster", "Run the tests"), (Sub(moved), Str(moved.GetProperty("members")[1], "activity")));
-        // About another conversation: nothing.
         Assert.Empty(chat.Outside(Swarmed(AgyOther, new[] { docs }, Posted(9, "x", "y")), record, After(13)));
     }
 
@@ -2588,30 +2582,24 @@ public class AcpChatTests
         var (chat, record) = Rested();
         chat.Outside(Swarmed(AgyId, new[] { Worker("parser", heard: After(10)) }), record, After(10));
         Assert.Equal("scheduled", record.AgentStatus);
-        // Its run over, waiting on the board: nothing is at work.
         chat.Outside(Swarmed(AgyId, new[] { Worker("parser", "waiting", steps: 2, heard: After(20)) }), record, After(20));
         Assert.Equal("idle", record.AgentStatus);
-        // Woken by a post.
         chat.Outside(Swarmed(AgyId, new[] { Worker("parser", steps: 3, heard: After(30)) }), record, After(30));
         Assert.Equal("scheduled", record.AgentStatus);
-        // Silent for as long as a long command might take, and no longer, it is waited on.
         chat.Tick(record, After(30 + 29 * 60));
         Assert.Equal("scheduled", record.AgentStatus);
         chat.Tick(record, After(30 + 30 * 60));
         Assert.Equal("idle", record.AgentStatus);
 
-        // Killed, it is not waited on.
         var (killed, killedRecord) = Rested();
         killed.Outside(Swarmed(AgyId, new[] { Worker("parser", heard: After(10)) }), killedRecord, After(10));
         killed.Outside(Swarmed(AgyId, new[] { Worker("parser", "killed", steps: 2, heard: After(11)) }), killedRecord, After(11));
         Assert.Equal("idle", killedRecord.AgentStatus);
 
-        // One whose every step was there before this process looked was left by an earlier one: nothing runs it now.
         var (left, leftRecord) = Rested();
         left.Outside(Swarmed(AgyId, new[] { Worker("parser", heard: null) }), leftRecord, After(10));
         Assert.Equal("idle", leftRecord.AgentStatus);
 
-        // During a turn the turn says what the session is; when it ends, the member at work does.
         var (during, duringRecord, _) = OpenWith("Agy");
         var turn = Prompt(during, duringRecord, "start a swarm");
         during.Outside(Swarmed(AgyId, new[] { Worker("parser", heard: After(3)) }), duringRecord, After(3));
@@ -2636,7 +2624,7 @@ public class AcpChatTests
         var posts = new[] { Posted(2, "parser", "[done] parsed", new DateTime(2026, 3, 4, 10, 25, 0, DateTimeKind.Utc)), Posted(1, "coordinator", "**Brief**", new DateTime(2026, 3, 4, 10, 5, 0, DateTimeKind.Utc)) };
         disk.Swarms[AgyOther] = new AgySwarmNews("Made-up swarm", members, posts);
 
-        (AcpChat Chat, HostRecord Record, List<JsonElement> Lines) Reopen(int budget)
+        (AcpChat Chat, HostRecord Record, List<JsonElement> Lines, List<JsonElement> Seed) Reopen(int budget)
         {
             var chat = new AcpChat("Agy", Cwd, "", "", "", "", budget, disk: disk);
             var record = new HostRecord();
@@ -2648,33 +2636,85 @@ public class AcpChatTests
             chat.FromCli(J(Update(AgyOther, Text("agent_message_chunk", "The swarm is up."))), record, T0);
             chat.FromCli(J(Update(AgyOther, Text("user_message_chunk", "how is it going"))), record, T0);
             chat.FromCli(J(Update(AgyOther, Text("agent_message_chunk", "Two posts so far."))), record, T0);
-            var lines = Seeded(chat.FromCli(J(Response(Id(load), AgyLoaded)), record, T0)).Lines.Select(L).ToList();
-            return (chat, record, lines);
+            var seed = Seeded(chat.FromCli(J(Response(Id(load), AgyLoaded)), record, T0)).Lines.Select(L).ToList();
+            return (chat, record, seed.Concat(Kept(chat.Tick(record, After(2)))).ToList(), seed);
         }
 
-        var (reopened, record, lines) = Reopen(1_000_000);
-        // The roster after the call that set the swarm up, each post ahead of what was said after it.
+        var (reopened, record, lines, seeded) = Reopen(1_000_000);
+        Assert.Equal(lines.Count - 1, seeded.Count);
         Assert.Equal(new[] { "user", "assistant", "user", "swarm_roster", "assistant", "swarm_post", "user", "assistant", "swarm_post" }, lines.Select(l => Sub(l) ?? Type(l)));
         Assert.Equal(("Swarm", 1L, 2L), (Str(Block(lines[1]), "name"), Seq(lines[5]), Seq(lines[8])));
         Assert.Equal(("parser", 7), (Str(lines[3].GetProperty("members")[0], "name"), lines[3].GetProperty("members")[0].GetProperty("steps").GetInt32()));
         Assert.Equal("2026-03-04T10:05:00.000Z", When(lines[5]));
         Assert.All(lines, l => Assert.True(l.GetProperty("history").GetBoolean()));
-        // A member of an earlier process is not at work for this one.
         Assert.Equal("idle", record.AgentStatus);
 
-        // What the watch then reads of the same swarm says nothing twice; a post made since is kept.
         Assert.Empty(Kept(reopened.Outside(Swarmed(AgyOther, members, posts), record, After(1))));
         Assert.Equal(new[] { 3L }, Kept(reopened.Outside(Swarmed(AgyOther, members, posts.Append(Posted(3, "coordinator", "@parser more")).ToArray()), record, After(2))).Select(Seq));
 
-        // Shown from partway in, the conversation still has its card: the roster is kept with what is shown, once.
-        var (_, _, cut) = Reopen(700);
+        var (_, _, cut, _) = Reopen(700);
         Assert.Equal("user", Type(cut[0]));
         Assert.Single(cut, l => Sub(l) == "swarm_roster");
         Assert.DoesNotContain(cut, l => Type(l) == "assistant" && Str(Block(l), "type") == "tool_use");
 
-        // A conversation with no swarm on disk is replayed as it came.
         disk.Swarms.Clear();
         Assert.DoesNotContain(Reopen(1_000_000).Lines, l => Type(l) == "system");
+    }
+
+    [Fact]
+    public void A_swarm_set_up_in_the_part_of_a_replay_that_comes_after_the_answer_is_placed_among_that_part()
+    {
+        // Antigravity answers session/load before a long replay is over (measured, 1.5.13): the swarm's own calls, and
+        // everything said since, can be in what follows the answer.
+        var disk = new Disk();
+        disk.Kept[AgyOther] = StepsOf(
+            AgyDiskTests.Asked(0, "2026-03-04T09:00:05Z", "question 1"), AgyDiskTests.Planned(1, "2026-03-04T09:00:07Z", "answer 1"),
+            AgyDiskTests.Asked(2, "2026-03-04T10:00:05Z", "start a swarm"), AgyDiskTests.Planned(3, "2026-03-04T10:00:30Z", "The swarm is up."),
+            AgyDiskTests.Asked(4, "2026-03-04T10:20:00Z", "how is it going"), AgyDiskTests.Planned(5, "2026-03-04T10:20:09Z", "Two posts so far."));
+        disk.Swarms[AgyOther] = new AgySwarmNews("Made-up swarm", new[] { Worker("parser") }, new[]
+        {
+            Posted(1, "coordinator", "**Brief**", new DateTime(2026, 3, 4, 10, 5, 0, DateTimeKind.Utc)), Posted(2, "parser", "[done] parsed", new DateTime(2026, 3, 4, 10, 25, 0, DateTimeKind.Utc)),
+        });
+        (AcpChat Chat, HostRecord Record, List<JsonElement> Seed, List<JsonElement> Late) Replayed(int budget)
+        {
+            var chat = new AcpChat("Agy", Cwd, "", "", "", "", budget, disk: disk);
+            var record = new HostRecord();
+            var create = Sent(chat.FromCli(J(Response(Id(Sent(chat.Start()).Single()), AgyInit)), record, T0)).Single();
+            chat.FromCli(J(Response(Id(create), AgyNew)), record, T0);
+            var load = Sent(chat.Resume("r1", AgyOther, "viewer-a")).Single();
+            chat.FromCli(J(Update(AgyOther, Text("user_message_chunk", "question 1"))), record, T0);
+            chat.FromCli(J(Update(AgyOther, Text("agent_message_chunk", "answer 1"))), record, T0);
+            var seed = Seeded(chat.FromCli(J(Response(Id(load), AgyLoaded)), record, T0)).Lines.Select(L).ToList();
+            chat.FromCli(J(Update(AgyOther, Text("user_message_chunk", "start a swarm"))), record, T0.AddMilliseconds(100));
+            chat.FromCli(J(Update(AgyOther, SwarmCall("call_sw1"))), record, T0.AddMilliseconds(100));
+            chat.FromCli(J(Update(AgyOther, Text("agent_message_chunk", "The swarm is up."))), record, T0.AddMilliseconds(100));
+            chat.FromCli(J(Update(AgyOther, Text("user_message_chunk", "how is it going"))), record, T0.AddMilliseconds(200));
+            chat.FromCli(J(Update(AgyOther, Text("agent_message_chunk", "Two posts so far."))), record, T0.AddMilliseconds(200));
+            return (chat, record, seed, Kept(chat.Tick(record, After(2))));
+        }
+
+        var (chat, record, seed, late) = Replayed(2 * 1024 * 1024);
+        Assert.Equal(new[] { "user", "assistant" }, seed.Select(Type));
+        Assert.Equal(new[] { "user", "assistant", "user", "swarm_roster", "assistant", "swarm_post", "user", "assistant", "swarm_post" }, late.Select(l => Sub(l) ?? Type(l)));
+        Assert.Equal(("Swarm", 1L, 2L), (Str(Block(late[1]), "name"), Seq(late[5]), Seq(late[8])));
+        Assert.All(late, l => Assert.True(l.GetProperty("history").GetBoolean()));
+        Assert.Empty(Kept(chat.Tick(record, After(3))));
+        Assert.Empty(Kept(chat.Outside(Swarmed(AgyOther, new[] { Worker("parser") }, Posted(1, "coordinator", "**Brief**"), Posted(2, "parser", "[done] parsed")), record, After(4))));
+
+        var (_, _, _, longer) = Replayed(600);
+        Assert.Equal(2, longer.Count(l => Sub(l) == "swarm_roster"));
+        Assert.Equal("swarm_roster", Sub(longer[^1]));
+
+        var cut = new AcpChat("Agy", Cwd, "", "", "", "", disk: disk);
+        var cutRecord = new HostRecord();
+        var made = Sent(cut.FromCli(J(Response(Id(Sent(cut.Start()).Single()), AgyInit)), cutRecord, T0)).Single();
+        cut.FromCli(J(Response(Id(made), AgyNew)), cutRecord, T0);
+        var opening = Sent(cut.Resume("r1", AgyOther, "viewer-a")).Single();
+        cut.FromCli(J(Update(AgyOther, Text("user_message_chunk", "start a swarm"))), cutRecord, T0);
+        cut.FromCli(J(Update(AgyOther, SwarmCall("call_sw1"))), cutRecord, T0);
+        Assert.DoesNotContain(Seeded(cut.FromCli(J(Response(Id(opening), AgyLoaded)), cutRecord, T0)).Lines.Select(L), l => Type(l) == "system");
+        cut.FromCli(J(Update(AgyOther, Text("agent_message_chunk", "The swarm is up."))), cutRecord, T0.AddMilliseconds(100));
+        Assert.Equal(new[] { "swarm_roster", "assistant", "swarm_post", "swarm_post" }, Kept(cut.Tick(cutRecord, After(2))).Select(l => Sub(l) ?? Type(l)));
     }
 
     [Fact]
@@ -2688,7 +2728,6 @@ public class AcpChatTests
         chat.FromCli(J(Response(Id(load), AgyLoaded)), record, After(12));
         Assert.Equal("idle", record.AgentStatus);
         Assert.Empty(chat.Outside(Swarmed(AgyId, members, Posted(3, "coordinator", "more")), record, After(13)));
-        // The other conversation's swarm is its own: its posts and roster are new here.
         Assert.Equal(new[] { "swarm_roster", "swarm_post", "swarm_post" }, Kept(chat.Outside(Swarmed(AgyOther, members, Posted(1, "coordinator", "brief"), Posted(2, "parser", "on it")), record, After(14))).Select(Sub));
     }
 }

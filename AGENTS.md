@@ -662,9 +662,11 @@ default login only; desktop only. Measured against Claude Code 2.1.322.
       (`AgyMember.HeardAt`), and for up to `HelperQuiet` after that. What a reopened conversation finds was left by an
       earlier process.
     - A reopened conversation (`AcpChat.WithSwarm`) reads its posts and latest roster from disk: the roster after the
-      first `Swarm` call, each post ahead of the first message of the conversation said after it. A roster cut off
-      with the start of the conversation is put after the first message shown, so what is shown has its card.
-      Not covered: replay that arrives after the answer to `session/load` is not put among the posts.
+      first `Swarm` call, each post ahead of the first message of the conversation said after it. Antigravity answers
+      `session/load` before a long replay is over (above), and a coordinator's conversation is long, so whatever
+      would go after the last line replayed by then waits for the rest (`_swarmLate`) and is placed among it in
+      `EndTail`. A roster cut off with the start of what is shown is put after its first message; one followed by
+      more than the scrollback keeps is said once more at the end. Either way what is shown has its card.
     - The pane: one `swarm` item, a card updated in place through `touch` (`prepend` keeps the earliest card's place
       and the newest roster); a `post` item each (name, `#seq`, the text as markdown, folded to its `thoughtGist` past
       700 characters or 12 lines). Once the session has ended every member reads `stopped`.

@@ -239,7 +239,6 @@
 .chat .sub { display: flex; flex-direction: column; gap: 4px; padding-left: 12px; border-left: 1px solid var(--pr-line); }
 .chat .sub-said { color: var(--fg3); font-size: 0.875em; overflow-wrap: anywhere; }
 
-/* A swarm this conversation runs (Antigravity): one card for who is in it, and the posts on its board. */
 .chat .swarm { display: flex; flex-direction: column; gap: 8px; min-width: 0; padding: 12px 16px; background: var(--chat-raised); border-radius: 14px; font-size: 0.9em; }
 .chat .swarm-head { display: flex; flex-wrap: wrap; align-items: baseline; column-gap: 10px; row-gap: 2px; min-width: 0; }
 .chat .swarm-word { font-weight: 600; }

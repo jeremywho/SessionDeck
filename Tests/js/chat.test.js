@@ -1655,7 +1655,6 @@ test('Up and Down recall only from the top and bottom rows the box shows, not on
   assert.match(recallKey, /else \{\s*if \(input\.value\.slice\(end\)\.includes\('\\n'\) \|\| rowTop\(end\) !== rowTop\(input\.value\.length\)\) return false;/);
 });
 
-// ---- a swarm an Antigravity chat coordinates: the lines its host keeps (made-up content) ----
 
 const { postFolds, swarmWord } = require('../../wwwroot/chat.js');
 const roster = (members, title = 'Made-up swarm') => ({ type: 'system', subtype: 'swarm_roster', title, members });
@@ -1676,15 +1675,12 @@ test('a swarm is one card, where its first roster came, brought up to date in pl
   assert.equal(m.items[2], card);
   assert.equal(card.title, 'Renamed');
   assert.deepEqual(card.members.map(x => [x.name, x.state, x.activity, x.steps, x.failed]), [['docs', 'waiting', '', 0, false], ['parser', 'working', 'Run the tests', 5, true]]);
-  // Drawn again where it is, as a call is: its rev moves and it is the one thing to draw.
   assert.ok(card.rev > rev);
   assert.deepEqual([...m.dirty], [card]);
-  // A member the host could not name is left out, and so is anything that is not a list of members.
   m.durable(roster([member('parser'), { role: 'worker' }, null]));
   assert.deepEqual(card.members.map(x => x.name), ['parser']);
   m.durable(Object.assign(roster(null), { title: 'Still here' }));
   assert.deepEqual([card.title, card.members], ['Still here', []]);
-  // Starting over forgets it.
   m.reset();
   m.durable(roster([member('parser')]));
   assert.notEqual(m.swarm, card);
@@ -1701,7 +1697,6 @@ test('posts on the board are shown in the order they come, each once, and say wh
   const posts = m.items.filter(i => i.kind === 'post');
   assert.deepEqual(posts.map(p => [p.seq, p.agent, p.text]), [[1, 'coordinator', '**Brief**'], [2, 'parser', 'on it']]);
   assert.deepEqual(posts.map(p => p.at), [Date.parse('2026-03-04T10:05:00.000Z'), null]);
-  // When it was posted is when the conversation was last heard from, as for a message; a post starts no turn.
   assert.equal(m.lastAt, Date.parse('2026-03-04T10:05:00.000Z'));
   assert.deepEqual(kinds(m), ['swarm', 'time', 'post', 'post']);
   assert.equal(m.state, 'idle');
@@ -1719,12 +1714,10 @@ test('a page of earlier conversation with the swarm in it leaves one card, where
   assert.notEqual(m.swarm, shown);
   assert.deepEqual(m.swarm.members.map(x => [x.activity, x.steps]), [['Run the tests', 5]]);
   assert.deepEqual(m.items.filter(i => i.kind === 'post').map(p => p.seq), [1, 2]);
-  // What comes after is drawn on that card, and a post the page had is not shown again when it comes.
   m.durable(roster([member('parser', 'waiting', '', 6)]));
   m.durable(posted(1, 'coordinator', 'brief'));
   assert.deepEqual(kinds(m), ['user', 'swarm', 'post', 'assistant', 'post']);
   assert.equal(m.swarm.members[0].state, 'waiting');
-  // A page without the swarm changes nothing about the card.
   const card = m.swarm;
   m.prepend([echo('earlier still')], null);
   assert.equal(m.swarm, card);

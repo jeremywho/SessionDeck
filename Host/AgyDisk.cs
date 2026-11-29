@@ -114,7 +114,6 @@ internal sealed class AgyDisk : IAgentDisk
 
     delegate T? LineOf<T>(ReadOnlySpan<byte> line) where T : class;
 
-    /// <summary>What the whole lines after byte <paramref name="offset"/> hold; a line still being written is left for the next look.</summary>
     static List<T> Lines<T>(string path, ref long offset, LineOf<T> parse) where T : class
     {
         var found = new List<T>();
@@ -141,15 +140,12 @@ internal sealed class AgyDisk : IAgentDisk
 
     string SwarmDir(string conversation) => Path.Combine(Kept(conversation), "swarm");
 
-    /// <summary>Whether the conversation coordinates a swarm: the swarm's folder is under the coordinator's conversation.</summary>
+    /// <summary>The swarm's folder is under the coordinator's conversation only: a worker's conversation has none.</summary>
     public bool HasSwarm(string conversation) => IsConversation(conversation) && Directory.Exists(SwarmDir(conversation));
 
     public AgySwarmNews? Swarm(string conversation) => new AgySwarmReader(this, conversation).Read(DateTime.UtcNow);
 
-    /// <summary>
-    /// The posts on the swarm's board after byte <paramref name="offset"/>. The board is appended to; one that is
-    /// shorter than what was read of it was written again, and is read from the start.
-    /// </summary>
+    /// <summary>Antigravity's pane allows for the board being written again (its "rewrite epoch"): one shorter than what was read is read from the start.</summary>
     public List<AgyPost> Posts(string conversation, ref long offset)
     {
         if (!IsConversation(conversation)) return new List<AgyPost>();
@@ -162,7 +158,6 @@ internal sealed class AgyDisk : IAgentDisk
         return Lines(path, ref offset, AgyPost.Parse);
     }
 
-    /// <summary>Who is in the swarm, as its <c>members.json</c> says; null when it cannot be read whole.</summary>
     public AgyRoster? Roster(string conversation)
     {
         if (!IsConversation(conversation)) return null;

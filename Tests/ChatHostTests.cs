@@ -845,7 +845,6 @@ public class ChatHostTests : IDisposable
         Assert.Equal(("Made-up swarm", "parser"), (roster.GetProperty("title").GetString(), roster.GetProperty("members").EnumerateArray().Single().GetProperty("name").GetString()));
         Assert.Equal("idle", Record().AgentStatus);
 
-        // The member writes its first step and a post is made: the roster again, the new post once, and the session at work.
         Directory.CreateDirectory(Path.Combine(brain, Member, ".system_generated", "logs"));
         File.WriteAllText(Path.Combine(brain, Member, ".system_generated", "logs", "transcript.jsonl"), AgyDiskTests.Notice(0, "2026-03-04T11:00:06Z", "your brief") + "\n");
         File.AppendAllText(board, AgyDiskTests.Post(2, "parser", "on it", "2026-03-04 11:01:00") + "\n");
@@ -853,14 +852,12 @@ public class ChatHostTests : IDisposable
         Assert.Equal(new[] { 2L }, Posts(next));
         await RecordWhen(r => r.AgentStatus == "scheduled");
 
-        // A viewer that attaches now (a phone) reads each post once, and the scrollback has what the first one was sent.
         using (var later = await Viewer.Attach(Record(), after: 0))
         {
             await later.Pump(() => Posts(later.Lines).Count() >= 2);
             Assert.Equal(new[] { 1L, 2L }, Posts(later.Lines));
             Assert.InRange(later.Lines.Count(l => Sub(l) == "swarm_roster"), 1, 2);
         }
-        // Nothing new on disk, nothing more said.
         await Task.Delay(2500);
         using (var again = await Viewer.Attach(Record(), after: 0))
         {

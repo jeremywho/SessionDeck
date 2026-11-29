@@ -5,10 +5,8 @@ using System.Text.RegularExpressions;
 
 namespace SessionDeck.Host;
 
-/// <summary>A post on a swarm's board: <c>{seq, agent, text, time, kind, request_id}</c>, one per line of <c>board.jsonl</c>.</summary>
 internal sealed record AgyPost(long Seq, string Agent, string Text, DateTime? At)
 {
-    /// <summary>More than this of a post is not kept: the rest is cut, and the cut is said.</summary>
     internal const int Most = 64 * 1024;
 
     public static AgyPost? Parse(ReadOnlySpan<byte> line)
@@ -34,10 +32,8 @@ internal sealed record AgyPost(long Seq, string Agent, string Text, DateTime? At
         e.ValueKind == JsonValueKind.Object && e.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() ?? "" : "";
 }
 
-/// <summary>A member as <c>members.json</c> names it.</summary>
 internal sealed record AgyRosterEntry(string Name, string Conversation, string Role, bool Killed, string WakeMode);
 
-/// <summary>The swarm's title and who is in it, in the order the file lists them.</summary>
 internal sealed record AgyRoster(string Title, List<AgyRosterEntry> Members)
 {
     internal static AgyRoster? Parse(JsonElement root)
@@ -56,27 +52,17 @@ internal sealed record AgyRoster(string Title, List<AgyRosterEntry> Members)
     }
 }
 
-/// <summary>
-/// A member of a swarm as the deck shows it. <see cref="HeardAt"/> is when this process last saw it write a
-/// step, and null when it has written none since this process began to watch: what an earlier process left
-/// says nothing of whether the member is running now.
-/// </summary>
+/// <summary><see cref="HeardAt"/> is null until this process sees the member write a step: an earlier process's steps say nothing of whether it runs now.</summary>
 internal sealed record AgyMember(string Name, string Role, string State, string Activity, int Steps, bool Failed, DateTime? HeardAt);
 
-/// <summary>What is new about a swarm: posts not told of before, and its members when anything shown of them changed (else null).</summary>
+/// <summary><see cref="Members"/> is null when nothing shown of them changed since the last news.</summary>
 internal sealed record AgySwarmNews(string Title, IReadOnlyList<AgyMember>? Members, IReadOnlyList<AgyPost> Posts);
 
-/// <summary>
-/// Reads the swarm a conversation coordinates, a look at a time, the way Antigravity's own Swarm pane does
-/// (<c>builtin/plugins/swarm/sidecars/swarm_board</c>, its README and <c>main.mjs</c>, 1.5.13): the board
-/// is <c>swarm/board.jsonl</c> and the roster <c>swarm/members.json</c> under the coordinator's
-/// conversation, and each member is a conversation with a transcript of its own, read from where the last
-/// look ended. Files are the agent's, read and never written; whatever does not read is left for the next look.
-/// </summary>
+/// <summary>Follows Antigravity's own Swarm pane (<c>builtin/plugins/swarm/sidecars/swarm_board</c>, README and <c>main.mjs</c>, 1.5.13).</summary>
 internal sealed class AgySwarmReader
 {
     public const string Working = "working", Waiting = "waiting", Killed = "killed";
-    /// <summary>A step that failed is a failure once it has stayed the member's last this long: the agent tries again after most (as the pane does).</summary>
+    /// <summary>The agent retries after most failed calls, so one counts only once it has stayed the last step this long (as the pane does).</summary>
     internal static readonly TimeSpan FailSettles = TimeSpan.FromSeconds(60);
 
     readonly AgyDisk _disk;
@@ -86,7 +72,6 @@ internal sealed class AgySwarmReader
     string _shown = "";
     readonly Dictionary<string, Track> _tracks = new(StringComparer.Ordinal);
 
-    /// <summary>What has been read of one member's transcript, enough to say where its turn stands.</summary>
     sealed class Track
     {
         public long At;
@@ -102,7 +87,6 @@ internal sealed class AgySwarmReader
 
     public AgySwarmReader(AgyDisk disk, string conversation) => (_disk, _conversation) = (disk, conversation);
 
-    /// <summary>What is new since the last look; null when nothing is, or the conversation has no swarm.</summary>
     public AgySwarmNews? Read(DateTime now)
     {
         bool first = !_looked;
@@ -149,10 +133,7 @@ internal sealed class AgySwarmReader
         return new AgyMember(entry.Name, entry.Role, state, state == Working ? track.Activity : "", Math.Max(track.Count, track.Top + 1), failed, track.HeardAt);
     }
 
-    /// <summary>
-    /// Where the member's turn stands after one more step. Its activity is the newest planner step of the turn
-    /// that says what it is doing; a turn starts after what it was asked, or after a batch that waited on the board.
-    /// </summary>
+    /// <summary>Antigravity's pane takes activity from the current turn only, which starts after a request or after a batch that waited on the board.</summary>
     static void Walk(Track track, AgyStep step, DateTime now)
     {
         track.Count++;
@@ -182,11 +163,7 @@ internal sealed class AgySwarmReader
         }
     }
 
-    /// <summary>
-    /// The member's run has stopped: its newest step is a reply with no calls, or the results of a batch that
-    /// included <c>swarm_wait</c> once that call's own result is <c>DONE</c> (a call sent to the background is
-    /// logged <c>RUNNING</c> and does not hold the turn). Anything else after the reply is the turn going on.
-    /// </summary>
+    /// <summary>Antigravity ends a turn on a <c>swarm_wait</c> batch only once the wait's own result is <c>DONE</c>; a call sent to the background is logged <c>RUNNING</c> and does not hold it.</summary>
     static bool Ended(Track track)
     {
         if (!track.Planned || track.Broken) return false;
@@ -202,7 +179,6 @@ internal sealed class AgySwarmReader
         ["post_message"] = "Posting to the board",
     };
 
-    /// <summary>What a planner step says the member is doing: its newest call's summary or name, else the heading of its thought.</summary>
     static string Doing(AgyStep step)
     {
         for (int i = step.Calls.Count - 1; i >= 0; i--)
@@ -225,7 +201,6 @@ internal sealed class AgySwarmReader
 
     static readonly Regex Heading = new(@"(?:^|\n)\s*\*\*([^*\n]{3,96})\*\*\s*(?=\n|$)", RegexOptions.CultureInvariant);
 
-    /// <summary>The last heading of a thought, else its first sentence.</summary>
     static string Gist(string thinking)
     {
         if (thinking.Length == 0) return "";
