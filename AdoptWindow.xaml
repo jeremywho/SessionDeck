@@ -9,7 +9,8 @@
                  MinWidth="420" MinHeight="280"
                  WindowStartupLocation="CenterOwner"
                  ExtendsContentIntoTitleBar="True"
-                 WindowBackdropType="Mica"
+                 WindowBackdropType="None"
+                 Background="{DynamicResource TitlebarBrush}"
                  FontFamily="Segoe UI Variable, Segoe UI"
                  FontSize="14">
   <ui:FluentWindow.Resources>

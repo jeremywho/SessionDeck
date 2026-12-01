@@ -45,4 +45,27 @@ public class DwmDiagnosticsTests
         double[] working = [340, 360, 370];
         Assert.True(DwmDiagnostics.GuardWouldTripForTests(core, working, 152));
     }
+
+    [Fact]
+    public void Defaults_disable_backdrop_and_transparency()
+    {
+        var s = new Settings();
+        Assert.Equal("None", s.WindowBackdrop);
+        Assert.Equal(100, s.TerminalOpacity);
+    }
+
+    [Fact]
+    public void Terminal_surface_brush_stays_opaque_even_when_saved_opacity_is_below_100()
+    {
+        DeckBrowser.UseSettings(new Settings { TerminalOpacity = 50, TerminalScheme = "Campbell" });
+        try
+        {
+            var brush = Assert.IsType<System.Windows.Media.SolidColorBrush>(DeckBrowser.SurfaceBrush(dark: true));
+            Assert.Equal(255, brush.Color.A);
+        }
+        finally
+        {
+            DeckBrowser.UseSettings(new Settings());
+        }
+    }
 }

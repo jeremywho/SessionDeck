@@ -9,7 +9,8 @@
                  MinWidth="760" MinHeight="400"
                  WindowStartupLocation="Manual"
                  ExtendsContentIntoTitleBar="True"
-                 WindowBackdropType="Mica"
+                 WindowBackdropType="None"
+                 Background="{DynamicResource TitlebarBrush}"
                  FontFamily="Segoe UI Variable, Segoe UI"
                  FontSize="14">
 

@@ -24,9 +24,6 @@ internal partial class SettingsWindow : Wpf.Ui.Controls.FluentWindow
         CodexFlagsBox.Text = _app.Settings.CodexFlags;
         FontBox.Text = _app.Settings.TerminalFont;
         FontSizeBox.Value = _app.Settings.TerminalFontSize;
-        OpacitySlider.Value = Math.Clamp(_app.Settings.TerminalOpacity, 30, 100);
-        OpacityLabel.Text = $"{(int)OpacitySlider.Value}%";
-        OpacitySlider.ValueChanged += (_, e) => OpacityLabel.Text = $"{(int)e.NewValue}%";
         foreach (System.Windows.Controls.ComboBoxItem item in SchemeBox.Items)
             if (string.Equals(item.Content as string, _app.Settings.TerminalScheme, StringComparison.OrdinalIgnoreCase)) SchemeBox.SelectedItem = item;
         if (SchemeBox.SelectedItem == null) SchemeBox.SelectedIndex = 0;
@@ -68,7 +65,6 @@ internal partial class SettingsWindow : Wpf.Ui.Controls.FluentWindow
         _app.Settings.CodexFlags = CodexFlagsBox.Text?.Trim() ?? "";
         _app.Settings.TerminalFont = string.IsNullOrWhiteSpace(FontBox.Text) ? "CaskaydiaCove NF" : FontBox.Text.Trim();
         _app.Settings.TerminalFontSize = FontSizeBox.Value is double fs && fs >= 8 ? fs : 12;
-        _app.Settings.TerminalOpacity = (int)OpacitySlider.Value;
         _app.Settings.TerminalScheme = (SchemeBox.SelectedItem as System.Windows.Controls.ComboBoxItem)?.Content as string ?? "Campbell";
         _app.ApplyTerminalLook();
 

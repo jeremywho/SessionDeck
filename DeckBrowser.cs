@@ -70,8 +70,7 @@ internal sealed class DeckBrowser : Grid
     public async void Start()
     {
         if (_web != null) return;
-        bool opaque = Environment.GetEnvironmentVariable("SD_OPAQUE_WEBVIEW") == "1";
-        var web = new WebView2 { DefaultBackgroundColor = opaque ? System.Drawing.Color.FromArgb(12, 12, 12) : System.Drawing.Color.Transparent };
+        var web = new WebView2 { DefaultBackgroundColor = SurfaceDrawingColor(_dark) };
         _web = web;
         Children.Add(web);
         try
@@ -369,13 +368,17 @@ internal sealed class DeckBrowser : Grid
     public void ApplyTheme(bool dark)
     {
         _dark = dark;
+        if (_web != null) _web.DefaultBackgroundColor = SurfaceDrawingColor(_dark);
         Post(new { type = "theme", dark, look = Look() });
     }
 
-    public void ApplyLook() => Post(new { type = "theme", dark = _dark, look = Look() });
+    public void ApplyLook()
+    {
+        if (_web != null) _web.DefaultBackgroundColor = SurfaceDrawingColor(_dark);
+        Post(new { type = "theme", dark = _dark, look = Look() });
+    }
 
-    /// <summary>The terminal surface as a WPF brush: the scheme background at the configured opacity.</summary>
-    public static System.Windows.Media.Brush SurfaceBrush(bool dark)
+    static System.Windows.Media.Color SurfaceColor(bool dark)
     {
         var s = _settings ?? new Settings();
         string hex = s.TerminalScheme switch
@@ -387,8 +390,19 @@ internal sealed class DeckBrowser : Grid
             _ => dark ? "#1d1e21" : "#ffffff",
         };
         var c = (System.Windows.Media.Color)System.Windows.Media.ColorConverter.ConvertFromString(hex);
-        c.A = (byte)Math.Round(Math.Clamp(s.TerminalOpacity, 0, 100) * 2.55);
-        var b = new System.Windows.Media.SolidColorBrush(c);
+        c.A = 255;
+        return c;
+    }
+
+    static System.Drawing.Color SurfaceDrawingColor(bool dark)
+    {
+        var c = SurfaceColor(dark);
+        return System.Drawing.Color.FromArgb(255, c.R, c.G, c.B);
+    }
+
+    public static System.Windows.Media.Brush SurfaceBrush(bool dark)
+    {
+        var b = new System.Windows.Media.SolidColorBrush(SurfaceColor(dark));
         b.Freeze();
         return b;
     }
@@ -396,12 +410,12 @@ internal sealed class DeckBrowser : Grid
     static object Look()
     {
         var s = _settings ?? new Settings();
-        return new { font = s.TerminalFont, size = s.TerminalFontSize, opacity = Math.Clamp(s.TerminalOpacity, 0, 100), scheme = s.TerminalScheme };
+        return new { font = s.TerminalFont, size = s.TerminalFontSize, opacity = 100, scheme = s.TerminalScheme };
     }
 
     static string LookQuery()
     {
         var s = _settings ?? new Settings();
-        return $"&font={Uri.EscapeDataString(s.TerminalFont)}&size={s.TerminalFontSize}&opacity={Math.Clamp(s.TerminalOpacity, 0, 100)}&scheme={Uri.EscapeDataString(s.TerminalScheme)}";
+        return $"&font={Uri.EscapeDataString(s.TerminalFont)}&size={s.TerminalFontSize}&opacity=100&scheme={Uri.EscapeDataString(s.TerminalScheme)}";
     }
 }
