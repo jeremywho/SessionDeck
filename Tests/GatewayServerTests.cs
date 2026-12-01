@@ -236,6 +236,8 @@ public class GatewayServerTests : IAsyncDisposable
         }
         Assert.Contains("ChatPane.create", page);
         Assert.Contains("/sessions/", page);
+        Assert.Contains("boardUrl", page);
+        Assert.Contains("memberUrl", page);
     }
 
     [Fact]
@@ -376,5 +378,62 @@ public class GatewayServerTests : IAsyncDisposable
         Assert.Equal(3, pushes);
         Assert.Equal(new[] { busy, busy, idle, idle, idle }, waits);
         Assert.Equal("beta", loop.Current.Single().Name);
+    }
+
+    [Fact]
+    public async Task Swarm_board_and_member_routes_are_authenticated_read_only_and_scoped_to_the_hosts_swarm()
+    {
+        const string coord = "a1a1a1a1-0000-4000-8000-000000000001";
+        const string worker = "b1b1b1b1-0000-4000-8000-000000000001";
+        const string outsider = "e9e9e9e9-0000-4000-8000-000000000099";
+        string brain = Path.Combine(_dir, "brain");
+        string swarmDir = Path.Combine(brain, coord, ".system_generated", "swarm");
+        string workerLogs = Path.Combine(brain, worker, ".system_generated", "logs");
+        string outsiderLogs = Path.Combine(brain, outsider, ".system_generated", "logs");
+        Directory.CreateDirectory(swarmDir);
+        Directory.CreateDirectory(workerLogs);
+        Directory.CreateDirectory(outsiderLogs);
+        File.WriteAllText(Path.Combine(swarmDir, "members.json"), JsonSerializer.Serialize(new
+        {
+            title = "Phone swarm",
+            members = new Dictionary<string, object>
+            {
+                ["worker"] = new { conversation_id = worker, role = "worker", wake_mode = "working", killed = false, model = "gemini-4-neon", last_read_seq = 0 },
+            },
+        }));
+        File.WriteAllText(Path.Combine(swarmDir, "board.jsonl"),
+            JsonSerializer.Serialize(new { seq = 1, agent = "coordinator", text = "@worker go", time = "2026-03-04 11:00:00" }) + "\n");
+        File.WriteAllText(Path.Combine(workerLogs, "transcript.jsonl"),
+            JsonSerializer.Serialize(new { step_index = 0, type = "PLANNER_RESPONSE", created_at = "2026-03-04T10:00:00Z", content = "Working on it.", tool_calls = Array.Empty<object>() }) + "\n");
+        File.WriteAllText(Path.Combine(outsiderLogs, "transcript.jsonl"),
+            JsonSerializer.Serialize(new { step_index = 0, type = "USER_INPUT", created_at = "2026-03-04T10:00:00Z", content = "private" }) + "\n");
+
+        _server.SwarmDisk = new AgyDisk(brain);
+        _hosts["agy1"] = new HostRecord { Id = "agy1", Provider = "Agy", SessionId = coord, Kind = ChatStream.Kind, Protocol = 4, Port = 1, Token = "x" };
+        _hosts["cl1"] = new HostRecord { Id = "cl1", Provider = "Claude", SessionId = coord, Kind = ChatStream.Kind, Protocol = 4, Port = 1, Token = "x" };
+
+        using var anon = Client();
+        Assert.Equal(HttpStatusCode.Unauthorized, (await anon.GetAsync("/sessions/agy1/swarm")).StatusCode);
+        Assert.Equal(HttpStatusCode.Unauthorized, (await anon.GetAsync($"/sessions/agy1/swarm/member?conversation={worker}")).StatusCode);
+
+        string token = await PairAsync();
+        using var c = Client(token);
+        Assert.Equal(HttpStatusCode.MethodNotAllowed, (await c.PostAsync("/sessions/agy1/swarm", new StringContent(""))).StatusCode);
+        Assert.Equal(HttpStatusCode.NotFound, (await c.GetAsync("/sessions/cl1/swarm")).StatusCode);
+        Assert.Equal(HttpStatusCode.NotFound, (await c.GetAsync("/sessions/missing/swarm")).StatusCode);
+
+        var boardRes = await c.GetAsync("/sessions/agy1/swarm");
+        Assert.Equal(HttpStatusCode.OK, boardRes.StatusCode);
+        using var boardDoc = JsonDocument.Parse(await boardRes.Content.ReadAsStringAsync());
+        Assert.Equal("Phone swarm", boardDoc.RootElement.GetProperty("title").GetString());
+        string etag = boardDoc.RootElement.GetProperty("etag").GetString()!;
+
+        using var unchanged = JsonDocument.Parse(await c.GetStringAsync($"/sessions/agy1/swarm?etag={Uri.EscapeDataString(etag)}"));
+        Assert.True(unchanged.RootElement.GetProperty("unchanged").GetBoolean());
+
+        var memRes = await c.GetAsync($"/sessions/agy1/swarm/member?conversation={worker}");
+        Assert.Equal(HttpStatusCode.OK, memRes.StatusCode);
+        Assert.Contains("Working on it.", await memRes.Content.ReadAsStringAsync());
+        Assert.Equal(HttpStatusCode.NotFound, (await c.GetAsync($"/sessions/agy1/swarm/member?conversation={outsider}")).StatusCode);
     }
 }

@@ -5,7 +5,7 @@ using System.Text.RegularExpressions;
 
 namespace SessionDeck.Host;
 
-internal sealed record AgyPost(long Seq, string Agent, string Text, DateTime? At)
+internal sealed record AgyPost(long Seq, string Agent, string Text, DateTime? At, string Channel = "", string Kind = "", bool IsControl = false)
 {
     internal const int Most = 64 * 1024;
 
@@ -19,7 +19,8 @@ internal sealed record AgyPost(long Seq, string Agent, string Text, DateTime? At
             if (root.ValueKind != JsonValueKind.Object || !root.TryGetProperty("seq", out var seq) || seq.ValueKind != JsonValueKind.Number || !seq.TryGetInt64(out long n)) return null;
             string text = Said(root, "text");
             if (text.Length > Most) text = text[..Most] + "\n\n…";
-            return new AgyPost(n, Said(root, "agent"), text, Time(Said(root, "time")));
+            bool control = root.TryGetProperty("control", out var ctrl) && ctrl.ValueKind == JsonValueKind.Object;
+            return new AgyPost(n, Said(root, "agent"), text, Time(Said(root, "time")), Said(root, "channel"), Said(root, "kind"), control);
         }
         catch (JsonException) { return null; }
     }
@@ -32,7 +33,7 @@ internal sealed record AgyPost(long Seq, string Agent, string Text, DateTime? At
         e.ValueKind == JsonValueKind.Object && e.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() ?? "" : "";
 }
 
-internal sealed record AgyRosterEntry(string Name, string Conversation, string Role, bool Killed, string WakeMode);
+internal sealed record AgyRosterEntry(string Name, string Conversation, string Role, bool Killed, string WakeMode, string Model = "", long LastReadSeq = 0, string WorkspaceMode = "");
 
 internal sealed record AgyRoster(string Title, List<AgyRosterEntry> Members)
 {
@@ -46,7 +47,11 @@ internal sealed record AgyRoster(string Title, List<AgyRosterEntry> Members)
             if (member.Name.Length == 0 || m.ValueKind != JsonValueKind.Object) continue;
             bool killed = m.TryGetProperty("killed", out var k) && k.ValueKind == JsonValueKind.True
                 || AgyPost.Said(m, "desired_state") == "KILLED" || AgyPost.Said(m, "phase") == "KILLED";
-            found.Add(new AgyRosterEntry(member.Name, AgyPost.Said(m, "conversation_id"), AgyPost.Said(m, "role"), killed, AgyPost.Said(m, "wake_mode")));
+            string model = AgyPost.Said(m, "model");
+            if (model.Length == 0) model = AgyPost.Said(m, "applied_model");
+            if (model.Length == 0) model = AgyPost.Said(m, "desired_model");
+            long lastRead = m.TryGetProperty("last_read_seq", out var lr) && lr.ValueKind == JsonValueKind.Number && lr.TryGetInt64(out long r) ? r : 0;
+            found.Add(new AgyRosterEntry(member.Name, AgyPost.Said(m, "conversation_id"), AgyPost.Said(m, "role"), killed, AgyPost.Said(m, "wake_mode"), model, lastRead, AgyPost.Said(m, "workspace_mode")));
         }
         return new AgyRoster(AgyPost.Said(root, "title"), found);
     }
@@ -133,6 +138,33 @@ internal sealed class AgySwarmReader
         return new AgyMember(entry.Name, entry.Role, state, state == Working ? track.Activity : "", Math.Max(track.Count, track.Top + 1), failed, track.HeardAt);
     }
 
+    internal sealed record AgyMemberSnapshot(string State, string Activity, int Steps, bool Failed, string FailKind, string FailText, bool PendingFailure);
+
+    static readonly Regex QuotaError = new(@"RESOURCE_EXHAUSTED|quota|\b429\b|exhausted your capacity|rate.?limit", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+
+    internal static AgyMemberSnapshot Inspect(AgyRosterEntry entry, IReadOnlyList<AgyStep> steps, DateTime now, DateTime? fallbackMtime = null)
+    {
+        var track = new Track();
+        foreach (var step in steps) Walk(track, step, fallbackMtime ?? now);
+        string state = entry.Killed ? Killed
+            : track.Count == 0 ? (entry.WakeMode is "mentions" or "anything" ? Waiting : Working)
+            : Ended(track) ? Waiting : Working;
+        bool modelError = !entry.Killed && track.Last is { Type: AgyStep.ErrorMessage };
+        bool toolError = !entry.Killed && !modelError && track.Last is { Status: "ERROR" };
+        DateTime errAt = track.Last?.At ?? fallbackMtime ?? now;
+        bool settledToolError = toolError && now - errAt >= FailSettles;
+        bool failed = modelError || settledToolError;
+        bool pending = toolError && !settledToolError;
+        string failText = "";
+        string failKind = "";
+        if (failed && track.Last is { } last)
+        {
+            failText = last.Error.Length > 0 ? OneLine(last.Error, 240) : (modelError ? "model error" : "step failed");
+            failKind = QuotaError.IsMatch(failText) ? "quota" : "error";
+        }
+        return new AgyMemberSnapshot(state, state == Working ? track.Activity : "", Math.Max(track.Count, track.Top + 1), failed, failKind, failText, pending);
+    }
+
     /// <summary>Antigravity's pane takes activity from the current turn only, which starts after a request or after a batch that waited on the board.</summary>
     static void Walk(Track track, AgyStep step, DateTime now)
     {
@@ -186,7 +218,7 @@ internal sealed class AgySwarmReader
         return Gist(step.Thinking);
     }
 
-    static string Described(AgyCall call)
+    internal static string Described(AgyCall call)
     {
         if (OnTheBoard.TryGetValue(call.Name, out var board)) return board;
         string Arg(string name) => call.Args.TryGetValue(name, out var v) ? v.Trim() : "";
@@ -201,7 +233,7 @@ internal sealed class AgySwarmReader
 
     static readonly Regex Heading = new(@"(?:^|\n)\s*\*\*([^*\n]{3,96})\*\*\s*(?=\n|$)", RegexOptions.CultureInvariant);
 
-    static string Gist(string thinking)
+    internal static string Gist(string thinking)
     {
         if (thinking.Length == 0) return "";
         var headings = Heading.Matches(thinking);
@@ -213,7 +245,7 @@ internal sealed class AgySwarmReader
 
     static readonly Regex Ticks = new("`([^`]+)`", RegexOptions.CultureInvariant), Bold = new(@"\*\*([^*]+)\*\*", RegexOptions.CultureInvariant), Space = new(@"\s+", RegexOptions.CultureInvariant);
 
-    static string OneLine(string text, int most = 96)
+    internal static string OneLine(string text, int most = 96)
     {
         string line = Space.Replace(Bold.Replace(Ticks.Replace(text, "$1"), "$1"), " ").Trim();
         return line.Length > most ? line[..(most - 1)].TrimEnd() + "…" : line;

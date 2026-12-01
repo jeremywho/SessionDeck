@@ -8,9 +8,9 @@ namespace SessionDeck.Host;
 internal sealed record AgyCall(string Name, IReadOnlyDictionary<string, string> Args);
 
 /// <summary>One step of a conversation as Antigravity writes it to its own transcript.</summary>
-internal sealed record AgyStep(int Index, string Type, DateTime? At, string Content, string Thinking, IReadOnlyList<AgyCall> Calls, string Status = "")
+internal sealed record AgyStep(int Index, string Type, DateTime? At, string Content, string Thinking, IReadOnlyList<AgyCall> Calls, string Status = "", string Error = "")
 {
-    public const string UserInput = "USER_INPUT", Planner = "PLANNER_RESPONSE", Outcome = "GENERIC";
+    public const string UserInput = "USER_INPUT", Planner = "PLANNER_RESPONSE", Outcome = "GENERIC", System = "SYSTEM_MESSAGE", ErrorMessage = "ERROR_MESSAGE";
 
     /// <summary>The step a line of the transcript holds; null for anything that is not one.</summary>
     public static AgyStep? Parse(ReadOnlySpan<byte> line)
@@ -33,7 +33,7 @@ internal sealed record AgyStep(int Index, string Type, DateTime? At, string Cont
                         foreach (var arg in given.EnumerateObject()) args[arg.Name] = Plain(arg.Value);
                     calls.Add(new AgyCall(name, args));
                 }
-            return new AgyStep(index, type, at, Text(root, "content"), Text(root, "thinking"), calls, Text(root, "status"));
+            return new AgyStep(index, type, at, Text(root, "content"), Text(root, "thinking"), calls, Text(root, "status"), Text(root, "error"));
         }
         catch (JsonException) { return null; }
     }
@@ -169,6 +169,35 @@ internal sealed class AgyDisk : IAgentDisk
             return AgyRoster.Parse(doc.RootElement);
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException) { return null; }
+    }
+
+    public string? SwarmPlanText(string conversation)
+    {
+        if (!IsConversation(conversation)) return null;
+        try
+        {
+            using var file = new FileStream(Path.Combine(SwarmDir(conversation), "plan.json"), FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            if (file.Length is 0 or > 64 * 1024) return null;
+            using var reader = new StreamReader(file);
+            return reader.ReadToEnd();
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return null; }
+    }
+
+    public (long MtimeTicks, long Length) SwarmStamp(string conversation, string file) =>
+        IsConversation(conversation) ? StampOf(Path.Combine(SwarmDir(conversation), file)) : (0, -1);
+
+    public (long MtimeTicks, long Length) TranscriptStamp(string conversation) =>
+        IsConversation(conversation) ? StampOf(Path.Combine(Kept(conversation), "logs", "transcript.jsonl")) : (0, -1);
+
+    static (long MtimeTicks, long Length) StampOf(string path)
+    {
+        try
+        {
+            var info = new FileInfo(path);
+            return info.Exists ? (info.LastWriteTimeUtc.Ticks, info.Length) : (0, -1);
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return (0, -1); }
     }
 
     IReadOnlyList<AgySubagent> IAgentDisk.Subagents(string conversation) => Subagents(conversation);

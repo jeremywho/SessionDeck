@@ -50,6 +50,8 @@
   const pane = ChatPane.create({
     el, id: SD.hostId, post, touch: true,
     socketUrl: seq => `${scheme}://${location.host}/sessions/${encodeURIComponent(SD.hostId)}/attach?token=${encodeURIComponent(SD.token)}&after=${seq}`,
+    boardUrl: (_conv, etag) => `/sessions/${encodeURIComponent(SD.hostId)}/swarm?token=${encodeURIComponent(SD.token)}` + (etag ? `&etag=${encodeURIComponent(etag)}` : ''),
+    memberUrl: (_conv, member, etag) => `/sessions/${encodeURIComponent(SD.hostId)}/swarm/member?token=${encodeURIComponent(SD.token)}&conversation=${encodeURIComponent(member)}` + (etag ? `&etag=${encodeURIComponent(etag)}` : ''),
   });
   // The native shell reaches the pane through this (a debug launch sends its --send lines with it).
   window.sdChat = pane;

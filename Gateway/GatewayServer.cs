@@ -51,6 +51,8 @@ internal sealed class GatewayServer : IAsyncDisposable
     public Func<MachineLoad?> Machine = () => null;
     /// <summary>The page of this machine a phone may read (<see cref="PhonePage"/>), or null when none is named.</summary>
     public Func<PhonePage?> Page = () => null;
+    /// <summary>Where Antigravity keeps swarm folders and member transcripts (overridden in tests).</summary>
+    public AgyDisk SwarmDisk { get; set; } = AgySwarmBoard.DefaultDisk();
     static readonly System.Net.Http.HttpClient PageFetcher = PhonePage.Fetcher();
     readonly CancellationTokenSource _stop = new();
     TcpListener? _listener;
@@ -203,6 +205,29 @@ internal sealed class GatewayServer : IAsyncDisposable
             if (Page() is not { } page) { await MiniHttp.WriteStatus(s, 404, "Not Found"); return; }
             var answer = await page.Read(r.Path, PageFetcher, _stop.Token);
             await MiniHttp.WriteBody(s, answer.Status, answer.Status == 200 ? "OK" : answer.Status == 404 ? "Not Found" : "Bad Gateway", answer.ContentType, answer.Body);
+            return;
+        }
+        var swarm = Regex.Match(r.Path, @"^/sessions/([A-Za-z0-9]+)/swarm(?:/(member))?$");
+        if (swarm.Success)
+        {
+            if (r.Method != "GET") { await MiniHttp.WriteStatus(s, 405, "Method Not Allowed"); return; }
+            var host = _hostById(swarm.Groups[1].Value);
+            if (host == null || !string.Equals(host.Provider, "Agy", StringComparison.OrdinalIgnoreCase))
+            {
+                await MiniHttp.WriteStatus(s, 404, "Not Found");
+                return;
+            }
+            string? etag = r.Query.GetValueOrDefault("etag");
+            if (swarm.Groups[2].Value == "member")
+            {
+                string member = r.Query.GetValueOrDefault("conversation") ?? "";
+                string? json = await Task.Run(() => AgySwarmBoard.ReadMember(SwarmDisk, host.SessionId, member, etag));
+                if (json == null) { await MiniHttp.WriteStatus(s, 404, "Not Found"); return; }
+                await MiniHttp.WriteJson(s, 200, "OK", json);
+                return;
+            }
+            string board = await Task.Run(() => AgySwarmBoard.ReadBoard(SwarmDisk, host.SessionId, etag));
+            await MiniHttp.WriteJson(s, 200, "OK", board);
             return;
         }
         var end = Regex.Match(r.Path, @"^/sessions/([A-Za-z0-9]+)/end$");

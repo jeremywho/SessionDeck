@@ -702,10 +702,123 @@
   const RENAME = { name: 'rename', description: 'Name this session', hint: '<name>' };
   // `bare`: what follows the name is optional, so Enter on it in the menu runs it as it stands (Tab completes it to add more).
   const SKILLS = { name: 'skills', description: 'List skills and commands, or reload them', hint: '[reload]', bare: true };
-  function offeredCommands(commands, hostRevision, reload) {
-    if (hostRevision < 4) return commands;
-    const own = (hostRevision >= 5 ? [RESUME, RENAME] : [RESUME]).concat(reload ? [SKILLS] : []);
+  // Antigravity's CLI opens a terminal-only board for `/swarm board` (Alt+S); here the pane opens its own live board overlay.
+  const SWARM_BOARD = { name: 'swarm board', description: 'Open the live swarm board (Alt+S)', hint: '[--channel <name>]', bare: true };
+  function offeredCommands(commands, hostRevision, reload, swarmBoard = false) {
+    if (hostRevision < 4) return swarmBoard ? [SWARM_BOARD].concat(commands.filter(c => c.name !== SWARM_BOARD.name)) : commands;
+    const own = (hostRevision >= 5 ? [RESUME, RENAME] : [RESUME]).concat(reload ? [SKILLS] : []).concat(swarmBoard ? [SWARM_BOARD] : []);
     return own.concat(commands.filter(c => !own.some(o => o.name === c.name)));
+  }
+
+  // What `/swarm board` asks for: `{ channel }` ('' for all channels), `{ usage: true }` for unrecognised arguments, or null.
+  function swarmBoardAsked(message) {
+    const m = /^\/swarm\s+board(?:\s+([\s\S]*))?$/i.exec(String(message || '').trim());
+    if (!m) return null;
+    const rest = (m[1] || '').trim();
+    if (!rest) return { channel: '' };
+    const parts = rest.split(/\s+/);
+    if (parts.length === 1) {
+      const eq = /^--channel=([A-Za-z0-9_-]+)$/.exec(parts[0]);
+      if (eq) return { channel: eq[1] };
+      if (/^[A-Za-z0-9_-]+$/.test(parts[0])) return { channel: parts[0] };
+      return { usage: true };
+    }
+    if (parts.length === 2 && (parts[0] === '--channel' || parts[0] === '-c') && /^[A-Za-z0-9_-]+$/.test(parts[1]))
+      return { channel: parts[1] };
+    return { usage: true };
+  }
+
+  function isBoardShortcut(ev) {
+    if (!ev || !ev.altKey || ev.ctrlKey || ev.metaKey || ev.shiftKey || ev.isComposing) return false;
+    if (typeof ev.getModifierState === 'function' && ev.getModifierState('AltGraph')) return false;
+    return String(ev.key || '').toLowerCase() === 's' || ev.code === 'KeyS';
+  }
+
+  function isOpenBoardHint(text) {
+    return /^Run\s+\/swarm\s+board\s+\(default shortcut alt\+s\)\s+to open the live board\.?$/i.test(String(text || '').trim());
+  }
+
+  function filterBoardPosts(posts, filters) {
+    const list = Array.isArray(posts) ? posts : [];
+    const f = filters || {};
+    const channel = String(f.channel || '').trim().toLowerCase();
+    const agent = String(f.agent || '').trim().toLowerCase();
+    const mention = String(f.mention || '').trim().toLowerCase();
+    const query = String(f.query || '').trim().toLowerCase();
+    const seqQuery = /^#?(\d+)$/.exec(query);
+    return list.filter(p => {
+      if (!p) return false;
+      if (channel && String(p.channel || 'main').toLowerCase() !== channel) return false;
+      if (agent && String(p.agent || '').toLowerCase() !== agent) return false;
+      if (mention && !(p.all || (Array.isArray(p.mentions) && p.mentions.some(m => String(m).toLowerCase() === mention)))) return false;
+      if (query) {
+        if (seqQuery && Number(p.seq) === Number(seqQuery[1])) return true;
+        const hay = `${p.agent || ''} #${p.seq} ${p.channel || ''} ${p.text || ''}`.toLowerCase();
+        if (!hay.includes(query)) return false;
+      }
+      return true;
+    });
+  }
+
+  function sortBoardMembers(members, showKilled) {
+    const list = Array.isArray(members) ? members : [];
+    const rank = m => m.killed || m.state === 'killed' ? 2 : m.state === 'waiting' ? 1 : 0;
+    return list.filter(m => m && (showKilled || !(m.killed || m.state === 'killed')))
+      .slice()
+      .sort((a, b) => rank(a) - rank(b)
+        || (a.role === 'coordinator' ? 0 : 1) - (b.role === 'coordinator' ? 0 : 1)
+        || String(a.name || '').localeCompare(String(b.name || ''), undefined, { sensitivity: 'base' }));
+  }
+
+  function boardMemberState(member, ended) {
+    if (!member) return 'queued';
+    if (ended || member.killed || member.state === 'killed') return 'stopped';
+    if (member.failed) return member.failKind === 'quota' ? 'quota' : 'failed';
+    if (member.done) return 'done';
+    return member.state === 'waiting' ? 'waiting' : 'working';
+  }
+
+  function boardOverview(snap, ended) {
+    const members = Array.isArray(snap && snap.members) ? snap.members : [];
+    const byName = new Map(members.map(m => [String(m.name || ''), m]));
+    const plan = snap && snap.plan && typeof snap.plan === 'object' ? snap.plan : null;
+    const tasksMap = plan && plan.tasks && typeof plan.tasks === 'object' ? plan.tasks : {};
+    const threadsIn = plan && Array.isArray(plan.threads) ? plan.threads : [];
+    const placed = new Set();
+    const threads = threadsIn.map(th => {
+      const names = Array.isArray(th.tasks) ? th.tasks : [];
+      const rows = names.map(name => {
+        placed.add(name);
+        const m = byName.get(name) || null;
+        return {
+          name,
+          description: typeof tasksMap[name] === 'string' ? tasksMap[name] : '',
+          member: m,
+          state: boardMemberState(m, ended),
+          activity: m && !ended && !m.killed && m.state === 'working' ? String(m.activity || '') : '',
+        };
+      });
+      const done = rows.filter(r => r.state === 'done').length;
+      const working = rows.filter(r => r.state === 'working').length;
+      const failed = rows.filter(r => r.state === 'failed' || r.state === 'quota').length;
+      return { id: String(th.id || ''), title: String(th.title || ''), goal: String(th.goal || ''), rows, done, total: rows.length, working, failed };
+    });
+
+    const workers = members.filter(m => m.role !== 'coordinator' && m.role !== 'narrator' && m.role !== 'monitor');
+    const taskNames = Object.keys(tasksMap);
+    const tracked = taskNames.length ? taskNames.map(n => byName.get(n) || null) : workers.filter(m => !m.killed || m.done);
+    const tasksTotal = tracked.length;
+    const tasksDone = tracked.filter(m => m && m.done).length;
+    const liveWorkers = workers.filter(m => !m.killed);
+    const workingCount = ended ? 0 : liveWorkers.filter(m => m.state === 'working').length;
+    const waitingCount = ended ? 0 : liveWorkers.filter(m => m.state === 'waiting').length;
+    const failedMembers = ended ? [] : members.filter(m => !m.killed && m.failed);
+    const otherMembers = sortBoardMembers(members.filter(m => m.role !== 'coordinator' && !placed.has(m.name)), false);
+
+    return {
+      goal: plan && plan.goal ? { title: String(plan.goal.title || ''), line: String(plan.goal.line || '') } : null,
+      tasksTotal, tasksDone, workingCount, waitingCount, failedMembers, threads, otherMembers,
+    };
   }
 
   // What `/skills` asks for: 'list' (said alone), 'reload', or 'usage' for anything else said after it; null when the
@@ -993,7 +1106,7 @@
     if (input.value) input.value = '';
   }
 
-  const api = { HOST_REPLAYS, emptyBox, briefIsProse, thoughtGist, postFolds, swarmWord, workingText, cellKind, mathAt, ChatModel, timeLabel, since, pauseBefore, PAUSE_MS, LineReader, Wire, toolBrief, textOf, commandQuery, matchCommands, modelInForce, shortModel, lineDiff, runOverview, alwaysOffer, planExits, planText, liveStep, taskRunning, asks, offeredCommands, renameAsked, skillsAsked, skillsNote, reloadNote, modelLabel, Recall, filterSessions, ago, startsOver, clampWide, diffKind };
+  const api = { HOST_REPLAYS, emptyBox, briefIsProse, thoughtGist, postFolds, swarmWord, swarmBoardAsked, isBoardShortcut, isOpenBoardHint, filterBoardPosts, sortBoardMembers, boardMemberState, boardOverview, workingText, cellKind, mathAt, ChatModel, timeLabel, since, pauseBefore, PAUSE_MS, LineReader, Wire, toolBrief, textOf, commandQuery, matchCommands, modelInForce, shortModel, lineDiff, runOverview, alwaysOffer, planExits, planText, liveStep, taskRunning, asks, offeredCommands, renameAsked, skillsAsked, skillsNote, reloadNote, modelLabel, Recall, filterSessions, ago, startsOver, clampWide, diffKind };
   if (typeof module !== 'undefined' && module.exports) { module.exports = api; return; }
 
   // ================= the page side =================
@@ -1177,14 +1290,14 @@
     const now = opts.now || (() => Date.now());
     const model = new ChatModel(now);
     const nodes = new Map();
-    let ws = null, seq = 0, reader = new LineReader(false), closed = false, retries = 0, connected = false, frame = 0;
+    let ws = null, seq = 0, reader = new LineReader(false), closed = false, disposed = false, retries = 0, connected = false, frame = 0;
     // The deck times this pane's long work for its performance log; anywhere else it just runs.
     const timed = opts.timed || ((_what, _id, fn) => fn());
     // Earlier conversation: whether this host pages it, whether a page was already put in, and the request out now.
     let hostPages = false, paged = false, asked = '', nextAsk = 1, draftKey = '';
     // The host's conversation counter and what it can do; the list of conversations while one is being picked;
     // and the conversation asked for until the host has moved to it or said it will not.
-    let epoch = 0, hostRevision = 0, choosing = null, resuming = '';
+    let epoch = 0, hostRevision = 0, choosing = null, resuming = '', sessionId = String(opts.session || '');
 
     el.classList.add('chat');
     const scroll = h('div', 'chat-scroll');
@@ -1274,7 +1387,7 @@
     // On a desktop a click anywhere in the chat that is not on a control, and not the end of selecting text,
     // puts the cursor in the message box, so what is typed next goes there.
     if (!opts.touch) el.addEventListener('click', ev => {
-      if (ev.target.closest('a, button, summary, select, input, textarea, label, .slash-menu, .chat-grip')) return;
+      if (ev.target.closest('a, button, summary, select, input, textarea, label, .slash-menu, .chat-grip, .swarm-board')) return;
       if (String(getSelection() || '')) return;
       if (!input.disabled) input.focus({ preventScroll: true });
     });
@@ -1394,7 +1507,9 @@
     // Drawn behind another tab, a pane measures nothing (see paint): what that left undone is done when it is shown.
     let unsettled = false;
     const shownAgain = opts.behind ? new MutationObserver(() => {
-      if (away() || !(later || unsettled)) return;
+      if (away()) return;
+      if (boardOpen) pollBoardNow();
+      if (!(later || unsettled)) return;
       if (later) { clearTimeout(later); later = 0; }
       draw();
     }) : null;
@@ -1672,6 +1787,13 @@
       const head = h('div', 'swarm-head');
       head.append(h('span', 'swarm-word', 'Swarm'), h('span', 'swarm-title', item.title));
       head.appendChild(h('span', 'swarm-count', `${item.members.length} ${item.members.length === 1 ? 'member' : 'members'}` + (working ? `, ${working} working` : '')));
+      if (opts.boardUrl) {
+        const openBtn = h('button', 'swarm-open', 'Open board');
+        openBtn.type = 'button';
+        openBtn.title = opts.touch ? 'Open the live swarm board' : 'Open the live swarm board (Alt+S)';
+        openBtn.addEventListener('click', () => openBoard());
+        head.appendChild(openBtn);
+      }
       node.appendChild(head);
       if (!item.members.length) node.appendChild(h('div', 'swarm-none', 'No members yet'));
       item.members.forEach((m, i) => {
@@ -1736,6 +1858,17 @@
           setTimeout(() => { copy.textContent = 'Copy'; }, 1200);
         });
         pre.appendChild(copy);
+      }
+      if (canSwarmBoard() && !node.closest('.swarm-board')) {
+        for (const p of node.querySelectorAll('p')) {
+          if (!isOpenBoardHint(p.textContent)) continue;
+          p.classList.add('swarm-hint-row');
+          const btn = h('button', 'swarm-open', 'Open live board');
+          btn.type = 'button';
+          btn.title = opts.touch ? 'Open the live swarm board' : 'Open the live swarm board (Alt+S)';
+          btn.addEventListener('click', () => openBoard());
+          p.appendChild(btn);
+        }
       }
     }
 
@@ -2140,6 +2273,22 @@
       // Only where the host can do it: anywhere else the words go to the agent, which may have a /skills of its own.
       const wanted = taken.length || !model.catalog.reload ? null : skillsAsked(text);
       if (wanted !== null) { skills(wanted); return; }
+      // `/swarm board` opens the deck's live board overlay instead of spending an Antigravity model turn.
+      const boardReq = taken.length || !canSwarmBoard() ? null : swarmBoardAsked(text);
+      if (boardReq !== null) {
+        setBox('');
+        keepDraft();
+        paintMenu();
+        grow();
+        if (boardReq.usage) {
+          model.add({ kind: 'note', tone: 'plain', text: 'Usage: /swarm board [--channel <name>]' });
+          schedule();
+          return;
+        }
+        if (opts.touch && document.activeElement === input) input.blur();
+        openBoard({ channel: boardReq.channel });
+        return;
+      }
       let images = [];
       if (taken.length) {
         preparing = true;
@@ -2408,7 +2557,7 @@
       if (choosing) { paintPicker(); return; }
       menu.classList.remove('resume');
       const query = commandQuery(input.value);
-      menuItems = query === null || menuClosedFor === input.value ? [] : matchCommands(offeredCommands(model.catalog.commands, hostRevision, model.catalog.reload), query);
+      menuItems = query === null || menuClosedFor === input.value ? [] : matchCommands(offeredCommands(model.catalog.commands, hostRevision, model.catalog.reload, canSwarmBoard()), query);
       if (menuClosedFor !== null && menuClosedFor !== input.value) menuClosedFor = null;
       if (menuActive >= menuItems.length) menuActive = 0;
       menu.hidden = menuItems.length === 0;
@@ -2468,6 +2617,7 @@
       paintStatus();
     });
     input.addEventListener('keydown', ev => {
+      if (canSwarmBoard() && isBoardShortcut(ev)) { ev.preventDefault(); ev.stopPropagation(); toggleBoard(); return; }
       if (pickerKey(ev)) return;
       if (menuKey(ev)) return;
       if (recallKey(ev)) return;
@@ -2484,10 +2634,779 @@
     action.addEventListener('mousedown', ev => ev.preventDefault());
     action.addEventListener('click', () => { input.focus(); if (action.classList.contains('stop')) interrupt(); else submit(); });
     el.addEventListener('keydown', ev => {
+      if (canSwarmBoard() && isBoardShortcut(ev)) { ev.preventDefault(); ev.stopPropagation(); toggleBoard(); return; }
+      if (boardOpen && ev.key === 'Escape' && !ev.isComposing) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        if (document.activeElement === sbSearch && sbSearch.value) { sbSearch.value = ''; boardFilter.query = ''; renderBoardFeed(); return; }
+        if (memberOpen) { closeMemberView(); return; }
+        closeBoard(true);
+        return;
+      }
       // F13 to F16 move through the session list, as they do from a terminal pane.
       if (/^F1[3-6]$/.test(ev.key)) { post({ type: 'listKey', key: ev.key }); ev.preventDefault(); }
     });
     scroll.addEventListener('mousedown', () => { if (opts.onFocus) opts.onFocus(); });
+
+    // ---- live swarm board overlay (/swarm board, Alt+S) ----
+
+    const BOARD_POLL_MS = 1500;
+    let boardOpen = false, boardTab = 'feed', boardTabPicked = false, boardSnap = null, boardEtag = '', boardTimer = 0, boardAbort = null, boardOffline = false;
+    let boardFollow = true, showKilled = false, memberOpen = null, memberSnap = null, memberEtag = '', memberBackTab = 'members';
+    const boardFilter = { channel: '', agent: '', mention: '', query: '' };
+    const openedPosts = new Set(), openedMemberDetails = new Set();
+    let knownFilterSig = '';
+
+    function canSwarmBoard() {
+      return Boolean(opts.boardUrl && (model.catalog.agent === 'Antigravity' || model.swarm));
+    }
+
+    const boardEl = h('section', 'swarm-board');
+    boardEl.hidden = true;
+    boardEl.tabIndex = -1;
+    boardEl.setAttribute('role', 'dialog');
+    boardEl.setAttribute('aria-label', 'Live swarm board');
+
+    const sbHead = h('header', 'sb-head');
+    const sbHeadInner = h('div', 'sb-inner');
+    const sbTitleRow = h('div', 'sb-title-row');
+    const sbTitle = h('h2', 'sb-title', 'Swarm');
+    const sbLive = h('span', 'sb-live');
+    sbLive.append(h('span', 'sb-live-dot'), h('span', 'sb-live-text', 'Watching'));
+    const sbClose = h('button', 'sb-close', 'Close');
+    sbClose.type = 'button';
+    sbClose.title = opts.touch ? 'Close board' : 'Close board (Esc / Alt+S)';
+    sbClose.addEventListener('click', () => closeBoard(true));
+    sbTitleRow.append(sbTitle, sbLive, sbClose);
+
+    const sbMeta = h('div', 'sb-meta');
+    const sbTabs = h('nav', 'sb-tabs');
+    sbTabs.setAttribute('role', 'tablist');
+    sbTabs.setAttribute('aria-label', 'Swarm views');
+    const mkTab = (key, label) => {
+      const b = h('button', 'sb-tab');
+      b.type = 'button';
+      b.dataset.tab = key;
+      b.setAttribute('role', 'tab');
+      const name = h('span', 'sb-tab-name', label);
+      const count = h('span', 'sb-tab-count');
+      b.append(name, count);
+      b.addEventListener('click', () => {
+        boardTab = key;
+        boardTabPicked = true;
+        memberOpen = null;
+        memberSnap = null;
+        memberEtag = '';
+        renderBoard();
+      });
+      return { btn: b, count };
+    };
+    const tabOverview = mkTab('overview', 'Overview');
+    const tabFeed = mkTab('feed', 'Board');
+    const tabMembers = mkTab('members', 'Members');
+    tabOverview.btn.hidden = true;
+    sbTabs.append(tabOverview.btn, tabFeed.btn, tabMembers.btn);
+    sbHeadInner.append(sbTitleRow, sbMeta, sbTabs);
+    sbHead.appendChild(sbHeadInner);
+
+    const sbBody = h('div', 'sb-body');
+    const sbInner = h('div', 'sb-inner');
+    const sbEmpty = h('div', 'sb-empty');
+    const sbOverviewEl = h('div', 'sb-overview');
+    const sbFeedWrap = h('div', 'sb-feed-wrap');
+    const sbMembersWrap = h('div', 'sb-members-wrap');
+    const sbMemberView = h('div', 'sb-member-view');
+
+    // Persistent feed toolbar so typing or opening a filter select never loses focus on live polls.
+    const sbToolbar = h('div', 'sb-toolbar');
+    const sbSearch = document.createElement('input');
+    sbSearch.type = 'search';
+    sbSearch.className = 'sb-search';
+    sbSearch.placeholder = 'Search posts, @member, #seq…';
+    sbSearch.setAttribute('aria-label', 'Search board posts');
+    sbSearch.autocomplete = 'off';
+    sbSearch.addEventListener('input', () => { boardFilter.query = sbSearch.value; renderBoardFeed(); });
+
+    const sbFilters = h('div', 'sb-filters');
+    const mkSelect = (label, allText, onChange) => {
+      const s = document.createElement('select');
+      s.className = 'sb-select';
+      s.setAttribute('aria-label', label);
+      s.title = label;
+      const def = document.createElement('option');
+      def.value = '';
+      def.textContent = allText;
+      s.appendChild(def);
+      s.addEventListener('change', () => onChange(s.value));
+      return s;
+    };
+    const sbFrom = mkSelect('Filter by poster', 'From anyone', v => { boardFilter.agent = v; renderBoardFeed(); });
+    const sbTo = mkSelect('Filter by recipient', 'To anyone', v => { boardFilter.mention = v; renderBoardFeed(); });
+    const sbChannel = mkSelect('Filter by channel', 'All channels', v => { boardFilter.channel = v; renderBoardFeed(); });
+    sbChannel.hidden = true;
+    const sbFollowBtn = h('button', 'sb-toggle on', 'Follow');
+    sbFollowBtn.type = 'button';
+    sbFollowBtn.setAttribute('aria-pressed', 'true');
+    sbFollowBtn.title = 'Keep the newest post in view';
+    sbFollowBtn.addEventListener('click', () => {
+      boardFollow = !boardFollow;
+      syncFollowUi();
+      if (boardFollow) { sbBody.scrollTop = sbBody.scrollHeight; sbJump.hidden = true; }
+    });
+    sbFilters.append(sbFrom, sbTo, sbChannel, sbFollowBtn);
+    sbToolbar.append(sbSearch, sbFilters);
+
+    const sbFeed = h('div', 'sb-feed');
+    sbFeedWrap.append(sbToolbar, sbFeed);
+
+    const sbJump = h('button', 'sb-jump', 'Latest');
+    sbJump.type = 'button';
+    sbJump.hidden = true;
+    sbJump.addEventListener('click', () => {
+      boardFollow = true;
+      syncFollowUi();
+      sbBody.scrollTop = sbBody.scrollHeight;
+      sbJump.hidden = true;
+    });
+
+    sbInner.append(sbEmpty, sbOverviewEl, sbFeedWrap, sbMembersWrap, sbMemberView);
+    sbBody.appendChild(sbInner);
+    boardEl.append(sbHead, sbBody, sbJump);
+    el.appendChild(boardEl);
+
+    sbBody.addEventListener('scroll', () => {
+      if (!boardOpen || memberOpen || boardTab !== 'feed') { sbJump.hidden = true; return; }
+      const below = sbBody.scrollHeight - sbBody.scrollTop - sbBody.clientHeight;
+      if (below > 140) {
+        if (boardFollow) { boardFollow = false; syncFollowUi(); }
+        sbJump.hidden = false;
+      } else {
+        sbJump.hidden = true;
+      }
+    }, { passive: true });
+
+    function syncFollowUi() {
+      sbFollowBtn.classList.toggle('on', boardFollow);
+      sbFollowBtn.setAttribute('aria-pressed', String(boardFollow));
+    }
+
+    function openBoard(options) {
+      if (!opts.boardUrl) return;
+      const ch = options && typeof options.channel === 'string' ? options.channel.trim() : '';
+      if (ch) {
+        boardFilter.channel = ch;
+        sbChannel.value = ch;
+        boardTab = 'feed';
+        boardTabPicked = true;
+      }
+      if (!boardOpen) {
+        boardOpen = true;
+        boardEl.hidden = false;
+        el.classList.add('board-open');
+      }
+      memberOpen = null;
+      memberSnap = null;
+      memberEtag = '';
+      renderBoard();
+      if (!opts.touch) boardEl.focus({ preventScroll: true });
+      pollBoardNow();
+    }
+
+    function closeBoard(restoreFocus) {
+      if (!boardOpen) return;
+      boardOpen = false;
+      boardEl.hidden = true;
+      el.classList.remove('board-open');
+      sbJump.hidden = true;
+      stopBoardPoll();
+      if (restoreFocus && !opts.touch && !input.disabled) input.focus({ preventScroll: true });
+    }
+
+    function toggleBoard() {
+      if (boardOpen) closeBoard(true); else openBoard();
+    }
+
+    function openMemberView(member, fromTab) {
+      if (!opts.memberUrl || !member || !member.conversation) return;
+      memberBackTab = fromTab || boardTab || 'members';
+      memberOpen = { name: member.name, conversation: member.conversation, role: member.role || '' };
+      memberSnap = null;
+      memberEtag = '';
+      openedMemberDetails.clear();
+      renderBoard();
+      if (!opts.touch) boardEl.focus({ preventScroll: true });
+      pollBoardNow();
+    }
+
+    function closeMemberView() {
+      memberOpen = null;
+      memberSnap = null;
+      memberEtag = '';
+      boardTab = memberBackTab || 'members';
+      renderBoard();
+      if (!opts.touch) boardEl.focus({ preventScroll: true });
+      pollBoardNow();
+    }
+
+    function stopBoardPoll() {
+      if (boardTimer) { clearTimeout(boardTimer); boardTimer = 0; }
+      if (boardAbort) { try { boardAbort.abort(); } catch { } boardAbort = null; }
+    }
+
+    function scheduleBoardPoll() {
+      if (!boardOpen || disposed) return;
+      if (boardTimer) clearTimeout(boardTimer);
+      boardTimer = setTimeout(() => { boardTimer = 0; pollBoardNow(); }, BOARD_POLL_MS);
+    }
+
+    async function pollBoardNow() {
+      if (!boardOpen || disposed || !opts.boardUrl) return;
+      if (document.hidden || away()) { scheduleBoardPoll(); return; }
+      if (boardTimer) { clearTimeout(boardTimer); boardTimer = 0; }
+      if (boardAbort) { try { boardAbort.abort(); } catch { } }
+      const ac = new AbortController();
+      boardAbort = ac;
+      try {
+        if (memberOpen && opts.memberUrl) {
+          const url = opts.memberUrl(sessionId, memberOpen.conversation, memberEtag);
+          const res = await fetch(url, { cache: 'no-store', signal: ac.signal });
+          if (ac.signal.aborted || !boardOpen || !memberOpen) return;
+          if (!res.ok) {
+            boardOffline = res.status >= 500;
+            if (res.status === 404) { memberSnap = { missing: true }; renderBoard(); }
+          } else {
+            boardOffline = false;
+            const data = await res.json();
+            if (!data.unchanged) {
+              memberEtag = String(data.etag || '');
+              memberSnap = data;
+              renderBoard();
+            }
+          }
+        } else {
+          const url = opts.boardUrl(sessionId, boardEtag);
+          const res = await fetch(url, { cache: 'no-store', signal: ac.signal });
+          if (ac.signal.aborted || !boardOpen) return;
+          if (!res.ok) {
+            boardOffline = true;
+            syncBoardHeader();
+          } else {
+            boardOffline = false;
+            const data = await res.json();
+            if (!data.unchanged) {
+              boardEtag = String(data.etag || '');
+              const firstPlan = !boardSnap && data.exists && data.plan && !boardTabPicked;
+              boardSnap = data;
+              if (firstPlan) boardTab = 'overview';
+              renderBoard();
+            } else {
+              syncBoardHeader();
+            }
+          }
+        }
+      } catch (err) {
+        if (err && err.name === 'AbortError') return;
+        boardOffline = true;
+        syncBoardHeader();
+      } finally {
+        if (boardAbort === ac) boardAbort = null;
+        scheduleBoardPoll();
+      }
+    }
+
+    function onBoardVisibility() {
+      if (!document.hidden && boardOpen && !away()) pollBoardNow();
+    }
+    document.addEventListener('visibilitychange', onBoardVisibility);
+
+    function resetBoardForSession(nextSession) {
+      const s = String(nextSession || '');
+      if (s === sessionId) return;
+      sessionId = s;
+      boardSnap = null;
+      boardEtag = '';
+      memberOpen = null;
+      memberSnap = null;
+      memberEtag = '';
+      knownFilterSig = '';
+      openedPosts.clear();
+      openedMemberDetails.clear();
+      if (boardOpen) { renderBoard(); pollBoardNow(); }
+    }
+
+    function syncBoardHeader() {
+      const snap = boardSnap;
+      const ended = model.ended !== null;
+      const liveText = sbLive.querySelector('.sb-live-text');
+      if (boardOffline) { sbLive.dataset.mode = 'offline'; liveText.textContent = 'Reconnecting'; }
+      else if (!snap || !snap.exists) { sbLive.dataset.mode = 'watching'; liveText.textContent = 'Watching'; }
+      else if (ended) { sbLive.dataset.mode = 'ended'; liveText.textContent = 'Ended'; }
+      else { sbLive.dataset.mode = 'live'; liveText.textContent = 'Live'; }
+
+      if (!snap || !snap.exists) {
+        sbTitle.textContent = 'Swarm';
+        sbMeta.textContent = '';
+        sbTabs.hidden = true;
+        return;
+      }
+      sbTitle.textContent = snap.title || 'Swarm';
+      const members = Array.isArray(snap.members) ? snap.members : [];
+      const workers = members.filter(m => m.role !== 'coordinator');
+      const live = workers.filter(m => !m.killed);
+      const working = ended ? 0 : live.filter(m => m.state === 'working').length;
+      const waiting = ended ? 0 : live.filter(m => m.state === 'waiting').length;
+      const killed = workers.filter(m => m.killed).length;
+      const failed = ended ? 0 : members.filter(m => !m.killed && m.failed).length;
+      const parts = [];
+      if (working) parts.push(`${working} working`);
+      if (waiting) parts.push(`${waiting} waiting`);
+      if (failed) parts.push(`${failed} failed`);
+      if (killed) parts.push(`${killed} stopped`);
+      const postTotal = Number(snap.totalPosts ?? (snap.posts || []).length) || 0;
+      parts.push(postTotal === 1 ? '1 post' : `${postTotal} posts`);
+      sbMeta.textContent = parts.join(' · ');
+
+      sbTabs.hidden = !!memberOpen;
+      const hasPlan = !!(snap.plan && (snap.plan.goal || (snap.plan.threads && snap.plan.threads.length)));
+      tabOverview.btn.hidden = !hasPlan;
+      if (!hasPlan && boardTab === 'overview') boardTab = 'feed';
+      tabFeed.count.textContent = postTotal ? String(postTotal) : '';
+      const liveAll = members.filter(m => !m.killed);
+      tabMembers.count.textContent = liveAll.length ? String(liveAll.length) : String(members.length || '');
+      for (const [key, t] of [['overview', tabOverview], ['feed', tabFeed], ['members', tabMembers]]) {
+        const active = !memberOpen && boardTab === key;
+        t.btn.classList.toggle('active', active);
+        t.btn.setAttribute('aria-selected', String(active));
+      }
+    }
+
+    function syncFilterOptions(snap) {
+      const members = (snap.members || []).map(m => m.name).filter(Boolean);
+      const channels = (snap.channels || ['main']).filter(Boolean);
+      const sig = members.join('\0') + '\x01' + channels.join('\0');
+      if (sig === knownFilterSig) return;
+      knownFilterSig = sig;
+      const refill = (sel, allText, values, current) => {
+        sel.textContent = '';
+        const def = document.createElement('option');
+        def.value = '';
+        def.textContent = allText;
+        sel.appendChild(def);
+        for (const v of values) {
+          const opt = document.createElement('option');
+          opt.value = v;
+          opt.textContent = sel === sbChannel ? '#' + v : v;
+          sel.appendChild(opt);
+        }
+        sel.value = values.includes(current) ? current : '';
+      };
+      refill(sbFrom, 'From anyone', members, boardFilter.agent);
+      refill(sbTo, 'To anyone', members, boardFilter.mention);
+      refill(sbChannel, 'All channels', channels, boardFilter.channel);
+      sbChannel.hidden = channels.length <= 1;
+    }
+
+    function linkSeqCitations(container, validSeqs) {
+      if (!validSeqs.size) return;
+      const walker = document.createTreeWalker(container, NodeFilter.SHOW_TEXT);
+      const edits = [];
+      for (let n; (n = walker.nextNode());) {
+        const p = n.parentElement;
+        if (!p || p.closest('code, pre, a, button')) continue;
+        if (/#\d+/.test(n.nodeValue || '')) edits.push(n);
+      }
+      const re = /(^|[\s([{(])#(\d+)\b/g;
+      for (const node of edits) {
+        const text = node.nodeValue || '';
+        re.lastIndex = 0;
+        let last = 0, changed = false;
+        const frag = document.createDocumentFragment();
+        for (let m; (m = re.exec(text));) {
+          const num = Number(m[2]);
+          if (!validSeqs.has(num)) continue;
+          changed = true;
+          const prefixEnd = m.index + m[1].length;
+          if (prefixEnd > last) frag.appendChild(document.createTextNode(text.slice(last, prefixEnd)));
+          const btn = h('button', 'sb-seq-link', '#' + num);
+          btn.type = 'button';
+          btn.dataset.jump = String(num);
+          btn.addEventListener('click', () => jumpToSeq(num));
+          frag.appendChild(btn);
+          last = prefixEnd + 1 + m[2].length;
+        }
+        if (changed) {
+          if (last < text.length) frag.appendChild(document.createTextNode(text.slice(last)));
+          node.replaceWith(frag);
+        }
+      }
+    }
+
+    function jumpToSeq(seqNum) {
+      let target = sbFeed.querySelector(`.sb-post[data-seq="${seqNum}"]`);
+      if (!target && (boardFilter.query || boardFilter.agent || boardFilter.mention || boardFilter.channel)) {
+        boardFilter.query = boardFilter.agent = boardFilter.mention = boardFilter.channel = '';
+        sbSearch.value = sbFrom.value = sbTo.value = sbChannel.value = '';
+        renderBoardFeed();
+        target = sbFeed.querySelector(`.sb-post[data-seq="${seqNum}"]`);
+      }
+      if (!target) return;
+      boardFollow = false;
+      syncFollowUi();
+      target.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      target.classList.remove('sb-flash');
+      void target.offsetWidth;
+      target.classList.add('sb-flash');
+      setTimeout(() => target.classList.remove('sb-flash'), 1200);
+    }
+
+    function renderBoardOverview() {
+      sbOverviewEl.textContent = '';
+      const ended = model.ended !== null;
+      const ov = boardOverview(boardSnap, ended);
+      if (ov.goal) {
+        const card = h('div', 'sb-goal');
+        const top = h('div', 'sb-goal-head');
+        top.appendChild(h('div', 'sb-goal-title', ov.goal.title || 'Swarm goal'));
+        if (ov.tasksTotal > 0)
+          top.appendChild(h('span', 'sb-goal-stat', `${ov.tasksDone} of ${ov.tasksTotal} tasks done`));
+        card.appendChild(top);
+        if (ov.goal.line) card.appendChild(h('div', 'sb-goal-line', ov.goal.line));
+        if (ov.tasksTotal > 0) {
+          const track = h('div', 'sb-progress');
+          const fill = h('div', 'sb-progress-fill');
+          fill.style.width = Math.round((ov.tasksDone / ov.tasksTotal) * 100) + '%';
+          if (ov.tasksDone === ov.tasksTotal) fill.classList.add('done');
+          track.appendChild(fill);
+          card.appendChild(track);
+        }
+        sbOverviewEl.appendChild(card);
+      }
+
+      if (ov.failedMembers.length) {
+        const box = h('div', 'sb-alerts');
+        for (const m of ov.failedMembers) {
+          const row = h('div', 'sb-alert');
+          const info = h('div', 'sb-alert-info');
+          info.append(h('span', 'sb-alert-name', m.name), h('span', 'sb-alert-kind', m.failKind === 'quota' ? 'quota' : 'error'));
+          if (m.failText) info.appendChild(h('div', 'sb-alert-detail', m.failText));
+          row.appendChild(info);
+          if (opts.memberUrl && m.conversation) {
+            const btn = h('button', 'sb-inspect', 'Inspect');
+            btn.type = 'button';
+            btn.addEventListener('click', () => openMemberView(m, 'overview'));
+            row.appendChild(btn);
+          }
+          box.appendChild(row);
+        }
+        sbOverviewEl.appendChild(box);
+      }
+
+      for (const th of ov.threads) {
+        const card = h('div', 'sb-thread');
+        const head = h('div', 'sb-thread-head');
+        head.appendChild(h('div', 'sb-thread-title', th.title || th.id || 'Workstream'));
+        if (th.total) head.appendChild(h('span', 'sb-thread-count', `${th.done}/${th.total} done`));
+        card.appendChild(head);
+        if (th.goal) card.appendChild(h('div', 'sb-thread-goal', th.goal));
+        const list = h('div', 'sb-task-list');
+        for (const r of th.rows) {
+          const row = h(r.member && opts.memberUrl ? 'button' : 'div', 'sb-task');
+          if (row.tagName === 'BUTTON') {
+            row.type = 'button';
+            row.addEventListener('click', () => openMemberView(r.member, 'overview'));
+          }
+          row.dataset.state = r.state;
+          const main = h('div', 'sb-task-main');
+          main.append(h('span', 'sb-dot'), h('span', 'sb-task-name', r.name), h('span', 'sb-task-state', r.state));
+          row.appendChild(main);
+          if (r.description) row.appendChild(h('div', 'sb-task-desc', r.description));
+          if (r.activity) row.appendChild(h('div', 'sb-task-activity', r.activity));
+          list.appendChild(row);
+        }
+        card.appendChild(list);
+        sbOverviewEl.appendChild(card);
+      }
+
+      if (ov.otherMembers.length) {
+        const card = h('div', 'sb-thread');
+        const head = h('div', 'sb-thread-head');
+        head.appendChild(h('div', 'sb-thread-title', 'Other members'));
+        card.appendChild(head);
+        const list = h('div', 'sb-task-list');
+        for (const m of ov.otherMembers) {
+          const st = boardMemberState(m, ended);
+          const row = h(opts.memberUrl && m.conversation ? 'button' : 'div', 'sb-task');
+          if (row.tagName === 'BUTTON') {
+            row.type = 'button';
+            row.addEventListener('click', () => openMemberView(m, 'overview'));
+          }
+          row.dataset.state = st;
+          const main = h('div', 'sb-task-main');
+          main.append(h('span', 'sb-dot'), h('span', 'sb-task-name', m.name), h('span', 'sb-task-state', st));
+          row.appendChild(main);
+          if (!ended && m.state === 'working' && m.activity) row.appendChild(h('div', 'sb-task-activity', m.activity));
+          list.appendChild(row);
+        }
+        card.appendChild(list);
+        sbOverviewEl.appendChild(card);
+      }
+    }
+
+    function renderBoardFeed() {
+      if (!boardSnap || !boardSnap.exists) return;
+      syncFilterOptions(boardSnap);
+      const stick = boardFollow;
+      const posts = Array.isArray(boardSnap.posts) ? boardSnap.posts : [];
+      const shown = filterBoardPosts(posts, boardFilter);
+      const validSeqs = new Set(posts.map(p => Number(p.seq)));
+      const nowMs = now();
+
+      sbFeed.textContent = '';
+      if (boardSnap.omittedPosts > 0) {
+        sbFeed.appendChild(h('div', 'sb-note', `Showing the newest ${posts.length} of ${boardSnap.totalPosts} posts.`));
+      }
+      if (!shown.length) {
+        const emptyBoxEl = h('div', 'sb-empty-inline');
+        const hasFilter = !!(boardFilter.query || boardFilter.agent || boardFilter.mention || boardFilter.channel);
+        emptyBoxEl.appendChild(h('div', 'sb-note', hasFilter ? 'No posts match the current filters.' : 'No board posts yet.'));
+        if (hasFilter) {
+          const clear = h('button', '', 'Clear filters');
+          clear.type = 'button';
+          clear.addEventListener('click', () => {
+            boardFilter.query = boardFilter.agent = boardFilter.mention = boardFilter.channel = '';
+            sbSearch.value = sbFrom.value = sbTo.value = sbChannel.value = '';
+            renderBoardFeed();
+          });
+          emptyBoxEl.appendChild(clear);
+        }
+        sbFeed.appendChild(emptyBoxEl);
+        return;
+      }
+
+      for (const p of shown) {
+        const card = h('article', 'sb-post');
+        card.dataset.seq = String(p.seq);
+        const head = h('div', 'sb-post-head');
+        head.appendChild(h('span', 'sb-post-agent', p.agent || 'unnamed'));
+        if (p.channel && p.channel !== 'main') head.appendChild(h('span', 'sb-pill', '#' + p.channel));
+        const toList = p.all ? ['@all'] : (Array.isArray(p.mentions) ? p.mentions.map(m => '@' + m) : []);
+        if (toList.length) head.appendChild(h('span', 'sb-post-to', '→ ' + toList.join(' ')));
+        head.appendChild(h('span', 'sb-post-seq', '#' + p.seq));
+        const at = p.timestamp ? Date.parse(p.timestamp) : NaN;
+        if (Number.isFinite(at)) {
+          const when = h('span', 'sb-post-time', timeLabel(at, nowMs));
+          when.title = fullTime(at);
+          head.appendChild(when);
+        }
+        card.appendChild(head);
+
+        const body = h('div', 'md sb-post-body');
+        body.innerHTML = markdown(p.text || '', !opts.touch);
+        decorate(body, true);
+        linkSeqCitations(body, validSeqs);
+        if (!postFolds(p.text || '')) {
+          card.appendChild(body);
+        } else {
+          const fold = h('details', 'post-fold');
+          if (openedPosts.has(p.seq)) fold.open = true;
+          fold.addEventListener('toggle', () => { if (fold.open) openedPosts.add(p.seq); else openedPosts.delete(p.seq); });
+          const summary = h('summary');
+          summary.append(h('span', 'post-gist', thoughtGist(p.text || '')), h('span', 'post-more'));
+          fold.append(summary, body);
+          card.appendChild(fold);
+        }
+        sbFeed.appendChild(card);
+      }
+
+      if (stick) {
+        sbBody.scrollTop = sbBody.scrollHeight;
+        sbJump.hidden = true;
+      }
+    }
+
+    function renderBoardMembers() {
+      sbMembersWrap.textContent = '';
+      const ended = model.ended !== null;
+      const all = Array.isArray(boardSnap.members) ? boardSnap.members : [];
+      const killedCount = all.filter(m => m.killed || m.state === 'killed').length;
+      if (killedCount > 0) {
+        const bar = h('div', 'sb-members-bar');
+        const toggle = h('button', 'sb-toggle' + (showKilled ? ' on' : ''), `${showKilled ? 'Hide' : 'Show'} stopped (${killedCount})`);
+        toggle.type = 'button';
+        toggle.setAttribute('aria-pressed', String(showKilled));
+        toggle.addEventListener('click', () => { showKilled = !showKilled; renderBoardMembers(); });
+        bar.appendChild(toggle);
+        sbMembersWrap.appendChild(bar);
+      }
+
+      const shown = sortBoardMembers(all, showKilled);
+      if (!shown.length) {
+        sbMembersWrap.appendChild(h('div', 'sb-note', 'No active members.'));
+        return;
+      }
+      const list = h('div', 'sb-members');
+      for (const m of shown) {
+        const st = boardMemberState(m, ended);
+        const card = h('div', 'sb-member');
+        card.dataset.state = st;
+        const top = h('div', 'sb-member-top');
+        top.append(h('span', 'sb-dot'), h('span', 'sb-member-name', m.name));
+        if (m.role && m.role !== 'worker') top.appendChild(h('span', 'sb-pill', m.role));
+        if (m.workspaceMode && m.workspaceMode !== 'inherit') top.appendChild(h('span', 'sb-pill', m.workspaceMode));
+        if (m.model) top.appendChild(h('span', 'sb-member-model', shortModel(m.model)));
+        if (opts.memberUrl && m.conversation) {
+          const btn = h('button', 'sb-inspect', 'Inspect');
+          btn.type = 'button';
+          btn.addEventListener('click', () => openMemberView(m, 'members'));
+          top.appendChild(btn);
+        }
+        card.appendChild(top);
+
+        const stats = h('div', 'sb-member-meta');
+        const parts = [
+          st === 'quota' ? 'quota error' : st === 'failed' ? 'last step failed' : st,
+          m.steps === 1 ? '1 step' : `${m.steps || 0} steps`,
+          m.posts === 1 ? '1 post' : `${m.posts || 0} posts`,
+        ];
+        if (!ended && !m.killed && m.unread > 0) parts.push(`${m.unread} unread`);
+        stats.textContent = parts.join(' · ');
+        card.appendChild(stats);
+
+        if (!ended && !m.killed && m.state === 'working' && m.activity) {
+          const act = h('div', 'sb-member-activity', m.activity);
+          act.title = m.activity;
+          card.appendChild(act);
+        }
+        if (!ended && !m.killed && m.failed && m.failText) {
+          card.appendChild(h('div', 'sb-member-error', m.failText));
+        }
+        list.appendChild(card);
+      }
+      sbMembersWrap.appendChild(list);
+    }
+
+    function renderMemberTranscript() {
+      const stick = sbBody.scrollHeight - sbBody.scrollTop - sbBody.clientHeight < 80;
+      sbMemberView.textContent = '';
+      const bar = h('div', 'sb-subhead');
+      const back = h('button', 'sb-back', '← Back');
+      back.type = 'button';
+      back.title = opts.touch ? 'Back to board' : 'Back to board (Esc)';
+      back.addEventListener('click', () => closeMemberView());
+      const info = h('div', 'sb-sub-info');
+      const m = (memberSnap && memberSnap.member) || memberOpen;
+      const ended = model.ended !== null;
+      const st = memberSnap && memberSnap.member ? boardMemberState(memberSnap.member, ended) : '';
+      const line1 = h('div', 'sb-sub-title');
+      line1.appendChild(h('span', 'sb-member-name', m.name));
+      if (m.role && m.role !== 'worker') line1.appendChild(h('span', 'sb-pill', m.role));
+      if (st) {
+        const sEl = h('span', 'sb-sub-state', st);
+        sEl.dataset.state = st;
+        line1.appendChild(sEl);
+      }
+      info.appendChild(line1);
+      const subParts = ['read-only'];
+      if (m.model) subParts.push(shortModel(m.model));
+      if (memberSnap && typeof memberSnap.totalSteps === 'number')
+        subParts.push(memberSnap.shownSteps < memberSnap.totalSteps ? `latest ${memberSnap.shownSteps} of ${memberSnap.totalSteps} steps` : `${memberSnap.totalSteps} steps`);
+      info.appendChild(h('div', 'sb-sub-meta', subParts.join(' · ')));
+      bar.append(back, info);
+      sbMemberView.appendChild(bar);
+
+      if (!memberSnap) { sbMemberView.appendChild(h('div', 'sb-note', 'Loading transcript…')); return; }
+      if (memberSnap.missing) { sbMemberView.appendChild(h('div', 'sb-note', 'Member transcript not found.')); return; }
+      const items = Array.isArray(memberSnap.items) ? memberSnap.items : [];
+      if (!items.length) { sbMemberView.appendChild(h('div', 'sb-note', 'No transcript steps yet.')); return; }
+
+      const list = h('div', 'sb-steps');
+      for (let idx = 0; idx < items.length; idx++) {
+        const it = items[idx];
+        const keyBase = `${it.index ?? idx}`;
+        if (it.kind === 'user' || it.kind === 'system') {
+          const box = h('div', 'sb-step-in');
+          const label = it.kind === 'user' ? 'Prompt' : 'System';
+          if (postFolds(it.text || '')) {
+            const det = h('details', 'post-fold');
+            const dk = 'in:' + keyBase;
+            if (openedMemberDetails.has(dk)) det.open = true;
+            det.addEventListener('toggle', () => { if (det.open) openedMemberDetails.add(dk); else openedMemberDetails.delete(dk); });
+            const sum = h('summary');
+            sum.append(h('span', 'sb-step-tag', label), h('span', 'post-gist', thoughtGist(it.text || '')), h('span', 'post-more'));
+            const pre = h('div', 'sb-step-text', it.text || '');
+            det.append(sum, pre);
+            box.appendChild(det);
+          } else {
+            box.append(h('div', 'sb-step-tag', label), h('div', 'sb-step-text', it.text || ''));
+          }
+          list.appendChild(box);
+        } else if (it.kind === 'error') {
+          list.appendChild(h('div', 'note error', it.text || 'Error'));
+        } else if (it.kind === 'planner') {
+          if (it.thinking) {
+            const det = h('details', 'thinking');
+            const dk = 'th:' + keyBase;
+            if (openedMemberDetails.has(dk)) det.open = true;
+            det.addEventListener('toggle', () => { if (det.open) openedMemberDetails.add(dk); else openedMemberDetails.delete(dk); });
+            const sum = h('summary');
+            sum.append(h('span', 'thinking-word', 'Thinking'), h('span', 'thinking-gist', it.gist || thoughtGist(it.thinking)));
+            det.append(sum, h('div', 'thinking-body', it.thinking));
+            list.appendChild(det);
+          }
+          for (let ci = 0; ci < (it.calls || []).length; ci++) {
+            const c = it.calls[ci];
+            const det = h('details', 'tool');
+            const dk = `tc:${keyBase}:${ci}`;
+            if (openedMemberDetails.has(dk)) det.open = true;
+            det.addEventListener('toggle', () => { if (det.open) openedMemberDetails.add(dk); else openedMemberDetails.delete(dk); });
+            if (c.status === 'ERROR') det.dataset.state = 'failed';
+            const sum = h('summary');
+            sum.append(h('span', 'tool-name', c.name || 'tool'), h('span', 'tool-brief plain', c.brief || ''));
+            if (c.status && c.status !== 'DONE') sum.appendChild(h('span', 'tool-state', c.status.toLowerCase()));
+            const body = h('div', 'tool-body');
+            if (c.args) body.appendChild(h('pre', '', c.args));
+            if (c.output) body.appendChild(h('pre', c.status === 'ERROR' ? 'error' : '', c.output));
+            if (!c.args && !c.output) body.appendChild(h('div', 'tool-verdict', c.status || 'No output recorded'));
+            det.append(sum, body);
+            list.appendChild(det);
+          }
+          if (it.content) {
+            const msg = h('div', 'msg md');
+            msg.innerHTML = markdown(it.content, !opts.touch);
+            decorate(msg, true);
+            list.appendChild(msg);
+          }
+        }
+      }
+      sbMemberView.appendChild(list);
+      if (stick) sbBody.scrollTop = sbBody.scrollHeight;
+    }
+
+    function renderBoard() {
+      if (!boardOpen) return;
+      syncBoardHeader();
+      const hasSwarm = !!(boardSnap && boardSnap.exists);
+      sbEmpty.hidden = hasSwarm || !!memberOpen;
+      sbOverviewEl.hidden = !hasSwarm || !!memberOpen || boardTab !== 'overview';
+      sbFeedWrap.hidden = !hasSwarm || !!memberOpen || boardTab !== 'feed';
+      sbMembersWrap.hidden = !hasSwarm || !!memberOpen || boardTab !== 'members';
+      sbMemberView.hidden = !memberOpen;
+      if (memberOpen || boardTab !== 'feed') sbJump.hidden = true;
+
+      if (memberOpen) { renderMemberTranscript(); return; }
+      if (!hasSwarm) {
+        sbEmpty.textContent = '';
+        sbEmpty.append(
+          h('div', 'sb-empty-title', boardSnap ? 'No swarm in this conversation' : 'Looking for this conversation’s swarm…'),
+          h('div', 'sb-empty-body', boardSnap ? 'Start one with /swarm <task>. Watching for a swarm…' : ''),
+        );
+        return;
+      }
+      if (boardTab === 'overview') renderBoardOverview();
+      else if (boardTab === 'feed') renderBoardFeed();
+      else if (boardTab === 'members') renderBoardMembers();
+      if (!opts.touch && !el.contains(document.activeElement)) boardEl.focus({ preventScroll: true });
+    }
 
     // ---- the socket ----
 
@@ -2518,6 +3437,7 @@
             hostPages = msg.chat >= 3;
             if (!paged) model.earlier = !!msg.earlier;
             takeDraft(msg.session);
+            if (msg.session) resetBoardForSession(msg.session);
             if (msg.title) post({ type: 'title', id, title: msg.title });
           } else if (msg.type === 'live') model.live(msg.line);
           else if (msg.type === 'history') { gotEarlier(msg); return; }
@@ -2528,7 +3448,7 @@
           else if (msg.type === 'catalog') { model.setCatalog(msg); paintMenu(); }
           else if (msg.type === 'settings') { hostTakesImages = true; model.setSettings(msg); }
           else if (msg.type === 'title') post({ type: 'title', id, title: msg.title });
-          else if (msg.type === 'exit') { model.exited(msg.code); closed = true; post({ type: 'exit', id, code: msg.code }); }
+          else if (msg.type === 'exit') { model.exited(msg.code); closed = true; if (boardOpen) renderBoard(); post({ type: 'exit', id, code: msg.code }); }
           schedule();
           return;
         }
@@ -2564,7 +3484,10 @@
 
     return {
       model,
-      focus() { retime(false); input.focus(); },
+      focus() { retime(false); if (boardOpen) { boardEl.focus({ preventScroll: true }); pollBoardNow(); } else input.focus(); },
+      openBoard,
+      closeBoard: () => closeBoard(true),
+      get boardOpen() { return boardOpen; },
       // Type and send in one step, for a shell around the page that has its own way of taking words.
       send(text) { setBox(String(text || '')); grow(); return submit(); },
       get state() { return el.dataset.state; },
@@ -2589,6 +3512,9 @@
       },
       dispose() {
         closed = true;
+        disposed = true;
+        stopBoardPoll();
+        document.removeEventListener('visibilitychange', onBoardVisibility);
         if (frame) cancelAnimationFrame(frame);
         if (later) clearTimeout(later);
         if (shownAgain) shownAgain.disconnect();

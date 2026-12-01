@@ -1741,3 +1741,114 @@ test('a long post is folded to its gist and a short one is shown whole', () => {
   assert.equal(postFolds(Array(12).fill('line').join('\n')), false);
   assert.equal(postFolds(Array(13).fill('line').join('\n')), true);
 });
+
+const { swarmBoardAsked, isBoardShortcut, isOpenBoardHint, filterBoardPosts, sortBoardMembers, boardMemberState, boardOverview } = require('../../wwwroot/chat.js');
+
+test('/swarm board parses its optional channel and leaves ordinary /swarm prompts alone', () => {
+  assert.deepEqual(swarmBoardAsked('/swarm board'), { channel: '' });
+  assert.deepEqual(swarmBoardAsked('  /SWARM   BOARD  '), { channel: '' });
+  assert.deepEqual(swarmBoardAsked('/swarm board --channel parser'), { channel: 'parser' });
+  assert.deepEqual(swarmBoardAsked('/swarm board --channel=ui-2'), { channel: 'ui-2' });
+  assert.deepEqual(swarmBoardAsked('/swarm board -c main'), { channel: 'main' });
+  assert.deepEqual(swarmBoardAsked('/swarm board parser'), { channel: 'parser' });
+  assert.deepEqual(swarmBoardAsked('/swarm board --unknown flag'), { usage: true });
+  assert.equal(swarmBoardAsked('/swarm'), null);
+  assert.equal(swarmBoardAsked('/swarm refactor the lexer'), null);
+  assert.equal(swarmBoardAsked('run /swarm board'), null);
+});
+
+test('/swarm board is offered in the slash menu only when the pane supports it', () => {
+  const base = [{ name: 'swarm', description: 'Run a swarm' }];
+  assert.equal(offeredCommands(base, 7, true, false).some(c => c.name === 'swarm board'), false);
+  const withBoard = offeredCommands(base, 7, true, true);
+  assert.ok(withBoard.some(c => c.name === 'swarm board'));
+  // Works on older hosts too because the deck and gateway serve the board from disk directly.
+  assert.ok(offeredCommands(base, 3, false, true).some(c => c.name === 'swarm board'));
+  assert.equal(offeredCommands(base, 3, false, false).some(c => c.name === 'swarm board'), false);
+});
+
+test('Alt+S is the board shortcut and ignores extra modifiers or AltGr', () => {
+  assert.equal(isBoardShortcut({ altKey: true, key: 's' }), true);
+  assert.equal(isBoardShortcut({ altKey: true, key: 'S', code: 'KeyS' }), true);
+  assert.equal(isBoardShortcut({ altKey: true, ctrlKey: true, key: 's' }), false);
+  assert.equal(isBoardShortcut({ altKey: true, shiftKey: true, key: 's' }), false);
+  assert.equal(isBoardShortcut({ altKey: true, metaKey: true, key: 's' }), false);
+  assert.equal(isBoardShortcut({ altKey: true, isComposing: true, key: 's' }), false);
+  assert.equal(isBoardShortcut({ altKey: true, key: 's', getModifierState: m => m === 'AltGraph' }), false);
+  assert.equal(isBoardShortcut({ altKey: false, key: 's' }), false);
+  assert.equal(isBoardShortcut({ altKey: true, key: 'v' }), false);
+});
+
+test('the coordinator open_board hint line is recognised verbatim and nothing else is', () => {
+  assert.equal(isOpenBoardHint('Run /swarm board (default shortcut alt+s) to open the live board.'), true);
+  assert.equal(isOpenBoardHint('  Run /swarm board (default shortcut alt+s) to open the live board  '), true);
+  assert.equal(isOpenBoardHint('You can run /swarm board later.'), false);
+  assert.equal(isOpenBoardHint(''), false);
+});
+
+test('board posts filter by channel, poster, recipient (including @all) and text or sequence number', () => {
+  const posts = [
+    { seq: 1, agent: 'coordinator', channel: 'main', text: '@parser build lexer', mentions: ['parser'], all: false },
+    { seq: 2, agent: 'parser', channel: 'parser', text: 'Lexer passes 12 tests', mentions: [], all: false },
+    { seq: 3, agent: 'coordinator', channel: 'main', text: '@all freeze schema', mentions: [], all: true },
+  ];
+  assert.deepEqual(filterBoardPosts(posts, { channel: 'parser' }).map(p => p.seq), [2]);
+  assert.deepEqual(filterBoardPosts(posts, { agent: 'coordinator' }).map(p => p.seq), [1, 3]);
+  assert.deepEqual(filterBoardPosts(posts, { mention: 'parser' }).map(p => p.seq), [1, 3]);
+  assert.deepEqual(filterBoardPosts(posts, { mention: 'docs' }).map(p => p.seq), [3]);
+  assert.deepEqual(filterBoardPosts(posts, { query: '#2' }).map(p => p.seq), [2]);
+  assert.deepEqual(filterBoardPosts(posts, { query: 'freeze' }).map(p => p.seq), [3]);
+});
+
+test('board members sort working then waiting then stopped, coordinator first in its group, hiding stopped by default', () => {
+  const members = [
+    { name: 'zeta', role: 'worker', state: 'waiting', killed: false },
+    { name: 'dead', role: 'worker', state: 'killed', killed: true },
+    { name: 'alpha', role: 'worker', state: 'working', killed: false },
+    { name: 'coordinator', role: 'coordinator', state: 'waiting', killed: false },
+    { name: 'beta', role: 'worker', state: 'working', killed: false },
+  ];
+  assert.deepEqual(sortBoardMembers(members, false).map(m => m.name), ['alpha', 'beta', 'coordinator', 'zeta']);
+  assert.deepEqual(sortBoardMembers(members, true).map(m => m.name), ['alpha', 'beta', 'coordinator', 'zeta', 'dead']);
+});
+
+test('board overview builds goal progress, thread task states, failure alerts and unplaced members', () => {
+  const snap = {
+    plan: {
+      goal: { title: 'Ship parser', line: 'Lexer and docs.' },
+      tasks: { parser: 'Build lexer', docs: 'Write docs', verifier: 'Verify build', later: 'Not spawned yet' },
+      threads: [{ id: 't1', title: 'Core', goal: 'Build and check', tasks: ['parser', 'docs', 'verifier', 'later'] }],
+    },
+    members: [
+      { name: 'coordinator', role: 'coordinator', state: 'waiting', killed: false },
+      { name: 'parser', role: 'worker', state: 'waiting', done: true, killed: false },
+      { name: 'docs', role: 'worker', state: 'working', activity: 'Edit README.md', killed: false },
+      { name: 'verifier', role: 'worker', state: 'waiting', failed: true, failKind: 'quota', failText: '429 quota', killed: false },
+      { name: 'helper', role: 'worker', state: 'working', activity: 'Run checks', killed: false },
+    ],
+  };
+  const ov = boardOverview(snap, false);
+  assert.equal(ov.goal.title, 'Ship parser');
+  assert.equal(ov.tasksTotal, 4);
+  assert.equal(ov.tasksDone, 1);
+  assert.equal(ov.workingCount, 2);
+  assert.deepEqual(ov.failedMembers.map(m => m.name), ['verifier']);
+  assert.deepEqual(ov.threads[0].rows.map(r => [r.name, r.state]), [
+    ['parser', 'done'], ['docs', 'working'], ['verifier', 'quota'], ['later', 'queued'],
+  ]);
+  assert.deepEqual(ov.otherMembers.map(m => m.name), ['helper']);
+  // Once the session ends, live members read as stopped and no failure alert stays active.
+  const endedOv = boardOverview(snap, true);
+  assert.equal(endedOv.workingCount, 0);
+  assert.deepEqual(endedOv.failedMembers, []);
+  assert.equal(boardMemberState(snap.members[2], true), 'stopped');
+});
+
+test('no hex colour appears in chat.css outside the dark and light token blocks', () => {
+  const fs = require('node:fs'), path = require('node:path');
+  const css = fs.readFileSync(path.join(__dirname, '../../wwwroot/chat.css'), 'utf8');
+  const body = css.split('\n').slice(20).join('\n').replace(/\/\*[\s\S]*?\*\//g, '').replace(/url\([^)]*\)/g, '');
+  // Mask gradients use #000 as an alpha mask channel, never a painted colour.
+  const withoutMasks = body.replace(/(?:-webkit-)?mask-image:[^;]+;/g, '');
+  assert.deepEqual(withoutMasks.match(/#[0-9a-fA-F]{3,8}\b/g) || [], []);
+});

@@ -1,11 +1,14 @@
 using System.Diagnostics;
 using System.IO;
 using System.Reflection;
+using System.Text;
 using System.Text.Json;
 using System.Windows;
 using System.Windows.Controls;
 using Microsoft.Web.WebView2.Core;
 using Microsoft.Web.WebView2.Wpf;
+using SessionDeck.Gateway;
+using SessionDeck.Host;
 
 namespace SessionDeck;
 
@@ -29,6 +32,7 @@ internal sealed class DeckBrowser : Grid
     bool _ready;
     readonly PageWatch _watch = new();
     readonly AxWatch _ax = new();
+    readonly AgyDisk _swarmDisk = AgySwarmBoard.DefaultDisk();
     bool _dark;
     readonly Queue<object> _pending = new();
     readonly TextBlock _status = new()
@@ -99,7 +103,19 @@ internal sealed class DeckBrowser : Grid
     void ServeEmbedded(object? sender, CoreWebView2WebResourceRequestedEventArgs e)
     {
         if (sender is not CoreWebView2 core) return;
-        string path = new Uri(e.Request.Uri).AbsolutePath.TrimStart('/');
+        var uri = new Uri(e.Request.Uri);
+        if (uri.AbsolutePath is "/api/swarm" or "/api/swarm/member")
+        {
+            if (!string.Equals(e.Request.Method, "GET", StringComparison.OrdinalIgnoreCase))
+            {
+                e.Response = core.Environment.CreateWebResourceResponse(null, 405, "Method Not Allowed", "");
+                return;
+            }
+            var deferral = e.GetDeferral();
+            _ = ServeSwarmAsync(core, e, uri, deferral);
+            return;
+        }
+        string path = uri.AbsolutePath.TrimStart('/');
         var stream = Self.GetManifestResourceStream("www/" + path);
         if (stream == null)
         {
@@ -114,6 +130,46 @@ internal sealed class DeckBrowser : Grid
             _ => "application/octet-stream",
         };
         e.Response = core.Environment.CreateWebResourceResponse(stream, 200, "OK", $"Content-Type: {mime}; charset=utf-8\r\nCache-Control: no-store");
+    }
+
+    async Task ServeSwarmAsync(CoreWebView2 core, CoreWebView2WebResourceRequestedEventArgs e, Uri uri, CoreWebView2Deferral deferral)
+    {
+        try
+        {
+            var result = await Task.Run(() => TrySwarmRoute(_swarmDisk, uri));
+            var (status, body) = result ?? (404, "{\"error\":\"not found\"}");
+            var stream = new MemoryStream(Encoding.UTF8.GetBytes(body));
+            string reason = status switch { 200 => "OK", 400 => "Bad Request", _ => "Not Found" };
+            e.Response = core.Environment.CreateWebResourceResponse(stream, status, reason,
+                "Content-Type: application/json; charset=utf-8\r\nCache-Control: no-store");
+        }
+        catch (Exception ex)
+        {
+            App.LogError(ex);
+            e.Response = core.Environment.CreateWebResourceResponse(null, 500, "Internal Server Error", "");
+        }
+        finally
+        {
+            deferral.Complete();
+        }
+    }
+
+    internal static (int Status, string Body)? TrySwarmRoute(AgyDisk disk, Uri uri, DateTime? at = null)
+    {
+        Dictionary<string, string> query;
+        try { query = MiniHttp.ParseQuery(uri.PathAndQuery); }
+        catch (UriFormatException) { return (400, "{\"error\":\"bad query\"}"); }
+        string conversation = query.GetValueOrDefault("conversation") ?? "";
+        string? etag = query.GetValueOrDefault("etag");
+        if (uri.AbsolutePath == "/api/swarm")
+            return (200, AgySwarmBoard.ReadBoard(disk, conversation, etag, at));
+        if (uri.AbsolutePath == "/api/swarm/member")
+        {
+            string member = query.GetValueOrDefault("member") ?? "";
+            string? json = AgySwarmBoard.ReadMember(disk, conversation, member, etag, at);
+            return json == null ? (404, "{\"error\":\"not found\"}") : (200, json);
+        }
+        return null;
     }
 
     void OnMessage(object? sender, CoreWebView2WebMessageReceivedEventArgs e)

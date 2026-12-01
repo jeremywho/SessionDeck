@@ -177,7 +177,11 @@ file from the deck: pictures, video, pages, documents and source in their usual 
 run shown in its folder instead. In an AGY chat `/skills` lists the
 commands and skills Antigravity offers and `/skills reload` has it read them from disk again, so a skill
 written while the chat is open shows up and can be used without restarting it; neither is a turn. (An edit
-to a skill you already have needs no reload: Antigravity reads a skill when it is used.)
+to a skill you already have needs no reload: Antigravity reads a skill when it is used.) An AGY chat running
+`/swarm` shows its roster card and board posts inline, and `/swarm board` (or **Alt+S**, or **Open board**)
+opens a live read-only Swarm Board over the chat — on both desktop and phone — with the plan's **Overview**
+and workstreams, a searchable/filterable **Board** (with channels and clickable `#seq` jumps), and **Members**
+with a read-only transcript view for each worker (`Esc` goes back and closes).
 
 ## Docking
 Right-click the tray icon → **Dock to** → an edge or corner, and the window **snaps there on the

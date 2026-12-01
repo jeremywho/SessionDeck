@@ -683,8 +683,26 @@ default login only; desktop only. Measured against Claude Code 2.1.322.
       still reads `working` on the card until a post revives it: its transcript ends mid-turn, and nothing on disk
       says it is not loaded.
     - `HostSpec.AgyBrain` points a host at another brain folder (`ChatHostTests`, rigs); empty is the person's own.
-    - Not covered: a worker's own conversation (the swarm folder is under the coordinator's), remote boards
-      (`remote_board.json`), channels, and the narrator's `view.json`.
+    - **The live Swarm Board overlay (`/swarm board [--channel <name>]`, `Alt+S`)** (`Host/AgySwarmBoard.cs`,
+      `DeckBrowser.TrySwarmRoute`, `GatewayServer` `/sessions/<hostId>/swarm` and `/sessions/<hostId>/swarm/member`,
+      overlay in `wwwroot/chat.js` and `wwwroot/chat.css`). Antigravity's CLI prints `"Run /swarm board (default
+      shortcut alt+s) to open the live board."` in its `open_board` hint, which is TUI-only and would otherwise spend
+      an ACP turn if typed. Here `chat.js` intercepts `/swarm board` and `Alt+S` (and adds an **Open board** button
+      on the inline Swarm card and on that exact hint line) to open an opaque full-pane overlay over the chat
+      (never toggling `visibility` on `.chat-column`, so opening it never restyles the conversation behind it).
+      - Served directly from disk by `DeckBrowser` (desktop, off the UI thread via `WebResourceRequested` deferral)
+        and `GatewayServer` (phone, authenticated and read-only, resolving `host.SessionId` server-side so the phone
+        never chooses a conversation UUID; `/swarm/member` requires the requested UUID to appear on that swarm's
+        `members.json`). Because neither goes through the chat host, **it works on already-running AGY chats without
+        restarting their host or stopping live swarm workers.** `SD_AGY_BRAIN` overrides the brain dir for rigs.
+      - Views: **Overview** (`plan.json` goal, task progress from `[done]` posts, workstream threads, failed/quota
+        alerts), **Board** (live posts, search, poster/recipient/channel filters, clickable `#N` jump citations,
+        Follow/Latest, ETag polling only while open and visible), **Members** (sorted working/waiting/stopped with
+        stopped hidden by default, model, steps, posts, unread, workspace mode), and read-only **Inspect** drill-in
+        reading a member's newest `transcript.jsonl` steps with `GENERIC` outcomes paired onto `PLANNER_RESPONSE`
+        calls. Works identically on desktop (dark/light) and iPhone (`/mobile-chat.html`).
+    - Not covered: remote boards (`remote_board.json`), the narrator's `view.json`/`view.html`, and sending messages
+      directly to an individual worker from the read-only transcript view.
 - **Quirks each agent has, each with a test in `AcpChatTests`:** Antigravity lists every
   folder's conversations whatever folder is asked for, writes a real folder as `/C:/…`, and
   gives the ones it has no folder for its own working folder, so where any folder is written
