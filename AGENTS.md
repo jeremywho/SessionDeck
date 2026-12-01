@@ -610,8 +610,22 @@ default login only; desktop only. Measured against Claude Code 2.1.322.
   the conversation started, each subagent being a conversation with a transcript of its own.
   The format is the agent's own and is read as such: only a UUID is ever made into a path, a
   line that does not parse is skipped, and nothing found means today's behaviour, not an error.
-  `HostRecord.TranscriptPath` stays empty for these chats: the app restarts a chat that has
-  one after an update, which would end the agent's timers and subagents.
+  `HostRecord.TranscriptPath` stays empty for these chats: Claude transcript paths do not apply.
+  Auto-restart (`SessionsWindow.CanAutoResume`) instead checks `AgyDisk.HasTranscript` for AGY
+  sessions and only touches rows in `SessionState.Completed` with `!HasActiveSubagents` (an AGY
+  chat with timers, background commands, subagents, or an active swarm is `SessionState.Scheduled`,
+  never `Completed`).
+- **Fresh Registry environment & proxy routing drift** (`FreshEnvironment.cs`): Windows `Process.Start`
+  (including `Updater.Apply`'s `--updated` relaunch) inherits the caller's environment block, so a
+  long-lived tray app misses later `HKCU\Environment` additions like `CLOUD_CODE_URL`. Session Deck
+  refreshes its process env from Machine+User Registry on startup and on `WM_SETTINGCHANGE`
+  (`"Environment"`), and overlays fresh Registry env onto every spawned host (`HostManager.Spawn`)
+  and external terminal (`SessionLauncher`). Each host records its non-secret routing URL
+  (`HostRecord.RoutingEnv`: `CLOUD_CODE_URL` for Agy, `ANTHROPIC_BASE_URL` for Claude,
+  `OPENAI_BASE_URL` for Codex; profile/wrapper sessions excluded); legacy hosts without `RoutingEnv`
+  have their live PEB inspected once (cached). Idle hosts whose routing env differs from the current
+  Registry value are auto-restarted in place one at a time, recorded per provider under
+  `AutoRestartLedger.EnvKind`.
   - **Times** (`AgyTimes.Stamp`, at `session/load`): each replayed message gets the time of the
     step that holds its words. What was typed is found between the `<USER_REQUEST>` marks (the
     agent adds its context after them and can append to the request itself); what the agent said

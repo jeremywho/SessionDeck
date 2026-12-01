@@ -59,7 +59,12 @@ internal partial class SessionsWindow : Wpf.Ui.Controls.FluentWindow
         SessionsGrid.UnloadingRow += (_, _) => IsolationTelemetry.RowUnloaded();
         DataContext = this;
         SourceInitialized += (_, _) => DwmDiagnostics.Mark("window-source", $"backdrop={WindowBackdropType}; hwnd={new System.Windows.Interop.WindowInteropHelper(this).Handle}");
-        SourceInitialized += (_, _) => System.Windows.Interop.HwndSource.FromHwnd(new System.Windows.Interop.WindowInteropHelper(this).Handle)?.AddHook(NoteAccessibilityRequest);
+        SourceInitialized += (_, _) =>
+        {
+            var src = System.Windows.Interop.HwndSource.FromHwnd(new System.Windows.Interop.WindowInteropHelper(this).Handle);
+            src?.AddHook(NoteAccessibilityRequest);
+            src?.AddHook(OnEnvironmentChanged);
+        };
         Loaded += (_, _) => DwmDiagnostics.Mark("window-loaded", $"backdrop={WindowBackdropType}; size={ActualWidth:0}x{ActualHeight:0}; rows={Rows.Count}");
         IsVisibleChanged += (_, _) =>
         {
@@ -380,6 +385,19 @@ internal partial class SessionsWindow : Wpf.Ui.Controls.FluentWindow
             try { using var process = Process.GetProcessById((int)foreground); name = process.ProcessName; } catch { }
             PerformanceLog.Write(AxWatch.RequestLine(objectId, name, count));
         });
+        return IntPtr.Zero;
+    }
+
+    IntPtr OnEnvironmentChanged(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
+    {
+        const int WM_SETTINGCHANGE = 0x001A;
+        if (msg == WM_SETTINGCHANGE && lParam != IntPtr.Zero
+            && string.Equals(System.Runtime.InteropServices.Marshal.PtrToStringUni(lParam), "Environment", StringComparison.OrdinalIgnoreCase))
+        {
+            FreshEnvironment.RefreshProcess();
+            PerformanceLog.Write("env-refresh WM_SETTINGCHANGE");
+            RequestRefresh();
+        }
         return IntPtr.Zero;
     }
 
@@ -1681,6 +1699,11 @@ internal partial class SessionsWindow : Wpf.Ui.Controls.FluentWindow
     /// each kill. A session is restarted at most once per installed version, so a CLI that still
     /// reports the old version after its restart cannot loop.</para>
     /// </summary>
+    internal static bool CanAutoResume(SessionProvider provider, string sessionId, string transcriptPath, bool isChat, Func<string, bool>? agyHasTranscript = null) =>
+        provider == SessionProvider.Agy
+            ? (agyHasTranscript ?? Host.AgyDisk.DefaultHasTranscript)(sessionId)
+            : SessionScanner.CanResume(transcriptPath, isChat);
+
     void RestartUpdatedIdleSessions()
     {
         if (!_app.Settings.AutoRestartOnUpdate || !_autoRestart.IsCompleted) return;
@@ -1690,12 +1713,14 @@ internal partial class SessionsWindow : Wpf.Ui.Controls.FluentWindow
             string cliTarget = InstalledVersions.For(row.Provider);
             // A terminal host is behind by protocol and a chat host by its own revision: two targets, so one never counts as the other.
             var (hostKind, hostTarget) = row.HostUpkeepTarget;
+            var (envKind, envTarget) = row.EnvUpkeepTarget;
             bool forCli = row.UpdatePending && !_autoRestarted.Done(row.LiveSessionId, cliTarget, AutoRestartLedger.Cli);
             bool forHost = row.HostBehind && !_autoRestarted.Done(row.LiveSessionId, hostTarget, hostKind);
-            if (!forCli && !forHost) continue;
+            bool forEnv = row.EnvBehind && !_autoRestarted.Done(row.LiveSessionId, envTarget, envKind);
+            if (!forCli && !forHost && !forEnv) continue;
             // Only a session whose live conversation is provably resumable is touched on its own;
             // anything else waits for a restart you ask for.
-            if (!SessionScanner.CanResume(row.TranscriptPath, row.Host.IsChat)) continue;
+            if (!CanAutoResume(row.Provider, row.LiveSessionId, row.TranscriptPath, row.Host.IsChat)) continue;
             // Idle means the row shows Completed (hook or registry, whichever is live) with nothing of
             // its own running, and has for a while; the host's hook status alone can be stale when
             // the CLI in the pane was started by hand.
@@ -1703,9 +1728,10 @@ internal partial class SessionsWindow : Wpf.Ui.Controls.FluentWindow
             if (DateTime.Now - row.LastChanged < IdleBeforeRestart) continue;
             var tab = Deck.FindByHost(row.Host.Id);
             if (tab != null && tab == Deck.Active && IsActive) continue;
-            PerformanceLog.Write($"auto-restart host={row.Host.Id} provider={row.Provider} from=v{row.Version} cli={(forCli ? cliTarget : "-")} host={(forHost ? hostTarget : "-")} hostProtocol={row.Host.Protocol}");
+            PerformanceLog.Write($"auto-restart host={row.Host.Id} provider={row.Provider} from=v{row.Version} cli={(forCli ? cliTarget : "-")} host={(forHost ? hostTarget : "-")} env={(forEnv ? envTarget : "-")} hostProtocol={row.Host.Protocol}");
             if (forCli) _autoRestarted.Record(row.LiveSessionId, cliTarget, AutoRestartLedger.Cli);
             if (forHost) _autoRestarted.Record(row.LiveSessionId, hostTarget, hostKind);
+            if (forEnv) _autoRestarted.Record(row.LiveSessionId, envTarget, envKind);
             _autoRestart = RestartSession(row);
             return;
         }

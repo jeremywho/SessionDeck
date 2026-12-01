@@ -421,9 +421,44 @@ internal sealed class SessionRow : INotifyPropertyChanged
     /// <summary>The host runs from a copy older than this deck and lacks something the deck now relies on (the phone cannot open it); a restart moves the session onto the current host.</summary>
     public bool HostBehind => !Host.HasExited && IsBehind(Host);
 
+    /// <summary>The host started with a different routing/proxy env var (e.g. CLOUD_CODE_URL) than the current Registry value; a restart picks up the current routing.</summary>
+    public bool EnvBehind => !Host.HasExited && IsEnvBehind(Host);
+
     /// <summary>A host an update left behind: a terminal by its protocol, a chat also by what its chat side can do.</summary>
     internal static bool IsBehind(Host.HostRecord host) =>
         host.Protocol < SessionDeck.Host.HostRecord.CurrentProtocol || host.IsChat && host.ChatRevision < SessionDeck.Host.ChatStream.Revision;
+
+    /// <summary>
+    /// Whether the host's routing variable differs from the current Registry value. Profile/wrapper
+    /// sessions manage their own endpoint and are excluded. For legacy hosts without <c>RoutingEnv</c>,
+    /// inspect the live host's environment block once; if unreadable, stay conservative and return false.
+    /// </summary>
+    internal static bool IsEnvBehind(Host.HostRecord host, Func<string, string?>? desiredReader = null, Func<Host.HostRecord, string?>? legacyReader = null)
+    {
+        if (host.Profile.Length > 0) return false;
+        string name = FreshEnvironment.RoutingVarFor(host.Provider);
+        if (name.Length == 0) return false;
+        string desired = FreshEnvironment.RoutingEnvFor(host.Provider, desiredReader ?? FreshEnvironment.ReadCurrent);
+        string? actual = host.RoutingEnv;
+        if (actual == null)
+        {
+            if (host.HostPid <= 0) return false;
+            string? raw = (legacyReader ?? (h => FreshEnvironment.ReadHostProcessEnvVar(h.HostPid, h.HostStartTicks, name)))(host);
+            if (raw == null) return false;
+            string trimmed = raw.Trim();
+            actual = trimmed.Length > 0 ? $"{name}={trimmed}" : "";
+        }
+        return !string.Equals(actual, desired, StringComparison.Ordinal);
+    }
+
+    /// <summary>What an automatic restart for routing-env drift is recorded against, per provider.</summary>
+    public (string Kind, string Target) EnvUpkeepTarget => EnvTarget(Provider, Host);
+
+    internal static (string Kind, string Target) EnvTarget(SessionProvider provider, Host.HostRecord host, Func<string, string?>? desiredReader = null)
+    {
+        string desired = FreshEnvironment.RoutingEnvFor(host.Provider, desiredReader ?? FreshEnvironment.ReadCurrent);
+        return (AutoRestartLedger.EnvKind(provider), $"env-{(desired.Length > 0 ? desired : "none")}");
+    }
 
     /// <summary>What an automatic restart of this host is recorded against, so it happens once per thing to catch up to.</summary>
     public (string Kind, string Target) HostUpkeepTarget => UpkeepTarget(Host);

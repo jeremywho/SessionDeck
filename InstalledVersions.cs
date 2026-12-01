@@ -20,7 +20,12 @@ internal static class InstalledVersions
     /// <summary>Raised off the UI thread when either version differs from the previous check.</summary>
     public static event Action? Changed;
 
-    public static string For(SessionProvider provider) => provider == SessionProvider.Codex ? Codex : Claude;
+    public static string For(SessionProvider provider) => provider switch
+    {
+        SessionProvider.Codex => Codex,
+        SessionProvider.Claude => Claude,
+        _ => "",
+    };
 
     /// <summary>True when the session's reported version is older than the installed one.</summary>
     public static bool IsBehind(SessionProvider provider, string running) => Compare(running, For(provider));

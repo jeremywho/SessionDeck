@@ -15,6 +15,9 @@ internal sealed class AutoRestartLedger
     public const string HostProtocol = "host";
     public const string ChatHost = "chat";
 
+    /// <summary>Per-provider env-drift ledger kind so recording one provider's proxy target never clears another's.</summary>
+    public static string EnvKind(SessionProvider provider) => "env-" + provider;
+
     readonly string _path;
     readonly Dictionary<string, string> _restartedFor;
 

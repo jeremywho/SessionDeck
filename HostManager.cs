@@ -322,6 +322,7 @@ internal static class HostManager
             WorkingDirectory = spec.Cwd,
         };
         psi.ArgumentList.Add("--host");
+        FreshEnvironment.ApplyTo(psi);
         SessionLauncher.StripFromChild(psi, SessionLauncher.InjectedColorKillSwitchesForChild());
         SessionLauncher.StripFromChild(psi, InheritedSessionMarkers(psi.Environment.Keys));
         var p = Process.Start(psi) ?? throw new InvalidOperationException("could not start host");

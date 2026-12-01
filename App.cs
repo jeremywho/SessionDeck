@@ -27,6 +27,7 @@ internal sealed class App : Application
         AppDomain.CurrentDomain.UnhandledException += (_, ev) => LogError(ev.ExceptionObject as Exception);
 
         ShutdownMode = ShutdownMode.OnExplicitShutdown;
+        FreshEnvironment.RefreshProcess();
         Settings = Settings.Load();
         ApplyRunOnLogin();   // also refreshes the registered path if the install dir ever moves
         if (Settings.Gateway.Enabled) System.Threading.Tasks.Task.Run(Gateway.GatewayProcess.EnsureRunning);

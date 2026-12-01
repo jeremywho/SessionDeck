@@ -106,6 +106,12 @@ internal sealed class HostRecord
     /// <summary>What this chat host can do (<see cref="ChatStream.Revision"/>); 0 for a terminal, and for a chat host from before revisions were written.</summary>
     public int ChatRevision { get; set; }
 
+    /// <summary>
+    /// Non-secret routing/proxy endpoint env var captured when the host started (<c>NAME=VALUE</c>,
+    /// <c>""</c> when unset, or <c>null</c> for hosts launched before this field existed).
+    /// </summary>
+    public string? RoutingEnv { get; set; }
+
     /// <summary>A chat session's permission mode and effort as last reported: what a restart puts back.</summary>
     public string PermissionMode { get; set; } = "";
     public string Effort { get; set; } = "";
@@ -291,6 +297,7 @@ internal static class HostProgram
             Protocol = HostRecord.CurrentProtocol,
             Kind = spec.Kind,
             ChatRevision = chat ? ChatStream.Revision : 0,
+            RoutingEnv = FreshEnvironment.RoutingEnvFor(spec.Provider, Environment.GetEnvironmentVariable),
             ChildPid = chat ? _pipe!.Pid : _pty.Pid,
             TranscriptPath = chat ? spec.HistoryPath : "",
             Port = port,

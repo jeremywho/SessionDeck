@@ -99,6 +99,12 @@ internal sealed class AgyDisk : IAgentDisk
 
     string Kept(string conversation) => Path.Combine(_root, conversation, ".system_generated");
 
+    /// <summary>Whether Antigravity has written a transcript on disk for this conversation id.</summary>
+    public bool HasTranscript(string conversation) =>
+        IsConversation(conversation) && File.Exists(Path.Combine(Kept(conversation), "logs", "transcript.jsonl"));
+
+    internal static bool DefaultHasTranscript(string conversation) => new AgyDisk().HasTranscript(conversation);
+
     public IReadOnlyList<AgyStep> Steps(string conversation)
     {
         long from = 0;

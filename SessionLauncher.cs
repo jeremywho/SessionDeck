@@ -191,6 +191,7 @@ internal static class SessionLauncher
         foreach (var a in new[] { "-w", window, "new-tab", "-d", cwd,
                                   shellExecutable ?? ResolvePowerShell(), "-NoExit", "-Command", cmd })
             psi.ArgumentList.Add(a);
+        FreshEnvironment.ApplyTo(psi);
         StripFromChild(psi, strip ?? InjectedColorKillSwitches());
         return psi;
     }
@@ -208,6 +209,7 @@ internal static class SessionLauncher
         psi.ArgumentList.Add("-NoExit");
         psi.ArgumentList.Add("-Command");
         psi.ArgumentList.Add(cmd);
+        FreshEnvironment.ApplyTo(psi);
         StripFromChild(psi, strip ?? InjectedColorKillSwitches());
         return psi;
     }
