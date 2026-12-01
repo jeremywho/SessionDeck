@@ -162,8 +162,9 @@
 .chat button.option::before { content: ""; grid-row: 1 / span 2; }
 .chat button.option.picked { border-color: var(--fg); background: var(--chat-tint-strong); }
 .chat button.option.picked::before { content: "\2713"; }
-.chat .option-label { grid-column: 2; font-weight: 600; }
-.chat .option-detail { grid-column: 2; color: var(--fg2); font-size: 0.9em; }
+.chat .option-label { grid-column: 2; font-weight: 600; overflow-wrap: anywhere; }
+.chat .option-rec { display: inline-block; margin-right: 6px; padding: 1px 6px; border-radius: 5px; background: var(--chat-tint); color: var(--pr-blue); font-size: 0.8em; font-weight: 600; vertical-align: baseline; }
+.chat .option-detail { grid-column: 2; color: var(--fg2); font-size: 0.9em; overflow-wrap: anywhere; }
 .chat .option-detail:empty { display: none; }
 .chat input.other { font: inherit; color: var(--fg); background: var(--chat-bg); border: 1px solid var(--pr-line-strong); border-radius: 8px; padding: 6px 12px; }
 .chat .answer { color: var(--fg2); }
@@ -302,6 +303,7 @@
   .chat .ask-row.three { grid-template-columns: minmax(0, 1fr); }
 }
 .pane.chat.touch .ask-row, .pane.chat.touch .ask-row.three { grid-template-columns: minmax(0, 1fr); }
+.pane.chat.touch .ask button, .pane.chat.touch input.other { min-height: 36px; }
 
 /* Code colours, from the pane's own ink: four roles, and the two a diff needs. */
 .chat .hljs-comment, .chat .hljs-quote, .chat .hljs-meta { color: var(--fg3); }

@@ -455,6 +455,9 @@
       if (!tool) {
         tool = this.add({ kind: 'tool', id: req.tool_use_id || line.request_id, name: req.tool_name || 'tool', input: req.input || {}, result: null, request: null });
         this.tools.set(tool.id, tool);
+      } else if (req.tool_name === 'AskUserQuestion') {
+        tool.name = 'AskUserQuestion';
+        if (req.input && Array.isArray(req.input.questions) && req.input.questions.length) tool.input = req.input;
       }
       tool.request = { id: line.request_id, input: req.input || {}, description: req.description || '', open: true, decision: '', answers: null,
         suggestions: Array.isArray(req.permission_suggestions) ? req.permission_suggestions : [], granted: [] };
@@ -584,10 +587,11 @@
     set: (subtype, fields) => JSON.stringify({ type: 'control_request', request_id: SET_PREFIX + Date.now().toString(36) + Math.random().toString(36).slice(2, 8), request: Object.assign({ subtype }, fields) }),
     interrupt: () => JSON.stringify({ type: 'control_request', request_id: 'interrupt-' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8), request: { subtype: 'interrupt' } }),
     // `permissions` go with the answer: a mode to continue in, or the rule that makes this the last time it is asked.
-    allow: (request, answers, permissions) => JSON.stringify({
+    // `elicit` carries exact per-field picks for ACP elicitation forms so commas in option labels stay lossless.
+    allow: (request, answers, permissions, elicit) => JSON.stringify({
       type: 'control_response',
       response: { subtype: 'success', request_id: request.id, response: Object.assign(
-        { behavior: 'allow', updatedInput: answers ? Object.assign({}, request.input, { answers }) : request.input },
+        { behavior: 'allow', updatedInput: answers ? Object.assign({}, request.input, { answers }, elicit ? { elicit } : {}) : request.input },
         permissions && permissions.length ? { updatedPermissions: permissions } : {}) },
     }),
     deny: (request, message) => JSON.stringify({
@@ -2078,21 +2082,37 @@
 
     function questionCard(item) {
       const req = item.request;
-      const questions = Array.isArray(item.input.questions) ? item.input.questions : [];
+      const questions = req && req.input && Array.isArray(req.input.questions) && req.input.questions.length
+        ? req.input.questions
+        : Array.isArray(item.input.questions) ? item.input.questions : [];
       const open = req && req.open;
       const card = h('div', 'ask');
-      const chosen = new Map();
+      const structured = questions.some(q => q && (q.key || q.otherKey));
+      const picks = questions.map(() => ({ options: [], other: '' }));
       const submit = h('button', 'primary', 'Answer');
       submit.type = 'button';
-      const ready = () => questions.every(q => (chosen.get(q.question) || []).length > 0);
+      const ready = () => questions.length > 0 && picks.every(p => p.options.length > 0 || p.other.length > 0);
       const send = () => {
         const answers = {};
-        for (const q of questions) answers[q.question] = (chosen.get(q.question) || []).join(', ');
-        if (sendLine(Wire.allow(req, answers))) for (const b of card.querySelectorAll('button, input')) b.disabled = true;
+        const elicit = structured ? {} : null;
+        questions.forEach((q, qi) => {
+          const p = picks[qi];
+          const display = p.options.map(o => o.label || '').concat(p.other ? [p.other] : []).join(', ');
+          answers[q.question] = display;
+          if (elicit) {
+            if (q.key && p.options.length) {
+              elicit[q.key] = q.multiSelect ? p.options.map(o => o.id || o.label) : (p.options[0].id || p.options[0].label);
+            }
+            if (q.otherKey && p.other) elicit[q.otherKey] = p.other;
+            else if (!q.otherKey && q.key && p.other && !p.options.length) elicit[q.key] = p.other;
+          }
+        });
+        if (sendLine(Wire.allow(req, answers, null, elicit))) for (const b of card.querySelectorAll('button, input')) b.disabled = true;
       };
-      for (const q of questions) {
+      questions.forEach((q, qi) => {
         const block = h('div', 'question');
-        if (q.header) block.appendChild(h('span', 'question-header', q.header));
+        const header = q.header || (q.multiSelect ? 'Select all that apply' : '');
+        if (header) block.appendChild(h('span', 'question-header', header));
         block.appendChild(h('div', 'ask-text', q.question || ''));
         const given = req && req.answers ? req.answers[q.question] : null;
         if (!open) {
@@ -2103,47 +2123,68 @@
             block.appendChild(line);
           }
           card.appendChild(block);
-          continue;
+          return;
         }
-        const options = h('div', 'options');
-        const set = values => { chosen.set(q.question, values); submit.disabled = !ready(); };
-        for (const o of Array.isArray(q.options) ? q.options : []) {
-          const b = h('button', 'option');
-          b.type = 'button';
-          b.append(h('span', 'option-label', o.label || ''), h('span', 'option-detail', o.description && o.description !== o.label ? o.description : ''));
-          b.addEventListener('click', () => {
-            const now = chosen.get(q.question) || [];
-            if (q.multiSelect) {
-              const next = now.includes(o.label) ? now.filter(v => v !== o.label) : now.concat(o.label);
-              b.classList.toggle('picked', next.includes(o.label));
-              set(next);
+        const list = Array.isArray(q.options) ? q.options : [];
+        let otherInput = null;
+        const sync = () => { submit.disabled = !ready(); };
+        let optionsEl = null;
+        if (list.length) {
+          optionsEl = h('div', 'options');
+          for (const o of list) {
+            const b = h('button', 'option');
+            b.type = 'button';
+            const label = String(o.label || '');
+            const rec = /^\(Recommended\)\s+/i.test(label);
+            const labelEl = h('span', 'option-label');
+            if (rec) {
+              labelEl.append(h('span', 'option-rec', 'Recommended'), document.createTextNode(label.replace(/^\(Recommended\)\s+/i, '')));
             } else {
-              for (const other of options.querySelectorAll('.option')) other.classList.remove('picked');
-              b.classList.add('picked');
-              set([o.label]);
-              if (questions.length === 1) send();
+              labelEl.textContent = label;
             }
-          });
-          options.appendChild(b);
+            b.append(labelEl, h('span', 'option-detail', o.description && o.description !== o.label ? o.description : ''));
+            b.addEventListener('click', () => {
+              const p = picks[qi];
+              if (q.multiSelect) {
+                const i = p.options.indexOf(o);
+                if (i >= 0) p.options.splice(i, 1);
+                else p.options.push(o);
+                b.classList.toggle('picked', i < 0);
+                sync();
+              } else {
+                for (const other of optionsEl.querySelectorAll('.option')) other.classList.remove('picked');
+                b.classList.add('picked');
+                p.options = [o];
+                p.other = '';
+                if (otherInput) otherInput.value = '';
+                sync();
+                if (questions.length === 1) send();
+              }
+            });
+            optionsEl.appendChild(b);
+          }
+          block.appendChild(optionsEl);
         }
-        block.appendChild(options);
-        {
-          const other = document.createElement('input');
-          other.type = 'text';
-          other.className = 'other';
-          other.placeholder = 'Something else…';
-          other.addEventListener('input', () => {
-            if (!other.value.trim()) { set((chosen.get(q.question) || []).filter(v => v !== other.dataset.last)); other.dataset.last = ''; return; }
-            for (const picked of options.querySelectorAll('.option.picked')) if (!q.multiSelect) picked.classList.remove('picked');
-            const kept = q.multiSelect ? (chosen.get(q.question) || []).filter(v => v !== other.dataset.last) : [];
-            other.dataset.last = other.value.trim();
-            set(kept.concat(other.value.trim()));
+        if (q.allowOther !== false) {
+          otherInput = document.createElement('input');
+          otherInput.type = 'text';
+          otherInput.className = 'other';
+          otherInput.placeholder = list.length ? 'Something else…' : 'Type your answer…';
+          otherInput.addEventListener('input', () => {
+            const p = picks[qi];
+            const text = otherInput.value.trim();
+            p.other = text;
+            if (text && !q.multiSelect && optionsEl) {
+              for (const picked of optionsEl.querySelectorAll('.option.picked')) picked.classList.remove('picked');
+              p.options = [];
+            }
+            sync();
           });
-          other.addEventListener('keydown', ev => { if (ev.key === 'Enter' && ready()) { ev.preventDefault(); send(); } });
-          block.appendChild(other);
+          otherInput.addEventListener('keydown', ev => { if (ev.key === 'Enter' && ready()) { ev.preventDefault(); send(); } });
+          block.appendChild(otherInput);
         }
         card.appendChild(block);
-      }
+      });
       if (open) {
         submit.disabled = true;
         submit.addEventListener('click', send);

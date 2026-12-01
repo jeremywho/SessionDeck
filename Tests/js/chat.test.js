@@ -129,9 +129,41 @@ test('a question carries the answer that was given', () => {
   const sent = JSON.parse(Wire.allow(req, { 'Tea or coffee?': 'Coffee' }));
   assert.deepEqual(sent.response.response.updatedInput.answers, { 'Tea or coffee?': 'Coffee' });
   assert.deepEqual(sent.response.response.updatedInput.questions, input.questions);
+  assert.equal('elicit' in sent.response.response.updatedInput, false);
   m.durable(sent);
   assert.deepEqual(req.answers, { 'Tea or coffee?': 'Coffee' });
   assert.equal(toolBrief('AskUserQuestion', input), 'Tea or coffee?');
+});
+
+test('an ACP elicitation upgrades an existing tool call and carries structured elicit picks alongside display answers', () => {
+  const m = new ChatModel();
+  m.durable(used('t2', 'AskUserQuestion', { questions: [{ question: 'Pick primary color?', multiSelect: false, options: [{ label: '(Recommended) Red, bright', description: '' }] }] }));
+  const input = {
+    questions: [
+      { key: 'q1', otherKey: 'q1_other', question: 'Pick primary color?', multiSelect: false, allowOther: true, options: [{ id: '1', label: '(Recommended) Red, bright', description: '' }, { id: '2', label: 'Blue', description: '' }] },
+      { key: 'q2', otherKey: 'q2_other', question: 'Pick toppings?', multiSelect: true, allowOther: true, options: [{ id: '1', label: 'Cheese, cheddar', description: '' }, { id: '2', label: 'Pepperoni', description: '' }] },
+    ],
+  };
+  m.durable(asks('acp-e-1', 't2', 'AskUserQuestion', input));
+  assert.equal(m.items[0].name, 'AskUserQuestion');
+  assert.deepEqual(m.items[0].input, input);
+  const req = m.items[0].request;
+  const sent = JSON.parse(Wire.allow(req,
+    { 'Pick primary color?': '(Recommended) Red, bright', 'Pick toppings?': 'Cheese, cheddar, Pepperoni, Extra garlic, crispy' },
+    null,
+    { q1: '1', q2: ['1', '2'], q2_other: 'Extra garlic, crispy' }));
+  assert.deepEqual(sent.response.response.updatedInput.elicit, { q1: '1', q2: ['1', '2'], q2_other: 'Extra garlic, crispy' });
+  m.durable(sent);
+  assert.equal(req.open, false);
+  assert.equal(req.answers['Pick primary color?'], '(Recommended) Red, bright');
+  assert.equal(toolBrief('AskUserQuestion', m.items[0].input), 'Pick primary color?');
+
+  // A generic tool call inside a run is also upgraded when elicitation arrives for it.
+  m.durable(used('t3', 'Ask question', { description: 'Run ask_question' }));
+  m.durable(asks('acp-e-2', 't3', 'AskUserQuestion', input));
+  const upgraded = calls(m).find(t => t.id === 't3');
+  assert.equal(upgraded.name, 'AskUserQuestion');
+  assert.deepEqual(upgraded.input, input);
 });
 
 test('an interrupt keeps what was said so far and marks where it stopped', () => {

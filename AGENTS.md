@@ -533,6 +533,17 @@ default login only; desktop only. Measured against Claude Code 2.1.322.
   Antigravity sends no `session/request_permission`, so an AGY chat started here never asks; the npm
   `opencode.cmd` shim is followed to the exe behind it). The same command starts a conversation and comes back to one: the session id goes in
   `HostSpec.SessionId` and the translator loads it.
+- **Multiple-choice prompts (`ask_question`) use ACP form elicitation** (measured against agy 1.5.20).
+  `AcpChat.Start` advertises `clientCapabilities.elicitation.form = {}` (accepted by both agy and
+  opencode); without it, agy falls back to dumping `[1] ...` plain text into the chat. When the agent
+  calls `ask_question`, agy sends a `tool_call` (`name: "ask_question"`, translated to `AskUserQuestion`)
+  followed by an `elicitation/create` request (`mode: "form"`, `requestedSchema.properties` keyed by
+  `q1`/`q1_other`, `oneOf` single-select, `items.anyOf` multi-select). `AcpChat.Elicited` turns that
+  into the same `AskUserQuestion` `control_request` card the pane renders for Claude, and maps the
+  viewer's answer back into `CreateElicitationResult` (`accept` + `content`, `decline` for Skip,
+  `cancel` on interrupt/foreign session). `chat.js` attaches structured `elicit` picks alongside display
+  `answers` only when questions carry schema keys, keeping Claude's payload untouched while preserving
+  option labels that contain commas.
 - **What ACP does not have, by measurement:** no part of a conversation on request
   (`session/load` replays the whole of it, and the scrollback takes its end, half the ring); no
   adding to a running turn (a message typed meanwhile is the next `session/prompt`); no

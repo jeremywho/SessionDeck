@@ -28,10 +28,18 @@ internal sealed class AcpChat : IChatAgent
     public static string NameOf(string provider) => provider == "Agy" ? "Antigravity" : provider;
 
     const string RequestPrefix = "acp-";
+    const string ElicitPrefix = "acp-e-";
+    const string AskTool = "ask_question";
 
     sealed record Pending(string What, string Request = "", string Tag = "", string Session = "", string ViewerId = "", List<ChatSessions.Entry>? Listed = null, int Page = 0);
     sealed record Choice(string Value, string Name);
     sealed record Option(string Id, string Category, string Current, List<Choice> Choices);
+    sealed record ElicitChoice(string Id, string Label);
+    sealed record ElicitQuestion(string Key, string OtherKey, string Question, bool MultiSelect, List<ElicitChoice> Options);
+    sealed record OpenRequest(JsonElement Id, string Tool, List<(string Id, string Kind)>? Options = null, List<ElicitQuestion>? Questions = null)
+    {
+        public bool IsElicit => Questions != null;
+    }
 
     sealed class Tool
     {
@@ -49,7 +57,8 @@ internal sealed class AcpChat : IChatAgent
     readonly string _provider, _cwd;
     readonly int _budget;
     readonly Dictionary<long, Pending> _pending = new();
-    readonly Dictionary<string, (JsonElement Id, List<(string Id, string Kind)> Options, string Tool)> _open = new(StringComparer.Ordinal);
+    readonly Dictionary<string, OpenRequest> _open = new(StringComparer.Ordinal);
+    readonly List<(JsonElement Id, JsonElement Params)> _deferredElicit = new();
     /// <summary>A viewer asked for the turn to stop, and the agent has not yet said it did.</summary>
     bool _stopping;
     /// <summary>The agent would not open a session, and has not been asked again.</summary>
@@ -188,7 +197,7 @@ internal sealed class AcpChat : IChatAgent
     {
         var effects = new List<Effect>();
         EndTail(record, now, effects);
-        if (_prompting || _loading != null || _tailing || _session.Length == 0) return effects;
+        if (_prompting || _loading != null || _tailing || _session.Length == 0 || _open.Count > 0) return effects;
         var quiet = now - _heardAt;
         if (_runKind.Length > 0 && quiet >= SaidQuiet)
         {
@@ -235,9 +244,9 @@ internal sealed class AcpChat : IChatAgent
     internal static readonly TimeSpan ReplayQuiet = TimeSpan.FromSeconds(1);
 
     /// <summary>The replay is over once nothing has come for a while: what arrived late is kept, and a message that waited is sent.</summary>
-    void EndTail(HostRecord record, DateTime now, List<Effect> effects)
+    void EndTail(HostRecord record, DateTime now, List<Effect> effects, bool force = false)
     {
-        if (!_tailing || now - _tailAt < ReplayQuiet) return;
+        if (!_tailing || (!force && now - _tailAt < ReplayQuiet)) return;
         Flush(true, effects);
         _tailing = false;
         var late = new List<byte[]>(_tail);
@@ -315,15 +324,15 @@ internal sealed class AcpChat : IChatAgent
     static Effect Frame(string json) => new(Kind.Frame, Encoding.UTF8.GetBytes(json));
 
     /// <summary>
-    /// The client says what it can do for the agent: nothing. Reading and writing files and running
-    /// terminals for it are offers a client may make; unoffered, the agent uses its own tools.
+    /// The client offers form elicitation so the agent sends structured multiple-choice prompts instead
+    /// of dumping numbered choices as plain text; files and terminals stay unoffered so the agent uses its own tools.
     /// </summary>
     public List<Effect> Start() => new()
     {
         Call("initialize", new
         {
             protocolVersion = 1,
-            clientCapabilities = new { fs = new { readTextFile = false, writeTextFile = false }, terminal = false },
+            clientCapabilities = new { fs = new { readTextFile = false, writeTextFile = false }, terminal = false, elicitation = new { form = new { } } },
             clientInfo = new { name = "session-deck", title = "Session Deck", version = "1" },
         }, new Pending("initialize")),
     };
@@ -355,7 +364,7 @@ internal sealed class AcpChat : IChatAgent
                 var prompt = Prompt(content);
                 if (prompt.GetArrayLength() == 0) break;
                 // There is no adding to a running turn in this protocol: what is typed meanwhile is the next turn.
-                if (_session.Length == 0 || _prompting || _loading != null || _tailing || _resuming) _waiting.Add(prompt);
+                if (_session.Length == 0 || _prompting || _loading != null || _tailing || _resuming || _open.Count > 0) _waiting.Add(prompt);
                 else Send(prompt, record, now, effects);
                 // OpenCode's service can fail a session once and open it the next time: a message is reason to ask again.
                 if (_unopened) { _unopened = false; effects.Add(Open()); }
@@ -365,14 +374,17 @@ internal sealed class AcpChat : IChatAgent
                 string key = Text(response, "request_id");
                 if (!_open.Remove(key, out var asked)) break;
                 bool allow = false, always = false;
-                if (Get(response, "response", out var answer))
+                JsonElement answer = default;
+                if (Get(response, "response", out answer))
                 {
                     allow = Text(answer, "behavior") == "allow";
                     always = Get(answer, "updatedPermissions", out var kept) && kept.ValueKind == JsonValueKind.Array && kept.GetArrayLength() > 0;
                 }
-                effects.Add(Answer(asked.Id, Chosen(asked.Options, allow, always)));
+                effects.Add(Answer(asked.Id, asked.IsElicit
+                    ? allow ? ElicitAccept(asked.Questions!, answer) : new { action = "decline" }
+                    : Chosen(asked.Options!, allow, always)));
                 effects.Add(new Effect(Kind.Durable, Encoding.UTF8.GetBytes(line.GetRawText())));
-                if (_open.Count == 0 && _prompting) Status(record, "busy", now);
+                if (_open.Count == 0 && (_prompting || _unasked)) Status(record, "busy", now);
                 break;
             case "control_request":
                 string id = Text(line, "request_id");
@@ -380,7 +392,13 @@ internal sealed class AcpChat : IChatAgent
                 string subtype = Text(request, "subtype");
                 if (subtype == "interrupt")
                 {
-                    if (_prompting) { _stopping = true; CancelAsked(effects); effects.Add(Notify("session/cancel", new { sessionId = _session })); }
+                    if (_prompting || _unasked || _open.Count > 0)
+                    {
+                        if (_prompting || _unasked) _stopping = true;
+                        CancelAsked(effects);
+                        if (_prompting || _unasked) effects.Add(Notify("session/cancel", new { sessionId = _session }));
+                        else Status(record, Rest(now), now);
+                    }
                     effects.Add(Live(new { type = "control_response", response = new { subtype = "success", request_id = id } }));
                     break;
                 }
@@ -418,7 +436,7 @@ internal sealed class AcpChat : IChatAgent
     {
         foreach (var (key, asked) in _open)
         {
-            effects.Add(Answer(asked.Id, new { outcome = new { outcome = "cancelled" } }));
+            effects.Add(Answer(asked.Id, asked.IsElicit ? (object)new { action = "cancel" } : new { outcome = new { outcome = "cancelled" } }));
             effects.Add(Durable(new { type = "control_cancel_request", request_id = key }));
         }
         _open.Clear();
@@ -484,7 +502,7 @@ internal sealed class AcpChat : IChatAgent
         string refusal = !IsSessionId(session) ? "That is not a conversation."
             : session == _session ? "That conversation is the one open here."
             : !_canLoad ? $"{NameOf(_provider)} cannot reopen a conversation."
-            : _prompting ? "Stop the current turn first."
+            : _prompting || _open.Count > 0 ? "Stop the current turn first."
             : _loading != null || _resuming || _session.Length == 0 ? "The session is already changing." : "";
         if (refusal.Length > 0) return new() { new Effect(Kind.Reply, ChatSessions.RefusedFrame(request, refusal), tag) };
         // Whatever of the open conversation's past was still arriving is not waited for: it is being left.
@@ -671,7 +689,14 @@ internal sealed class AcpChat : IChatAgent
             if (method == "session/request_permission" && Text(p, "sessionId") == _session) Asked(id, p, record, now, effects);
             // About a conversation that is not the one shown here (OpenCode's child sessions): nobody to put it to.
             else if (method == "session/request_permission") effects.Add(Answer(id, new { outcome = new { outcome = "cancelled" } }));
-            // Anything else the agent asks of its client (a file to read, a terminal to run) was never offered.
+            else if (method == "elicitation/create" && Text(p, "mode") == "form")
+            {
+                string sid = Text(p, "sessionId");
+                if (_loading != null && sid == _loading) _deferredElicit.Add((id.Clone(), p.Clone()));
+                else if (sid == _session) Elicited(id, p, record, now, effects);
+                else effects.Add(Answer(id, new { action = "cancel" }));
+            }
+            // Anything else the agent asks of its client (a file to read, a terminal to run, URL elicitation) was never offered.
             else effects.Add(new Effect(Kind.ToCli, JsonSerializer.SerializeToUtf8Bytes(new { jsonrpc = "2.0", id, error = new { code = -32601, message = $"Session Deck does not handle {method}" } })));
             return effects;
         }
@@ -1284,9 +1309,11 @@ internal sealed class AcpChat : IChatAgent
         foreach (var (key, asked) in _open.Where(o => o.Value.Tool == tool.Id).ToList())
         {
             _open.Remove(key);
-            effects.Add(Answer(asked.Id, Failed(tool) ? new { outcome = new { outcome = "cancelled" } } : Chosen(asked.Options, true, false)));
+            effects.Add(Answer(asked.Id, asked.IsElicit
+                ? (object)new { action = "cancel" }
+                : Failed(tool) ? new { outcome = new { outcome = "cancelled" } } : Chosen(asked.Options!, true, false)));
             effects.Add(Durable(new { type = "control_cancel_request", request_id = key }));
-            if (_open.Count == 0 && _prompting) Status(record, "busy", now);
+            if (_open.Count == 0 && (_prompting || _unasked)) Status(record, "busy", now);
         }
         Keep(Line(new Dictionary<string, object?>
         {
@@ -1306,7 +1333,7 @@ internal sealed class AcpChat : IChatAgent
     }
 
     /// <summary>The agent's own name for a call is its implementation's ("run_command", "shell"); the protocol's kind says what it is to a reader.</summary>
-    static string NameOfTool(Tool tool) => tool.Name == Spawn ? "Agent" : tool.Kind switch
+    static string NameOfTool(Tool tool) => tool.Name == Spawn ? "Agent" : tool.Name == AskTool ? "AskUserQuestion" : tool.Kind switch
     {
         "execute" => "Shell",
         "edit" => "Edit",
@@ -1339,6 +1366,7 @@ internal sealed class AcpChat : IChatAgent
 
         // A subagent's call reads as Claude's does: who it is, and what it was asked.
         if (tool.Name == Spawn) return new() { ["description"] = Raw("Role") is { Length: > 0 } role ? role : NoRole, ["prompt"] = Raw("Prompt"), ["subagent_type"] = Raw("TypeName") };
+        if (tool.Name == AskTool && AskInput(tool.Input) is { } asked) return asked;
         string command = Raw("command", "CommandLine", "cmd"), path = Raw("path", "file_path", "filePath", "AbsolutePath", "TargetFile", "file");
         if (command.Length > 0)
         {
@@ -1399,7 +1427,7 @@ internal sealed class AcpChat : IChatAgent
                 always |= Text(option, "kind") == "allow_always";
             }
         string key = RequestPrefix + id.GetRawText().Trim('"');
-        _open[key] = (id.Clone(), options, tool.Id);
+        _open[key] = new OpenRequest(id.Clone(), tool.Id, Options: options);
         // "Always" is whatever the agent means by it, and the protocol does not say what it covers: the rule is offered
         // without naming anything. OpenCode keeps it for the folder, past the session (measured, 2.2.6: a new session
         // there is not asked again).
@@ -1415,6 +1443,284 @@ internal sealed class AcpChat : IChatAgent
         record.LastEvent = "PermissionRequest";
         Status(record, "waiting", now);
     }
+
+    /// <summary>An agent's <c>ask_question</c> call input turned into the <c>AskUserQuestion</c> shape the pane renders.</summary>
+    static Dictionary<string, object?>? AskInput(JsonElement raw)
+    {
+        if (raw.ValueKind != JsonValueKind.Object || !Get(raw, "questions", out var list) || list.ValueKind != JsonValueKind.Array) return null;
+        var questions = new List<object>();
+        foreach (var item in list.EnumerateArray())
+        {
+            if (item.ValueKind != JsonValueKind.Object) continue;
+            string q = Text(item, "question");
+            bool multi = Get(item, "is_multi_select", out var ms) && ms.ValueKind == JsonValueKind.True
+                || Get(item, "multiSelect", out var ms2) && ms2.ValueKind == JsonValueKind.True;
+            var options = new List<object>();
+            if (Get(item, "options", out var opts) && opts.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var opt in opts.EnumerateArray())
+                {
+                    if (opt.ValueKind == JsonValueKind.String && opt.GetString() is { Length: > 0 } label)
+                        options.Add(new { label, description = "" });
+                    else if (opt.ValueKind == JsonValueKind.Object && Text(opt, "label") is { Length: > 0 } objLabel)
+                        options.Add(new { label = objLabel, description = Text(opt, "description") });
+                }
+            }
+            if (q.Length > 0 || options.Count > 0) questions.Add(new { question = q, multiSelect = multi, options });
+        }
+        return questions.Count > 0 ? new() { ["questions"] = questions } : null;
+    }
+
+    static bool TryParseQuestionIndex(string key, out int index, out bool isOther)
+    {
+        index = 0;
+        isOther = false;
+        if (key.Length < 2 || key[0] != 'q') return false;
+        ReadOnlySpan<char> rest = key.AsSpan(1);
+        if (rest.EndsWith("_other", StringComparison.Ordinal))
+        {
+            isOther = true;
+            rest = rest[..^"_other".Length];
+        }
+        return rest.Length > 0 && int.TryParse(rest, NumberStyles.None, CultureInfo.InvariantCulture, out index);
+    }
+
+    static List<ElicitQuestion> ParseElicitation(JsonElement p)
+    {
+        var result = new List<ElicitQuestion>();
+        if (!Get(p, "requestedSchema", out var schema) || schema.ValueKind != JsonValueKind.Object) return result;
+        if (!Get(schema, "properties", out var props) || props.ValueKind != JsonValueKind.Object) return result;
+
+        var order = new List<(string Name, JsonElement Prop)>();
+        var byName = new Dictionary<string, JsonElement>(StringComparer.Ordinal);
+        foreach (var entry in props.EnumerateObject())
+        {
+            order.Add((entry.Name, entry.Value));
+            byName[entry.Name] = entry.Value;
+        }
+
+        // Pair `<key>_other` with `<key>` so write-in fields attach to their question instead of becoming separate questions.
+        var pairedOther = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var (name, _) in order)
+            if (name.EndsWith("_other", StringComparison.Ordinal) && byName.ContainsKey(name[..^"_other".Length]))
+                pairedOther.Add(name);
+
+        var numbered = new List<(int Index, ElicitQuestion Question)>();
+        var extra = new List<ElicitQuestion>();
+        const string OtherPrefix = "Optional free-form answer to: ";
+
+        foreach (var (name, prop) in order)
+        {
+            if (pairedOther.Contains(name) || prop.ValueKind != JsonValueKind.Object) continue;
+            bool isNumbered = TryParseQuestionIndex(name, out int idx, out bool isStandaloneOther);
+            string otherKey = isStandaloneOther ? name : byName.ContainsKey(name + "_other") ? name + "_other" : "";
+            string key = isStandaloneOther ? "" : name;
+
+            string title = Text(prop, "title");
+            string desc = Text(prop, "description");
+            string question;
+            if (isStandaloneOther)
+            {
+                if (desc.StartsWith(OtherPrefix, StringComparison.Ordinal)) question = desc[OtherPrefix.Length..].Trim();
+                else if (title.Length > 0 && !string.Equals(title, "Other", StringComparison.OrdinalIgnoreCase)) question = title;
+                else question = desc.Length > 0 ? desc : name;
+            }
+            else
+            {
+                question = title.Length > 0 ? title : desc.Length > 0 ? desc : name;
+            }
+
+            bool multi = Text(prop, "type") == "array";
+            var choices = new List<ElicitChoice>();
+            if (!isStandaloneOther)
+            {
+                if (Get(prop, "oneOf", out var oneOf) && oneOf.ValueKind == JsonValueKind.Array)
+                {
+                    ReadChoices(oneOf, choices);
+                }
+                else if (Get(prop, "items", out var items) && items.ValueKind == JsonValueKind.Object)
+                {
+                    multi = true;
+                    if (Get(items, "anyOf", out var anyOf) && anyOf.ValueKind == JsonValueKind.Array) ReadChoices(anyOf, choices);
+                    else if (Get(items, "oneOf", out var itemOneOf) && itemOneOf.ValueKind == JsonValueKind.Array) ReadChoices(itemOneOf, choices);
+                    else if (Get(items, "enum", out var itemEnum) && itemEnum.ValueKind == JsonValueKind.Array) ReadEnum(itemEnum, choices);
+                }
+                else if (Get(prop, "enum", out var directEnum) && directEnum.ValueKind == JsonValueKind.Array)
+                {
+                    ReadEnum(directEnum, choices);
+                }
+            }
+
+            var q = new ElicitQuestion(key, otherKey, question, multi, choices);
+            if (isNumbered) numbered.Add((idx, q));
+            else extra.Add(q);
+        }
+
+        foreach (var (_, q) in numbered.OrderBy(n => n.Index)) result.Add(q);
+        result.AddRange(extra);
+        return result;
+    }
+
+    static void ReadChoices(JsonElement array, List<ElicitChoice> into)
+    {
+        foreach (var item in array.EnumerateArray())
+        {
+            if (item.ValueKind != JsonValueKind.Object) continue;
+            string id = Text(item, "const");
+            string label = Text(item, "title");
+            if (label.Length == 0) label = id;
+            if (id.Length == 0) id = label;
+            if (id.Length > 0) into.Add(new ElicitChoice(id, label));
+        }
+    }
+
+    static void ReadEnum(JsonElement array, List<ElicitChoice> into)
+    {
+        foreach (var item in array.EnumerateArray())
+            if (item.ValueKind == JsonValueKind.String && item.GetString() is { Length: > 0 } val)
+                into.Add(new ElicitChoice(val, val));
+    }
+
+    /// <summary>An ACP form elicitation (<c>elicitation/create</c>) translated into the pane's <c>AskUserQuestion</c> card.</summary>
+    void Elicited(JsonElement id, JsonElement p, HostRecord record, DateTime now, List<Effect> effects)
+    {
+        var questions = ParseElicitation(p);
+        if (questions.Count == 0) { effects.Add(Answer(id, new { action = "cancel" })); return; }
+        if (_tail.Count > 0) EndTail(record, now, effects, force: true);
+        Flush(false, effects);
+        string key = ElicitPrefix + id.GetRawText().Trim('"');
+        if (_open.ContainsKey(key)) key += "-" + ++_made;
+        string toolId = Text(p, "toolCallId");
+        var input = new
+        {
+            questions = questions.Select(q => new
+            {
+                key = q.Key,
+                otherKey = q.OtherKey,
+                question = q.Question,
+                multiSelect = q.MultiSelect,
+                allowOther = q.OtherKey.Length > 0 || q.Options.Count == 0,
+                options = q.Options.Select(o => new { id = o.Id, label = o.Label, description = "" }).ToArray(),
+            }).ToArray(),
+        };
+        if (toolId.Length > 0 && _tools.TryGetValue(toolId, out var tool))
+        {
+            tool.Name = AskTool;
+            if (!tool.Shown)
+            {
+                tool.Shown = true;
+                tool.At = record.StatusAt is { } since && _heardAt < since ? since : _heardAt;
+                record.LastTool = "AskUserQuestion";
+                Keep(Assistant(tool.Id, new { type = "tool_use", id = tool.Id, name = "AskUserQuestion", input }, false), false, effects);
+            }
+        }
+        else if (toolId.Length == 0)
+        {
+            toolId = key;
+        }
+        _open[key] = new OpenRequest(id.Clone(), toolId, Questions: questions);
+        effects.Add(Durable(new
+        {
+            type = "control_request", request_id = key,
+            request = new { subtype = "can_use_tool", tool_name = "AskUserQuestion", tool_use_id = toolId, description = Text(p, "message"), input, permission_suggestions = Array.Empty<object>() },
+        }));
+        record.LastTool = "AskUserQuestion";
+        record.LastEvent = "PermissionRequest";
+        Status(record, "waiting", now);
+    }
+
+    /// <summary>Turn a viewer's <c>AskUserQuestion</c> answer back into an ACP <c>CreateElicitationResult</c>.</summary>
+    static object ElicitAccept(List<ElicitQuestion> questions, JsonElement answer)
+    {
+        var content = new Dictionary<string, object?>();
+        if (!Get(answer, "updatedInput", out var updated) || updated.ValueKind != JsonValueKind.Object)
+            return new { action = "accept", content };
+
+        if (Get(updated, "elicit", out var elicit) && elicit.ValueKind == JsonValueKind.Object)
+        {
+            foreach (var q in questions)
+            {
+                if (q.Key.Length > 0 && Get(elicit, q.Key, out var picked))
+                {
+                    if (q.MultiSelect && picked.ValueKind == JsonValueKind.Array)
+                    {
+                        var ids = new List<string>();
+                        foreach (var item in picked.EnumerateArray())
+                            if (item.ValueKind == JsonValueKind.String && item.GetString() is { Length: > 0 } val)
+                                ids.Add(ResolveOptionId(q.Options, val));
+                        if (ids.Count > 0) content[q.Key] = ids;
+                    }
+                    else if (!q.MultiSelect && picked.ValueKind == JsonValueKind.String && picked.GetString() is { Length: > 0 } single)
+                    {
+                        content[q.Key] = q.Options.Count > 0 ? ResolveOptionId(q.Options, single) : single.Trim();
+                    }
+                }
+                if (q.OtherKey.Length > 0 && Get(elicit, q.OtherKey, out var other) && other.ValueKind == JsonValueKind.String && other.GetString()?.Trim() is { Length: > 0 } text)
+                    content[q.OtherKey] = text;
+            }
+            return new { action = "accept", content };
+        }
+
+        // Older viewers that send only `answers` (display text) still work, including options whose labels contain commas.
+        if (Get(updated, "answers", out var answers) && answers.ValueKind == JsonValueKind.Object)
+        {
+            foreach (var q in questions)
+            {
+                string raw = Text(answers, q.Question).Trim();
+                if (raw.Length == 0) continue;
+                if (q.Options.Count == 0)
+                {
+                    string target = q.OtherKey.Length > 0 ? q.OtherKey : q.Key;
+                    if (target.Length > 0) content[target] = raw;
+                    continue;
+                }
+                if (!q.MultiSelect)
+                {
+                    var match = q.Options.FirstOrDefault(o => o.Label == raw || o.Id == raw);
+                    if (match != null && q.Key.Length > 0) content[q.Key] = match.Id;
+                    else if (q.OtherKey.Length > 0) content[q.OtherKey] = raw;
+                    else if (q.Key.Length > 0) content[q.Key] = raw;
+                    continue;
+                }
+                var ids = new List<string>();
+                string otherText = "";
+                var byLen = q.Options.OrderByDescending(o => o.Label.Length).ToList();
+                ReadOnlySpan<char> rem = raw.AsSpan();
+                while (rem.Length > 0)
+                {
+                    ElicitChoice? hit = null;
+                    int hitLen = 0;
+                    foreach (var opt in byLen)
+                    {
+                        if (StartsWithOption(rem, opt.Label)) { hit = opt; hitLen = opt.Label.Length; break; }
+                        if (StartsWithOption(rem, opt.Id)) { hit = opt; hitLen = opt.Id.Length; break; }
+                    }
+                    if (hit != null)
+                    {
+                        ids.Add(hit.Id);
+                        rem = rem[hitLen..];
+                        if (rem.StartsWith(", ", StringComparison.Ordinal)) rem = rem[2..];
+                        else break;
+                    }
+                    else
+                    {
+                        otherText = rem.ToString().Trim();
+                        break;
+                    }
+                }
+                if (ids.Count > 0 && q.Key.Length > 0) content[q.Key] = ids;
+                if (otherText.Length > 0 && q.OtherKey.Length > 0) content[q.OtherKey] = otherText;
+            }
+        }
+        return new { action = "accept", content };
+    }
+
+    static string ResolveOptionId(List<ElicitChoice> options, string value) =>
+        options.FirstOrDefault(o => o.Id == value || o.Label == value)?.Id ?? value;
+
+    static bool StartsWithOption(ReadOnlySpan<char> text, string candidate) =>
+        candidate.Length > 0 && text.StartsWith(candidate, StringComparison.Ordinal)
+        && (text.Length == candidate.Length || text[candidate.Length..].StartsWith(", ", StringComparison.Ordinal));
 
     // ---- answers ----
 
@@ -1452,6 +1758,8 @@ internal sealed class AcpChat : IChatAgent
                 _loading = null;
                 if (!ok)
                 {
+                    foreach (var (eid, _) in _deferredElicit) effects.Add(Answer(eid, new { action = "cancel" }));
+                    _deferredElicit.Clear();
                     _replay.Clear();
                     (_tools, _held) = (_held ?? _tools, null);
                     EndRun();
@@ -1501,6 +1809,12 @@ internal sealed class AcpChat : IChatAgent
                 record.LastEvent = "";
                 Status(record, "idle", now);
                 effects.Add(new Effect(Kind.Reset, Array.Empty<byte>(), Seed: new ChatSeed(_session, title, "", lines, drop > 0)));
+                if (_deferredElicit.Count > 0)
+                {
+                    var deferred = new List<(JsonElement Id, JsonElement Params)>(_deferredElicit);
+                    _deferredElicit.Clear();
+                    foreach (var (eid, ep) in deferred) Elicited(eid, ep, record, now, effects);
+                }
                 // A conversation is replayed without its name: the agent's list has it.
                 if (!named && _canList) effects.Add(Call("session/list", new { cwd = _cwd }, new Pending("title", Session: _session)));
                 Next(record, now, effects);
@@ -1644,7 +1958,7 @@ internal sealed class AcpChat : IChatAgent
     /// <summary>What was typed while there was no turn to start: the next one, now that there is.</summary>
     void Next(HostRecord record, DateTime now, List<Effect> effects)
     {
-        if (_session.Length == 0 || _prompting || _loading != null || _tailing || _resuming || _waiting.Count == 0) return;
+        if (_session.Length == 0 || _prompting || _loading != null || _tailing || _resuming || _open.Count > 0 || _waiting.Count == 0) return;
         var prompt = _waiting[0];
         _waiting.RemoveAt(0);
         Send(prompt, record, now, effects);

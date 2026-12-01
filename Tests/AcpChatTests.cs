@@ -76,6 +76,7 @@ public class AcpChatTests
         Assert.Equal(("initialize", "2.0", 1), (Method(hello), Str(hello, "jsonrpc"), p.GetProperty("protocolVersion").GetInt32()));
         var can = p.GetProperty("clientCapabilities");
         Assert.Equal((false, false, false), (can.GetProperty("fs").GetProperty("readTextFile").GetBoolean(), can.GetProperty("fs").GetProperty("writeTextFile").GetBoolean(), can.GetProperty("terminal").GetBoolean()));
+        Assert.Equal(JsonValueKind.Object, can.GetProperty("elicitation").GetProperty("form").ValueKind);
 
         var create = Sent(chat.FromCli(J(Response(Id(hello), AgyInit)), record, T0)).Single();
         Assert.Equal(("session/new", Cwd, 0), (Method(create), Str(Params(create), "cwd"), Params(create).GetProperty("mcpServers").GetArrayLength()));
@@ -855,6 +856,114 @@ public class AcpChatTests
         var failed = chat.FromCli(J(Update(OcId, OcDeclined)), record, T0);
         Assert.Equal("""{"jsonrpc":"2.0","id":2,"result":{"outcome":{"outcome":"cancelled"}}}""", Sent(failed).Single().GetRawText());
         Assert.Equal(new[] { "control_cancel_request", "user" }, Kept(failed).Select(Type));
+    }
+
+    const string AgyAskCall = """{"sessionUpdate":"tool_call","toolCallId":"call_8059714011965101313","name":"ask_question","status":"in_progress","kind":"other","title":"Run ask_question","rawInput":{"questions":[{"is_multi_select":false,"options":["(Recommended) Red, bright","Blue"],"question":"Pick primary color?"},{"is_multi_select":true,"options":["Cheese, cheddar","Pepperoni","Olives"],"question":"Pick toppings?"}]}}""";
+    const string AgyElicit = """{"jsonrpc":"2.0","method":"elicitation/create","params":{"sessionId":"@SID@","toolCallId":"call_8059714011965101313","mode":"form","message":"The agent has 2 questions.","requestedSchema":{"type":"object","properties":{"q1":{"type":"string","title":"Pick primary color?","oneOf":[{"const":"1","title":"(Recommended) Red, bright"},{"const":"2","title":"Blue"}]},"q1_other":{"type":"string","title":"Other","description":"Optional free-form answer to: Pick primary color?"},"q2":{"type":"array","title":"Pick toppings?","items":{"anyOf":[{"const":"1","title":"Cheese, cheddar"},{"const":"2","title":"Pepperoni"},{"const":"3","title":"Olives"}]}},"q2_other":{"type":"string","title":"Other","description":"Optional free-form answer to: Pick toppings?"}}}},"id":"@ID@"}""";
+
+    static string AgyEliciting(string id, string session = AgyId) => AgyElicit.Replace("@SID@", session).Replace("@ID@", id);
+
+    [Fact]
+    public void Antigravitys_elicitation_becomes_an_AskUserQuestion_card_and_sends_structured_answers_back()
+    {
+        var (chat, record, _) = OpenWith("Agy");
+        Prompt(chat, record, "Ask me two questions.");
+        var callLine = Kept(chat.FromCli(J(Update(AgyId, AgyAskCall)), record, T0)).Single();
+        Assert.Equal("AskUserQuestion", Str(Block(callLine), "name"));
+        Assert.Equal("Pick primary color?", Str(Block(callLine).GetProperty("input").GetProperty("questions")[0], "question"));
+
+        var asked = chat.FromCli(J(AgyEliciting("1")), record, T0.AddSeconds(2));
+        Assert.Empty(Sent(asked));
+        var reqLine = Kept(asked).Single();
+        var req = reqLine.GetProperty("request");
+        Assert.Equal(("control_request", "acp-e-1", "can_use_tool", "AskUserQuestion", "call_8059714011965101313"),
+            (Type(reqLine), Str(reqLine, "request_id"), Str(req, "subtype"), Str(req, "tool_name"), Str(req, "tool_use_id")));
+        var qs = req.GetProperty("input").GetProperty("questions");
+        Assert.Equal(2, qs.GetArrayLength());
+        Assert.Equal(("q1", "q1_other", "Pick primary color?", false, true),
+            (Str(qs[0], "key"), Str(qs[0], "otherKey"), Str(qs[0], "question"), qs[0].GetProperty("multiSelect").GetBoolean(), qs[0].GetProperty("allowOther").GetBoolean()));
+        Assert.Equal(("q2", "q2_other", "Pick toppings?", true, true),
+            (Str(qs[1], "key"), Str(qs[1], "otherKey"), Str(qs[1], "question"), qs[1].GetProperty("multiSelect").GetBoolean(), qs[1].GetProperty("allowOther").GetBoolean()));
+        Assert.Equal(("waiting", "PermissionRequest", "AskUserQuestion", T0.AddSeconds(2)),
+            (record.AgentStatus, record.LastEvent, record.LastTool, record.StatusAt));
+
+        var reply = chat.FromViewer(J(Answer("acp-e-1", """{"behavior":"allow","updatedInput":{"answers":{"Pick primary color?":"(Recommended) Red, bright","Pick toppings?":"Cheese, cheddar, Pepperoni, Extra garlic, crispy"},"elicit":{"q1":"1","q2":["1","2"],"q2_other":"Extra garlic, crispy"}}}""")), record, T0.AddSeconds(4));
+        Assert.Equal("""{"jsonrpc":"2.0","id":"1","result":{"action":"accept","content":{"q1":"1","q2":["1","2"],"q2_other":"Extra garlic, crispy"}}}""",
+            Sent(reply).Single().GetRawText());
+        Assert.Equal(("control_response", "acp-e-1"), (Type(Kept(reply).Single()), Str(Kept(reply).Single().GetProperty("response"), "request_id")));
+        Assert.Equal("busy", record.AgentStatus);
+
+        // Older viewers that send only display answers (no `elicit` map) still preserve options containing commas.
+        chat.FromCli(J(AgyEliciting("2")), record, T0.AddSeconds(5));
+        var legacy = chat.FromViewer(J(Answer("acp-e-2", """{"behavior":"allow","updatedInput":{"answers":{"Pick primary color?":"(Recommended) Red, bright","Pick toppings?":"Cheese, cheddar, Pepperoni, Extra garlic, crispy"}}}""")), record, T0.AddSeconds(6));
+        Assert.Equal("""{"jsonrpc":"2.0","id":"2","result":{"action":"accept","content":{"q1":"1","q2":["1","2"],"q2_other":"Extra garlic, crispy"}}}""",
+            Sent(legacy).Single().GetRawText());
+
+        // Skipping sends `decline`, which AGY maps to User Skipped.
+        chat.FromCli(J(AgyEliciting("3")), record, T0.AddSeconds(7));
+        var skipped = chat.FromViewer(J(Answer("acp-e-3", """{"behavior":"deny","message":"The user declined this."}""")), record, T0.AddSeconds(8));
+        Assert.Equal("""{"jsonrpc":"2.0","id":"3","result":{"action":"decline"}}""", Sent(skipped).Single().GetRawText());
+        Assert.Equal("busy", record.AgentStatus);
+
+        // Interrupting cancels open elicitations with `cancel` and closes the card for viewers.
+        chat.FromCli(J(AgyEliciting("4")), record, T0.AddSeconds(9));
+        var stopped = chat.FromViewer(J("""{"type":"control_request","request_id":"interrupt-1","request":{"subtype":"interrupt"}}"""), record, T0.AddSeconds(10));
+        Assert.Equal("""{"jsonrpc":"2.0","id":"4","result":{"action":"cancel"}}""", Sent(stopped).First().GetRawText());
+        Assert.Equal("control_cancel_request", Type(Kept(stopped).Single()));
+        Assert.Equal("acp-e-4", Str(Kept(stopped).Single(), "request_id"));
+    }
+
+    [Fact]
+    public void Elicitation_orders_numbered_questions_numerically_handles_open_ended_and_rejects_url_or_foreign_sessions()
+    {
+        var (chat, record, _) = OpenWith("Agy");
+        Prompt(chat, record, "go");
+
+        // Foreign session form elicitation is cancelled without disturbing the open session.
+        var foreign = chat.FromCli(J(AgyEliciting("9", session: "other-session")), record, T0);
+        Assert.Equal("""{"jsonrpc":"2.0","id":"9","result":{"action":"cancel"}}""", Sent(foreign).Single().GetRawText());
+        Assert.Empty(Kept(foreign));
+        Assert.Equal("busy", record.AgentStatus);
+
+        // URL elicitation was never advertised and gets -32601.
+        var urlElicit = chat.FromCli(J("{\"jsonrpc\":\"2.0\",\"id\":\"u1\",\"method\":\"elicitation/create\",\"params\":{\"sessionId\":\"" + AgyId + "\",\"mode\":\"url\",\"message\":\"Open\",\"url\":\"https://example.com\"}}"), record, T0);
+        Assert.Equal(-32601, Sent(urlElicit).Single().GetProperty("error").GetProperty("code").GetInt32());
+
+        // q10 must sort after q2, and a standalone q1_other open-ended question strips the default prompt prefix.
+        string many = "{\"jsonrpc\":\"2.0\",\"id\":\"10\",\"method\":\"elicitation/create\",\"params\":{\"sessionId\":\"" + AgyId + "\",\"mode\":\"form\",\"message\":\"Questions\",\"requestedSchema\":{\"type\":\"object\",\"properties\":{\"q10\":{\"type\":\"string\",\"title\":\"Tenth?\",\"oneOf\":[{\"const\":\"a\",\"title\":\"Alpha\"}]},\"q1_other\":{\"type\":\"string\",\"title\":\"Other\",\"description\":\"Optional free-form answer to: Explain your goal\"},\"q2\":{\"type\":\"string\",\"title\":\"Second?\",\"oneOf\":[{\"const\":\"b\",\"title\":\"Beta\"}]}}}}}";
+        var asked = chat.FromCli(J(many), record, T0);
+        var qs = Kept(asked).Single().GetProperty("request").GetProperty("input").GetProperty("questions");
+        Assert.Equal(new[] { "Explain your goal", "Second?", "Tenth?" },
+            qs.EnumerateArray().Select(q => Str(q, "question")).ToArray());
+        Assert.Equal(0, qs[0].GetProperty("options").GetArrayLength());
+        Assert.True(qs[0].GetProperty("allowOther").GetBoolean());
+        Assert.False(qs[1].GetProperty("allowOther").GetBoolean());
+
+        var reply = chat.FromViewer(J(Answer("acp-e-10", """{"behavior":"allow","updatedInput":{"answers":{"Explain your goal":"Ship fast","Second?":"Beta","Tenth?":"Alpha"},"elicit":{"q1_other":"Ship fast","q2":"b","q10":"a"}}}""")), record, T0);
+        Assert.Equal("""{"jsonrpc":"2.0","id":"10","result":{"action":"accept","content":{"q1_other":"Ship fast","q2":"b","q10":"a"}}}""",
+            Sent(reply).Single().GetRawText());
+    }
+
+    [Fact]
+    public void Elicitation_arriving_during_session_load_is_deferred_until_after_reset_and_replayed_ask_question_keeps_its_shape()
+    {
+        var chat = new AcpChat("Agy", Cwd, AgyId, "", "", "");
+        var record = new HostRecord();
+        var load = Sent(chat.FromCli(J(Response(Id(Sent(chat.Start()).Single()), AgyInit)), record, T0)).Single();
+        string replayedAsk = AgyAskCall.Replace("\"status\":\"in_progress\"", "\"status\":\"completed\"");
+        Assert.Empty(chat.FromCli(J(Update(AgyId, replayedAsk)), record, T0));
+        // Pending elicitation arrives before session/load answers.
+        Assert.Empty(chat.FromCli(J(AgyEliciting("11")), record, T0));
+
+        var loaded = chat.FromCli(J(Response(Id(load), AgyNew)), record, T0);
+        var reset = loaded.Single(e => e.Kind == ChatEffectKind.Reset);
+        var replayed = reset.Seed!.Lines.Select(l => JsonDocument.Parse(l).RootElement).First(l => Type(l) == "assistant");
+        Assert.Equal("AskUserQuestion", Str(Block(replayed), "name"));
+        Assert.Equal("Pick primary color?", Str(Block(replayed).GetProperty("input").GetProperty("questions")[0], "question"));
+
+        var req = Kept(loaded).Single(l => Type(l) == "control_request");
+        Assert.Equal("acp-e-11", Str(req, "request_id"));
+        Assert.Equal("waiting", record.AgentStatus);
     }
 
     [Fact]
