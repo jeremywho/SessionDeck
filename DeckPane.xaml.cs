@@ -91,7 +91,9 @@ internal partial class DeckPane : UserControl
         NewSessionRequested?.Invoke(kind);
     }
 
-    void NewInGroup_Click(object sender, RoutedEventArgs e) => RequestNew(sender, "chat");
+    internal const string DefaultNewSessionKind = "agy-chat";
+
+    void NewInGroup_Click(object sender, RoutedEventArgs e) => RequestNew(sender, DefaultNewSessionKind);
     void NewInGroup_RightClick(object sender, MouseButtonEventArgs e)
     {
         if (sender is FrameworkElement { ContextMenu: { } menu } fe)
