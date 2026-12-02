@@ -33,6 +33,8 @@ internal sealed class DeckBrowser : Grid
     readonly PageWatch _watch = new();
     readonly AxWatch _ax = new();
     readonly AgyDisk _swarmDisk = AgySwarmBoard.DefaultDisk();
+    readonly AgyMcpPaths _mcpPaths = AgyMcp.DefaultPaths();
+    public Func<string, HostRecord?>? HostLookup { get; set; }
     bool _dark;
     readonly Queue<object> _pending = new();
     readonly TextBlock _status = new()
@@ -114,6 +116,22 @@ internal sealed class DeckBrowser : Grid
             _ = ServeSwarmAsync(core, e, uri, deferral);
             return;
         }
+        if (uri.AbsolutePath == "/api/mcp")
+        {
+            string method = e.Request.Method;
+            if (!string.Equals(method, "GET", StringComparison.OrdinalIgnoreCase)
+                && !string.Equals(method, "POST", StringComparison.OrdinalIgnoreCase))
+            {
+                e.Response = core.Environment.CreateWebResourceResponse(null, 405, "Method Not Allowed", "");
+                return;
+            }
+            string? body = string.Equals(method, "POST", StringComparison.OrdinalIgnoreCase)
+                ? ReadRequestBody(e.Request.Content, 64 * 1024)
+                : null;
+            var deferral = e.GetDeferral();
+            _ = ServeMcpAsync(core, e, uri, method, body, deferral);
+            return;
+        }
         string path = uri.AbsolutePath.TrimStart('/');
         var stream = Self.GetManifestResourceStream("www/" + path);
         if (stream == null)
@@ -169,6 +187,78 @@ internal sealed class DeckBrowser : Grid
             return json == null ? (404, "{\"error\":\"not found\"}") : (200, json);
         }
         return null;
+    }
+
+    static string ReadRequestBody(Stream? content, int maxBytes)
+    {
+        if (content == null) return "";
+        using var ms = new MemoryStream();
+        var buf = new byte[4096];
+        int total = 0;
+        while (total < maxBytes)
+        {
+            int n = content.Read(buf, 0, Math.Min(buf.Length, maxBytes - total));
+            if (n <= 0) break;
+            ms.Write(buf, 0, n);
+            total += n;
+        }
+        return Encoding.UTF8.GetString(ms.ToArray());
+    }
+
+    async Task ServeMcpAsync(CoreWebView2 core, CoreWebView2WebResourceRequestedEventArgs e, Uri uri, string method, string? body, CoreWebView2Deferral deferral)
+    {
+        try
+        {
+            var (status, json) = await Task.Run(() => HandleMcpRouteAsync(_mcpPaths, HostLookup, uri, method, body));
+            var stream = new MemoryStream(Encoding.UTF8.GetBytes(json));
+            string reason = status switch { 200 => "OK", 400 => "Bad Request", 405 => "Method Not Allowed", _ => "Not Found" };
+            e.Response = core.Environment.CreateWebResourceResponse(stream, status, reason,
+                "Content-Type: application/json; charset=utf-8\r\nCache-Control: no-store");
+        }
+        catch (Exception ex)
+        {
+            App.LogError(ex);
+            e.Response = core.Environment.CreateWebResourceResponse(null, 500, "Internal Server Error", "");
+        }
+        finally
+        {
+            deferral.Complete();
+        }
+    }
+
+    internal static async Task<(int Status, string Body)> HandleMcpRouteAsync(
+        AgyMcpPaths paths,
+        Func<string, HostRecord?>? hostLookup,
+        Uri uri,
+        string method,
+        string? body,
+        Func<string, CancellationToken, Task<McpProbeResult>>? probe = null,
+        Func<string, string?, bool>? commandExists = null,
+        CancellationToken ct = default)
+    {
+        if (uri.AbsolutePath != "/api/mcp") return (404, "{\"error\":\"not found\"}");
+        Dictionary<string, string> query;
+        try { query = MiniHttp.ParseQuery(uri.PathAndQuery); }
+        catch (UriFormatException) { return (400, "{\"error\":\"bad query\"}"); }
+
+        string hostId = query.GetValueOrDefault("host") ?? "";
+        var host = hostId.Length > 0 ? hostLookup?.Invoke(hostId) : null;
+        if (host == null || !string.Equals(host.Provider, "Agy", StringComparison.OrdinalIgnoreCase))
+            return (404, "{\"error\":\"session not found\"}");
+
+        bool doProbe = !string.Equals(query.GetValueOrDefault("probe"), "0", StringComparison.Ordinal);
+        if (string.Equals(method, "POST", StringComparison.OrdinalIgnoreCase))
+        {
+            var (ok, error, _) = AgyMcp.Mutate(paths, host.Cwd, body ?? "");
+            if (!ok) return (400, JsonSerializer.Serialize(new { error }));
+        }
+        else if (!string.Equals(method, "GET", StringComparison.OrdinalIgnoreCase))
+        {
+            return (405, "{\"error\":\"method not allowed\"}");
+        }
+
+        string snapshot = await AgyMcp.ReadSnapshotAsync(paths, host.Cwd, doProbe, probe, commandExists, ct).ConfigureAwait(false);
+        return (200, snapshot);
     }
 
     void OnMessage(object? sender, CoreWebView2WebMessageReceivedEventArgs e)

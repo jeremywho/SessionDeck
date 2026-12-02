@@ -53,6 +53,10 @@ internal sealed class GatewayServer : IAsyncDisposable
     public Func<PhonePage?> Page = () => null;
     /// <summary>Where Antigravity keeps swarm folders and member transcripts (overridden in tests).</summary>
     public AgyDisk SwarmDisk { get; set; } = AgySwarmBoard.DefaultDisk();
+    /// <summary>Where Antigravity keeps MCP configs, tool caches, and OAuth tokens (overridden in tests).</summary>
+    public AgyMcpPaths McpPaths { get; set; } = AgyMcp.DefaultPaths();
+    internal Func<string, CancellationToken, Task<McpProbeResult>>? McpProbe { get; set; }
+    internal Func<string, string?, bool>? McpCommandExists { get; set; }
     static readonly System.Net.Http.HttpClient PageFetcher = PhonePage.Fetcher();
     readonly CancellationTokenSource _stop = new();
     TcpListener? _listener;
@@ -228,6 +232,31 @@ internal sealed class GatewayServer : IAsyncDisposable
             }
             string board = await Task.Run(() => AgySwarmBoard.ReadBoard(SwarmDisk, host.SessionId, etag));
             await MiniHttp.WriteJson(s, 200, "OK", board);
+            return;
+        }
+        var mcp = Regex.Match(r.Path, @"^/sessions/([A-Za-z0-9]+)/mcp$");
+        if (mcp.Success)
+        {
+            if (r.Method is not ("GET" or "POST")) { await MiniHttp.WriteStatus(s, 405, "Method Not Allowed"); return; }
+            var host = _hostById(mcp.Groups[1].Value);
+            if (host == null || !string.Equals(host.Provider, "Agy", StringComparison.OrdinalIgnoreCase))
+            {
+                await MiniHttp.WriteStatus(s, 404, "Not Found");
+                return;
+            }
+            bool doProbe = !string.Equals(r.Query.GetValueOrDefault("probe"), "0", StringComparison.Ordinal);
+            if (r.Method == "POST")
+            {
+                string body = Encoding.UTF8.GetString(await MiniHttp.ReadBody(s, r, MaxBody));
+                var (ok, error, _) = await Task.Run(() => AgyMcp.Mutate(McpPaths, host.Cwd, body));
+                if (!ok)
+                {
+                    await MiniHttp.WriteJson(s, 400, "Bad Request", JsonSerializer.Serialize(new { error }, Json));
+                    return;
+                }
+            }
+            string snap = await AgyMcp.ReadSnapshotAsync(McpPaths, host.Cwd, doProbe, McpProbe, McpCommandExists, _stop.Token);
+            await MiniHttp.WriteJson(s, 200, "OK", snap);
             return;
         }
         var end = Regex.Match(r.Path, @"^/sessions/([A-Za-z0-9]+)/end$");

@@ -481,6 +481,9 @@
       behind: () => !el.classList.contains('shown'),
       boardUrl: (conv, etag) => `/api/swarm?conversation=${encodeURIComponent(conv)}` + (etag ? `&etag=${encodeURIComponent(etag)}` : ''),
       memberUrl: (conv, member, etag) => `/api/swarm/member?conversation=${encodeURIComponent(conv)}&member=${encodeURIComponent(member)}` + (etag ? `&etag=${encodeURIComponent(etag)}` : ''),
+      mcpUrl: (probe = true) => `/api/mcp?host=${encodeURIComponent(id)}` + (probe ? '' : '&probe=0'),
+      canReconnectHost: true,
+      canMcpAuthCli: true,
       onFocus: () => {
         const gi = groups.findIndex(g => g.id === id);
         if (gi >= 0 && gi !== focused) { focused = gi; layout(); }

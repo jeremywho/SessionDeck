@@ -52,6 +52,7 @@
     socketUrl: seq => `${scheme}://${location.host}/sessions/${encodeURIComponent(SD.hostId)}/attach?token=${encodeURIComponent(SD.token)}&after=${seq}`,
     boardUrl: (_conv, etag) => `/sessions/${encodeURIComponent(SD.hostId)}/swarm?token=${encodeURIComponent(SD.token)}` + (etag ? `&etag=${encodeURIComponent(etag)}` : ''),
     memberUrl: (_conv, member, etag) => `/sessions/${encodeURIComponent(SD.hostId)}/swarm/member?token=${encodeURIComponent(SD.token)}&conversation=${encodeURIComponent(member)}` + (etag ? `&etag=${encodeURIComponent(etag)}` : ''),
+    mcpUrl: (probe = true) => `/sessions/${encodeURIComponent(SD.hostId)}/mcp?token=${encodeURIComponent(SD.token)}` + (probe ? '' : '&probe=0'),
   });
   // The native shell reaches the pane through this (a debug launch sends its --send lines with it).
   window.sdChat = pane;

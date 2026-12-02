@@ -436,4 +436,46 @@ public class GatewayServerTests : IAsyncDisposable
         Assert.Contains("Working on it.", await memRes.Content.ReadAsStringAsync());
         Assert.Equal(HttpStatusCode.NotFound, (await c.GetAsync($"/sessions/agy1/swarm/member?conversation={outsider}")).StatusCode);
     }
+
+    [Fact]
+    public async Task Mcp_routes_are_authenticated_scoped_to_agy_hosts_and_mutate_config()
+    {
+        string mcpDir = Path.Combine(_dir, "mcp-root");
+        string repo = Path.Combine(_dir, "mcp-ws");
+        Directory.CreateDirectory(repo);
+        _server.McpPaths = new AgyMcpPaths(
+            GlobalConfig: Path.Combine(mcpDir, "config", "mcp_config.json"),
+            GlobalPluginsDir: Path.Combine(mcpDir, "config", "plugins"),
+            AppDataDir: Path.Combine(mcpDir, "antigravity-cli"));
+        _server.McpProbe = (url, _) => Task.FromResult(new McpProbeResult(url.Contains("suno") ? 401 : 200, true, ""));
+
+        _hosts["agy2"] = new HostRecord { Id = "agy2", Provider = "Agy", Cwd = repo, Kind = ChatStream.Kind, Protocol = 4, Port = 1, Token = "x" };
+        _hosts["cl2"] = new HostRecord { Id = "cl2", Provider = "Claude", Cwd = repo, Kind = ChatStream.Kind, Protocol = 4, Port = 1, Token = "x" };
+
+        using var anon = Client();
+        Assert.Equal(HttpStatusCode.Unauthorized, (await anon.GetAsync("/sessions/agy2/mcp")).StatusCode);
+        Assert.Equal(HttpStatusCode.Unauthorized, (await anon.PostAsync("/sessions/agy2/mcp", new StringContent("{}", Encoding.UTF8, "application/json"))).StatusCode);
+
+        string token = await PairAsync();
+        using var c = Client(token);
+        Assert.Equal(HttpStatusCode.NotFound, (await c.GetAsync("/sessions/cl2/mcp")).StatusCode);
+        Assert.Equal(HttpStatusCode.MethodNotAllowed, (await c.DeleteAsync("/sessions/agy2/mcp")).StatusCode);
+
+        var addPayload = JsonSerializer.Serialize(new { action = "add", name = "suno", scope = "global", transport = "http", url = "https://api.suno.com/mcp" });
+        var addRes = await c.PostAsync("/sessions/agy2/mcp", new StringContent(addPayload, Encoding.UTF8, "application/json"));
+        Assert.Equal(HttpStatusCode.OK, addRes.StatusCode);
+        using (var doc = JsonDocument.Parse(await addRes.Content.ReadAsStringAsync()))
+        {
+            var suno = doc.RootElement.GetProperty("servers")[0];
+            Assert.Equal("suno", suno.GetProperty("name").GetString());
+            Assert.Equal("needs_auth", suno.GetProperty("status").GetString());
+        }
+
+        var badRes = await c.PostAsync("/sessions/agy2/mcp", new StringContent("{\"action\":\"toggle\",\"name\":\"missing\"}", Encoding.UTF8, "application/json"));
+        Assert.Equal(HttpStatusCode.BadRequest, badRes.StatusCode);
+
+        var getRes = await c.GetAsync("/sessions/agy2/mcp?probe=0");
+        Assert.Equal(HttpStatusCode.OK, getRes.StatusCode);
+        Assert.Contains("https://api.suno.com/mcp", await getRes.Content.ReadAsStringAsync());
+    }
 }

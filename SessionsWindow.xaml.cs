@@ -162,6 +162,7 @@ internal partial class SessionsWindow : Wpf.Ui.Controls.FluentWindow
             var row = Rows.FirstOrDefault(r => r.Host.Id == tab.View.Host.Id);
             if (row != null) _ = RestartSession(row);
         };
+        Deck.McpAuthRequested += (tab, server) => SpawnAgyMcpAuth(tab, server);
         _prs = new PrPaneController(Deck, _app.Settings,
             () => PrPaneController.SourcesFrom(_sessionsSnapshot.Concat(_externalSnapshot).Concat(_unownedSnapshot)),
             DescribeSession, FocusSession);
@@ -824,6 +825,13 @@ internal partial class SessionsWindow : Wpf.Ui.Controls.FluentWindow
     /// <summary>The Antigravity CLI in a pane, with its hooks wired to the host like the other two CLIs.</summary>
     void SpawnAgyIntoDeck() =>
         SpawnIntoDeck("", SessionProvider.Agy, HostManager.NewAgyCommand(HostManager.AgyDefaultFlags), HomeDir, "AGY");
+
+    void SpawnAgyMcpAuth(DeckPane.DeckTab tab, string server)
+    {
+        string cwd = string.IsNullOrWhiteSpace(tab.View.Host.Cwd) ? HomeDir : tab.View.Host.Cwd;
+        string title = string.IsNullOrWhiteSpace(server) ? "AGY /mcp" : $"AGY /mcp ({server})";
+        SpawnIntoDeck("", SessionProvider.Agy, HostManager.NewAgyCommand(HostManager.AgyDefaultFlags), cwd, title, initialPrompt: "/mcp");
+    }
 
     void SpawnShellIntoDeck()
     {

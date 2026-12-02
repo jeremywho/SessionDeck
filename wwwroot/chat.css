@@ -454,3 +454,98 @@
 .pane.chat.touch input.sb-search, .pane.chat.touch select.sb-select { min-height: 38px; font-size: 16px; }
 .pane.chat.touch select.sb-select { flex: 1 1 130px; max-width: none; }
 .pane.chat.touch button.sb-jump { min-height: 40px; font-size: 16px; bottom: calc(16px + env(safe-area-inset-bottom)); }
+
+/* MCP server manager overlay (/mcp). Matches the opaque overlay surface of .swarm-board using only design tokens. */
+.chat .mcp-panel { position: absolute; inset: 0; z-index: 6; display: flex; flex-direction: column; background: var(--chat-bg); color: var(--fg); outline: 0; }
+.chat .mcp-panel[hidden] { display: none; }
+.chat .mcp-head { flex: none; border-bottom: 1px solid var(--pr-line); background: var(--chat-bg); padding: 12px 0 10px; }
+.chat .mcp-head .sb-title-row { flex-wrap: wrap; row-gap: 8px; }
+.chat .mcp-head-actions { margin-left: auto; display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.chat .mcp-head-actions button.sb-close { margin-left: 0; }
+.chat .mcp-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-top: 6px; font-size: 0.85em; color: var(--fg3); }
+.chat .mcp-meta:empty { display: none; }
+.chat button.mcp-link { padding: 0; border: 0; background: transparent; color: var(--pr-blue); font: inherit; text-decoration: underline; cursor: pointer; }
+.chat button.mcp-link:hover { color: var(--fg); }
+.chat .mcp-path { font-family: var(--chat-mono); font-size: 0.9em; overflow-wrap: anywhere; }
+
+.chat .mcp-content { display: flex; flex-direction: column; gap: 12px; }
+.chat .mcp-banner, .chat .mcp-error { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; padding: 10px 14px; border-radius: 12px; background: var(--chat-raised); font-size: 0.9em; }
+.chat .mcp-banner { border: 1px solid var(--pr-amber); }
+.chat .mcp-error { border: 1px solid var(--pr-red); }
+.chat .mcp-banner[hidden], .chat .mcp-error[hidden], .chat .mcp-add-form[hidden], .chat .mcp-orphans[hidden] { display: none; }
+.chat .mcp-banner-text { color: var(--fg); flex: 1 1 220px; }
+.chat .mcp-error-text { color: var(--pr-red); flex: 1 1 220px; overflow-wrap: anywhere; }
+
+.chat button.mcp-btn { padding: 4px 11px; border-radius: 8px; border: 1px solid var(--pr-line-strong); background: var(--chat-raised); color: var(--fg); font-size: 0.85em; line-height: 1.4; cursor: pointer; }
+.chat button.mcp-btn:hover:not(:disabled) { background: var(--chat-over); }
+.chat button.mcp-btn:disabled { opacity: 0.45; cursor: default; }
+.chat button.mcp-btn.primary { background: var(--pr-blue); border-color: var(--pr-blue); color: var(--chat-onaccent); font-weight: 600; }
+.chat button.mcp-btn.primary:hover:not(:disabled) { filter: brightness(1.06); }
+.chat button.mcp-btn.danger { border-color: var(--pr-red); color: var(--pr-red); }
+.chat button.mcp-btn.danger:hover:not(:disabled) { background: color-mix(in srgb, var(--pr-red) 14%, transparent); }
+
+.chat .mcp-add-form { background: var(--chat-raised); border: 1px solid var(--pr-line-strong); border-radius: 14px; padding: 14px 16px; display: flex; flex-direction: column; gap: 12px; }
+.chat .mcp-form-title { font-weight: 600; font-size: 0.95em; }
+.chat .mcp-form-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 10px; }
+.chat .mcp-field { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.chat .mcp-field[hidden] { display: none; }
+.chat .mcp-field-wide { grid-column: 1 / -1; }
+.chat .mcp-field-label { font-size: 0.8em; color: var(--fg2); }
+.chat input.mcp-input { width: 100%; box-sizing: border-box; font: inherit; font-size: 0.9em; color: var(--fg); background: var(--chat-bg); border: 1px solid var(--pr-line-strong); border-radius: 8px; padding: 6px 10px; }
+.chat input.mcp-input::placeholder { color: var(--fg3); }
+.chat select.mcp-select { max-width: none; width: 100%; box-sizing: border-box; background: var(--chat-bg); padding: 6px 10px; }
+.chat .mcp-form-err { color: var(--pr-red); font-size: 0.875em; }
+.chat .mcp-form-err:empty { display: none; }
+.chat .mcp-form-btns { display: flex; align-items: center; gap: 8px; }
+
+.chat .mcp-list { display: flex; flex-direction: column; gap: 10px; }
+.chat .mcp-card { background: var(--chat-raised); border: 1px solid var(--pr-line); border-radius: 14px; padding: 12px 16px; display: flex; flex-direction: column; gap: 6px; min-width: 0; --chat-well: var(--chat-tint); }
+.chat .mcp-card[data-tone="warn"] { border-color: color-mix(in srgb, var(--pr-amber) 55%, var(--pr-line)); }
+.chat .mcp-card[data-tone="bad"] { border-color: color-mix(in srgb, var(--pr-red) 55%, var(--pr-line)); }
+.chat .mcp-card[data-tone="muted"] { opacity: 0.78; }
+.chat .mcp-card-top { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; min-width: 0; }
+.chat .mcp-ident { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; min-width: 0; }
+.chat .mcp-dot { width: 8px; height: 8px; border-radius: 50%; flex: none; background: var(--fg3); }
+.chat .mcp-card[data-tone="ok"] .mcp-dot { background: var(--pr-green); }
+.chat .mcp-card[data-tone="info"] .mcp-dot { background: var(--pr-blue); }
+.chat .mcp-card[data-tone="warn"] .mcp-dot { background: var(--pr-amber); }
+.chat .mcp-card[data-tone="bad"] .mcp-dot { background: var(--pr-red); }
+.chat .mcp-card[data-tone="muted"] .mcp-dot { background: transparent; border: 1.5px solid var(--fg3); box-sizing: border-box; }
+.chat .mcp-name { font-weight: 600; overflow-wrap: anywhere; }
+.chat .mcp-status-badge { font-size: 0.8em; font-weight: 600; color: var(--fg2); white-space: nowrap; }
+.chat .mcp-card[data-tone="ok"] .mcp-status-badge { color: var(--pr-green); }
+.chat .mcp-card[data-tone="info"] .mcp-status-badge { color: var(--pr-blue); }
+.chat .mcp-card[data-tone="warn"] .mcp-status-badge { color: var(--pr-amber); }
+.chat .mcp-card[data-tone="bad"] .mcp-status-badge { color: var(--pr-red); }
+.chat .mcp-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.chat .mcp-target { font-family: var(--chat-mono); font-size: 0.85em; color: var(--fg2); overflow-wrap: anywhere; }
+.chat .mcp-detail { font-size: 0.85em; color: var(--fg3); overflow-wrap: anywhere; }
+.chat .mcp-auth-hint { font-size: 0.85em; color: var(--pr-amber); }
+
+.chat details.mcp-tools { margin-top: 4px; border-top: 1px solid var(--pr-line); padding-top: 8px; }
+.chat details.mcp-tools > summary.mcp-tools-sum { display: flex; align-items: center; justify-content: space-between; gap: 8px; cursor: pointer; font-size: 0.875em; color: var(--fg2); list-style: none; }
+.chat details.mcp-tools > summary.mcp-tools-sum::-webkit-details-marker { display: none; }
+.chat details.mcp-tools > summary.mcp-tools-sum:hover { color: var(--fg); }
+.chat .mcp-tools-label::before { content: "▸ "; display: inline-block; width: 1.1em; color: var(--fg3); }
+.chat details.mcp-tools[open] .mcp-tools-label::before { content: "▾ "; }
+.chat .mcp-tools-time { color: var(--fg3); font-size: 0.9em; white-space: nowrap; }
+.chat .mcp-tools-body { display: flex; flex-direction: column; gap: 8px; margin-top: 8px; }
+.chat .mcp-tool-list { display: flex; flex-direction: column; gap: 4px; }
+.chat .mcp-tool-row { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; padding: 6px 8px; border-radius: 8px; background: var(--chat-tint); }
+.chat .mcp-tool-row.disabled { opacity: 0.55; }
+.chat .mcp-tool-info { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.chat .mcp-tool-name { font-family: var(--chat-mono); font-size: 0.85em; font-weight: 600; color: var(--fg); overflow-wrap: anywhere; }
+.chat .mcp-tool-desc { font-size: 0.825em; color: var(--fg2); overflow-wrap: anywhere; }
+.chat .mcp-tool-chips { display: flex; align-items: center; gap: 4px; flex: none; }
+.chat button.mcp-chip { padding: 2px 8px; border-radius: 999px; border: 1px solid var(--pr-line-strong); background: transparent; color: var(--fg3); font-size: 0.75em; cursor: pointer; }
+.chat button.mcp-chip.on { border-color: var(--pr-blue); color: var(--pr-blue); }
+.chat button.mcp-chip:disabled { opacity: 0.4; cursor: default; }
+.chat .mcp-orphans { color: var(--fg3); font-size: 0.825em; padding: 2px 4px; }
+
+.pane.chat.touch .mcp-panel .mcp-head { padding-top: calc(10px + env(safe-area-inset-top)); }
+.pane.chat.touch .mcp-panel .mcp-head-actions { margin-left: 0; flex-basis: 100%; }
+.pane.chat.touch .mcp-panel .mcp-head-actions button.sb-close { margin-left: auto; }
+.pane.chat.touch .mcp-panel .sb-body { padding-bottom: calc(24px + env(safe-area-inset-bottom)); }
+.pane.chat.touch button.mcp-btn { min-height: 36px; font-size: 15px; padding: 6px 12px; }
+.pane.chat.touch input.mcp-input, .pane.chat.touch select.mcp-select { min-height: 38px; font-size: 16px; }
+.pane.chat.touch button.mcp-chip { min-height: 30px; font-size: 13px; padding: 4px 10px; }

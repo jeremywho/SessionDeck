@@ -1884,3 +1884,50 @@ test('no hex colour appears in chat.css outside the dark and light token blocks'
   const withoutMasks = body.replace(/(?:-webkit-)?mask-image:[^;]+;/g, '');
   assert.deepEqual(withoutMasks.match(/#[0-9a-fA-F]{3,8}\b/g) || [], []);
 });
+
+// ---- Antigravity /mcp manager ----
+
+test('/mcp is offered in the slash menu only when enabled and works on older host revisions too', () => {
+  const { offeredCommands, matchCommands } = require('../../wwwroot/chat.js');
+  const agent = [{ name: 'goal', description: 'Set a goal' }, { name: 'mcp-app-development', description: 'MCP apps' }];
+  assert.ok(!offeredCommands(agent, 6, true, true, false).some(c => c.name === 'mcp'));
+  assert.ok(offeredCommands(agent, 6, true, true, true).some(c => c.name === 'mcp'));
+  assert.ok(offeredCommands(agent, 2, false, false, true).some(c => c.name === 'mcp'));
+  const hit = matchCommands(offeredCommands(agent, 6, true, true, true), 'mcp');
+  assert.equal(hit[0].name, 'mcp');
+  assert.equal(hit[1].name, 'mcp-app-development');
+});
+
+test('mcpAsked parses /mcp and inline subcommands without hijacking /mcp-app-development', () => {
+  const { mcpAsked, parseShellArgs } = require('../../wwwroot/chat.js');
+  assert.deepEqual(parseShellArgs('-y "@mcp/fs" "path with \\"quote\\""'), ['-y', '@mcp/fs', 'path with "quote"']);
+  assert.deepEqual(mcpAsked('/mcp'), { action: 'open' });
+  assert.deepEqual(mcpAsked('/MCP open'), { action: 'open' });
+  assert.deepEqual(mcpAsked('/mcp list'), { action: 'list' });
+  assert.deepEqual(mcpAsked('/mcp ls'), { action: 'list' });
+  assert.deepEqual(mcpAsked('/mcp enable suno'), { action: 'toggle', name: 'suno', disabled: false });
+  assert.deepEqual(mcpAsked('/mcp disable suno'), { action: 'toggle', name: 'suno', disabled: true });
+  assert.deepEqual(mcpAsked('/mcp remove suno'), { action: 'remove', name: 'suno' });
+  assert.deepEqual(mcpAsked('/mcp add suno https://api.suno.com/mcp'), {
+    action: 'add', scope: 'global', name: 'suno', transport: 'http', url: 'https://api.suno.com/mcp',
+  });
+  assert.deepEqual(mcpAsked('/mcp add --workspace fs npx -y "@modelcontextprotocol/server-filesystem" .'), {
+    action: 'add', scope: 'workspace', name: 'fs', transport: 'stdio', command: 'npx', args: ['-y', '@modelcontextprotocol/server-filesystem', '.'],
+  });
+  assert.deepEqual(mcpAsked('/mcp bogus'), { usage: true });
+  assert.deepEqual(mcpAsked('/mcp add onlyname'), { usage: true });
+  assert.deepEqual(mcpAsked('/mcp add suno https://api.suno.com/mcp extra'), { usage: true });
+  assert.equal(mcpAsked('/mcp-app-development'), null);
+  assert.equal(mcpAsked('tell me about /mcp'), null);
+});
+
+test('mcpStatusInfo and mcpSummaryNote format server status clearly', () => {
+  const { mcpStatusInfo, mcpSummaryNote } = require('../../wwwroot/chat.js');
+  assert.deepEqual(mcpStatusInfo({ status: 'needs_auth' }), { label: 'Needs auth', tone: 'warn' });
+  assert.deepEqual(mcpStatusInfo({ status: 'authenticated' }), { label: 'Signed in', tone: 'ok' });
+  assert.deepEqual(mcpStatusInfo({ status: 'disabled' }), { label: 'Disabled', tone: 'muted' });
+  assert.match(mcpSummaryNote({ servers: [] }), /No Antigravity MCP servers/);
+  assert.match(mcpSummaryNote({
+    servers: [{ name: 'suno', transport: 'http', status: 'needs_auth', tools: [{ name: 'a' }, { name: 'b' }] }],
+  }), /suno \(http, needs auth, 2 cached tools\)/);
+});

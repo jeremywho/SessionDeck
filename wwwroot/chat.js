@@ -708,10 +708,96 @@
   const SKILLS = { name: 'skills', description: 'List skills and commands, or reload them', hint: '[reload]', bare: true };
   // Antigravity's CLI opens a terminal-only board for `/swarm board` (Alt+S); here the pane opens its own live board overlay.
   const SWARM_BOARD = { name: 'swarm board', description: 'Open the live swarm board (Alt+S)', hint: '[--channel <name>]', bare: true };
-  function offeredCommands(commands, hostRevision, reload, swarmBoard = false) {
-    if (hostRevision < 4) return swarmBoard ? [SWARM_BOARD].concat(commands.filter(c => c.name !== SWARM_BOARD.name)) : commands;
-    const own = (hostRevision >= 5 ? [RESUME, RENAME] : [RESUME]).concat(reload ? [SKILLS] : []).concat(swarmBoard ? [SWARM_BOARD] : []);
+  // Antigravity's CLI opens a terminal-only MCP manager for `/mcp`; here the pane opens its own MCP manager overlay.
+  const MCP = { name: 'mcp', description: 'Manage Antigravity MCP servers', hint: '[list|enable|disable|add|remove]', bare: true };
+  function offeredCommands(commands, hostRevision, reload, swarmBoard = false, mcp = false) {
+    const extras = (swarmBoard ? [SWARM_BOARD] : []).concat(mcp ? [MCP] : []);
+    if (hostRevision < 4) return extras.length ? extras.concat(commands.filter(c => !extras.some(o => o.name === c.name))) : commands;
+    const own = (hostRevision >= 5 ? [RESUME, RENAME] : [RESUME]).concat(reload ? [SKILLS] : []).concat(extras);
     return own.concat(commands.filter(c => !own.some(o => o.name === c.name)));
+  }
+
+  function parseShellArgs(text) {
+    const out = [];
+    const s = String(text || '');
+    let cur = '', quote = '', hadToken = false;
+    for (let i = 0; i < s.length; i++) {
+      const ch = s[i];
+      if (quote) {
+        if (ch === quote) quote = '';
+        else if (ch === '\\' && quote === '"' && i + 1 < s.length && (s[i + 1] === '"' || s[i + 1] === '\\')) cur += s[++i];
+        else cur += ch;
+      } else if (ch === '"' || ch === "'") {
+        quote = ch;
+        hadToken = true;
+      } else if (/\s/.test(ch)) {
+        if (hadToken) { out.push(cur); cur = ''; hadToken = false; }
+      } else {
+        cur += ch;
+        hadToken = true;
+      }
+    }
+    if (hadToken) out.push(cur);
+    return out;
+  }
+
+  // What `/mcp` asks for: `{ action: 'open' | 'list' | 'toggle' | 'add' | 'remove', ... }`, `{ usage: true }`, or null.
+  function mcpAsked(message) {
+    const m = /^\/mcp(?:\s+([\s\S]*))?$/i.exec(String(message || '').trim());
+    if (!m) return null;
+    const rest = (m[1] || '').trim();
+    if (!rest) return { action: 'open' };
+    const parts = parseShellArgs(rest);
+    if (!parts.length) return { action: 'open' };
+    const sub = parts[0].toLowerCase();
+    if (sub === 'open' && parts.length === 1) return { action: 'open' };
+    if ((sub === 'list' || sub === 'ls') && parts.length === 1) return { action: 'list' };
+    if ((sub === 'enable' || sub === 'disable') && parts.length === 2)
+      return { action: 'toggle', name: parts[1], disabled: sub === 'disable' };
+    if ((sub === 'remove' || sub === 'rm' || sub === 'delete') && parts.length === 2)
+      return { action: 'remove', name: parts[1] };
+    if (sub === 'add') {
+      let scope = 'global', idx = 1;
+      while (idx < parts.length && parts[idx].startsWith('--')) {
+        if (parts[idx] === '--workspace') scope = 'workspace';
+        else if (parts[idx] === '--global') scope = 'global';
+        else return { usage: true };
+        idx++;
+      }
+      if (parts.length - idx < 2) return { usage: true };
+      const name = parts[idx], target = parts[idx + 1], args = parts.slice(idx + 2);
+      if (/^https?:\/\//i.test(target)) {
+        if (args.length > 0) return { usage: true };
+        return { action: 'add', scope, name, transport: 'http', url: target };
+      }
+      return { action: 'add', scope, name, transport: 'stdio', command: target, args };
+    }
+    return { usage: true };
+  }
+
+  function mcpStatusInfo(server) {
+    const st = String(server && server.status || '');
+    switch (st) {
+      case 'reachable': return { label: 'Reachable', tone: 'ok' };
+      case 'authenticated': return { label: 'Signed in', tone: 'ok' };
+      case 'needs_auth': return { label: 'Needs auth', tone: 'warn' };
+      case 'unreachable': return { label: 'Unreachable', tone: 'bad' };
+      case 'error': return { label: 'Error', tone: 'bad' };
+      case 'disabled': return { label: 'Disabled', tone: 'muted' };
+      case 'shadowed': return { label: 'Shadowed', tone: 'muted' };
+      default: return { label: 'Configured', tone: 'info' };
+    }
+  }
+
+  function mcpSummaryNote(snap) {
+    const list = Array.isArray(snap && snap.servers) ? snap.servers : [];
+    if (!list.length) return 'No Antigravity MCP servers configured. Run /mcp to add one.';
+    const parts = list.map(s => {
+      const info = mcpStatusInfo(s);
+      const count = Array.isArray(s.tools) && s.tools.length ? `, ${s.tools.length} cached tools` : '';
+      return `${s.name} (${s.transport}, ${info.label.toLowerCase()}${count})`;
+    });
+    return `MCP servers (${list.length}): ${parts.join(' · ')}. Run /mcp to manage.`;
   }
 
   // What `/swarm board` asks for: `{ channel }` ('' for all channels), `{ usage: true }` for unrecognised arguments, or null.
@@ -1110,7 +1196,7 @@
     if (input.value) input.value = '';
   }
 
-  const api = { HOST_REPLAYS, emptyBox, briefIsProse, thoughtGist, postFolds, swarmWord, swarmBoardAsked, isBoardShortcut, isOpenBoardHint, filterBoardPosts, sortBoardMembers, boardMemberState, boardOverview, workingText, cellKind, mathAt, ChatModel, timeLabel, since, pauseBefore, PAUSE_MS, LineReader, Wire, toolBrief, textOf, commandQuery, matchCommands, modelInForce, shortModel, lineDiff, runOverview, alwaysOffer, planExits, planText, liveStep, taskRunning, asks, offeredCommands, renameAsked, skillsAsked, skillsNote, reloadNote, modelLabel, Recall, filterSessions, ago, startsOver, clampWide, diffKind };
+  const api = { HOST_REPLAYS, emptyBox, briefIsProse, thoughtGist, postFolds, swarmWord, swarmBoardAsked, isBoardShortcut, isOpenBoardHint, filterBoardPosts, sortBoardMembers, boardMemberState, boardOverview, parseShellArgs, mcpAsked, mcpStatusInfo, mcpSummaryNote, workingText, cellKind, mathAt, ChatModel, timeLabel, since, pauseBefore, PAUSE_MS, LineReader, Wire, toolBrief, textOf, commandQuery, matchCommands, modelInForce, shortModel, lineDiff, runOverview, alwaysOffer, planExits, planText, liveStep, taskRunning, asks, offeredCommands, renameAsked, skillsAsked, skillsNote, reloadNote, modelLabel, Recall, filterSessions, ago, startsOver, clampWide, diffKind };
   if (typeof module !== 'undefined' && module.exports) { module.exports = api; return; }
 
   // ================= the page side =================
@@ -1391,7 +1477,7 @@
     // On a desktop a click anywhere in the chat that is not on a control, and not the end of selecting text,
     // puts the cursor in the message box, so what is typed next goes there.
     if (!opts.touch) el.addEventListener('click', ev => {
-      if (ev.target.closest('a, button, summary, select, input, textarea, label, .slash-menu, .chat-grip, .swarm-board')) return;
+      if (ev.target.closest('a, button, summary, select, input, textarea, label, .slash-menu, .chat-grip, .swarm-board, .mcp-panel')) return;
       if (String(getSelection() || '')) return;
       if (!input.disabled) input.focus({ preventScroll: true });
     });
@@ -1636,6 +1722,7 @@
       input.disabled = state === 'ended';
       input.placeholder = !choosing ? 'Message ' + model.catalog.agent : opts.touch ? 'Type to filter' : 'Type to filter, Enter to open, Esc to close';
       paintPickers(state);
+      if (mcpOpen) syncMcpTurnState();
     }
 
     function options(select, pairs, value) {
@@ -2330,6 +2417,21 @@
         openBoard({ channel: boardReq.channel });
         return;
       }
+      const mcpReq = taken.length || !canMcp() ? null : mcpAsked(text);
+      if (mcpReq !== null) {
+        setBox('');
+        keepDraft();
+        paintMenu();
+        grow();
+        if (mcpReq.usage) {
+          model.add({ kind: 'note', tone: 'plain', text: 'Usage: /mcp [list | enable <name> | disable <name> | remove <name> | add [--workspace] <name> <url|command> [args...]]' });
+          schedule();
+          return;
+        }
+        if (opts.touch && document.activeElement === input) input.blur();
+        runMcpCommand(mcpReq);
+        return;
+      }
       let images = [];
       if (taken.length) {
         preparing = true;
@@ -2598,7 +2700,7 @@
       if (choosing) { paintPicker(); return; }
       menu.classList.remove('resume');
       const query = commandQuery(input.value);
-      menuItems = query === null || menuClosedFor === input.value ? [] : matchCommands(offeredCommands(model.catalog.commands, hostRevision, model.catalog.reload, canSwarmBoard()), query);
+      menuItems = query === null || menuClosedFor === input.value ? [] : matchCommands(offeredCommands(model.catalog.commands, hostRevision, model.catalog.reload, canSwarmBoard(), canMcp()), query);
       if (menuClosedFor !== null && menuClosedFor !== input.value) menuClosedFor = null;
       if (menuActive >= menuItems.length) menuActive = 0;
       menu.hidden = menuItems.length === 0;
@@ -2676,6 +2778,13 @@
     action.addEventListener('click', () => { input.focus(); if (action.classList.contains('stop')) interrupt(); else submit(); });
     el.addEventListener('keydown', ev => {
       if (canSwarmBoard() && isBoardShortcut(ev)) { ev.preventDefault(); ev.stopPropagation(); toggleBoard(); return; }
+      if (mcpOpen && ev.key === 'Escape' && !ev.isComposing) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        if (mcpAdding) { mcpAdding = false; mcpFormErr.textContent = ''; renderMcp(); return; }
+        closeMcp(true);
+        return;
+      }
       if (boardOpen && ev.key === 'Escape' && !ev.isComposing) {
         ev.preventDefault();
         ev.stopPropagation();
@@ -2841,6 +2950,7 @@
         boardTabPicked = true;
       }
       if (!boardOpen) {
+        if (mcpOpen) closeMcp(false);
         boardOpen = true;
         boardEl.hidden = false;
         el.classList.add('board-open');
@@ -2857,7 +2967,7 @@
       if (!boardOpen) return;
       boardOpen = false;
       boardEl.hidden = true;
-      el.classList.remove('board-open');
+      if (!mcpOpen) el.classList.remove('board-open');
       sbJump.hidden = true;
       stopBoardPoll();
       if (restoreFocus && !opts.touch && !input.disabled) input.focus({ preventScroll: true });
@@ -3449,6 +3559,540 @@
       if (!opts.touch && !el.contains(document.activeElement)) boardEl.focus({ preventScroll: true });
     }
 
+    // ---- MCP server manager overlay (/mcp) ----
+
+    let mcpOpen = false, mcpLoading = false, mcpBusy = false, mcpSnap = null, mcpError = '', mcpDirty = false, mcpAuthLaunched = '', mcpAdding = false, mcpConfirmRemove = '', mcpAbort = null;
+    const openedMcpTools = new Set(), mcpToolFilters = new Map();
+
+    function canMcp() {
+      return Boolean(opts.mcpUrl && model.catalog.agent === 'Antigravity');
+    }
+
+    const mcpEl = h('section', 'mcp-panel');
+    mcpEl.hidden = true;
+    mcpEl.tabIndex = -1;
+    mcpEl.setAttribute('role', 'dialog');
+    mcpEl.setAttribute('aria-label', 'Antigravity MCP servers');
+
+    const mcpHead = h('header', 'mcp-head');
+    const mcpHeadInner = h('div', 'sb-inner');
+    const mcpTitleRow = h('div', 'sb-title-row');
+    const mcpTitle = h('h2', 'sb-title', 'MCP Servers');
+    const mcpStatePill = h('span', 'sb-live');
+    const mcpStateDot = h('span', 'sb-live-dot');
+    const mcpStateText = h('span', 'sb-live-text', '');
+    mcpStatePill.append(mcpStateDot, mcpStateText);
+
+    const mcpHeadActions = h('div', 'mcp-head-actions');
+    const mcpRefreshBtn = h('button', 'mcp-btn', 'Refresh');
+    mcpRefreshBtn.type = 'button';
+    mcpRefreshBtn.addEventListener('click', () => loadMcp(true));
+    const mcpAddBtn = h('button', 'mcp-btn', '+ Add');
+    mcpAddBtn.type = 'button';
+    mcpAddBtn.addEventListener('click', () => {
+      mcpAdding = !mcpAdding;
+      mcpFormErr.textContent = '';
+      renderMcp();
+      if (mcpAdding) mcpNameIn.focus({ preventScroll: true });
+    });
+    const mcpReconnectBtn = h('button', 'mcp-btn mcp-reconnect', 'Reconnect');
+    mcpReconnectBtn.type = 'button';
+    mcpReconnectBtn.hidden = !opts.canReconnectHost;
+    mcpReconnectBtn.title = 'Restart this Antigravity session to reload MCP configs and OAuth tokens';
+    mcpReconnectBtn.addEventListener('click', () => triggerMcpReconnect());
+    const mcpCloseBtn = h('button', 'sb-close', 'Close');
+    mcpCloseBtn.type = 'button';
+    mcpCloseBtn.title = opts.touch ? 'Close MCP manager' : 'Close MCP manager (Esc)';
+    mcpCloseBtn.addEventListener('click', () => closeMcp(true));
+    mcpHeadActions.append(mcpRefreshBtn, mcpAddBtn, mcpReconnectBtn, mcpCloseBtn);
+    mcpTitleRow.append(mcpTitle, mcpStatePill, mcpHeadActions);
+
+    const mcpMeta = h('div', 'mcp-meta');
+    mcpHeadInner.append(mcpTitleRow, mcpMeta);
+    mcpHead.appendChild(mcpHeadInner);
+
+    const mcpBody = h('div', 'sb-body');
+    const mcpInner = h('div', 'sb-inner mcp-content');
+
+    const mcpBanner = h('div', 'mcp-banner');
+    mcpBanner.hidden = true;
+    const mcpErrorBar = h('div', 'mcp-error');
+    mcpErrorBar.hidden = true;
+
+    const mcpForm = h('form', 'mcp-add-form');
+    mcpForm.hidden = true;
+    const mcpFormTitle = h('div', 'mcp-form-title', 'Add MCP server');
+    const mcpFormGrid = h('div', 'mcp-form-grid');
+    const mkField = (labelText, control, cls = '') => {
+      const wrap = h('label', 'mcp-field' + (cls ? ' ' + cls : ''));
+      wrap.append(h('span', 'mcp-field-label', labelText), control);
+      return wrap;
+    };
+    const mcpNameIn = document.createElement('input');
+    mcpNameIn.type = 'text';
+    mcpNameIn.className = 'mcp-input';
+    mcpNameIn.placeholder = 'e.g. suno or github';
+    mcpNameIn.autocomplete = 'off';
+    const mcpScopeSel = document.createElement('select');
+    mcpScopeSel.className = 'sb-select mcp-select';
+    const optGlobal = document.createElement('option'); optGlobal.value = 'global'; optGlobal.textContent = 'Global (~/.gemini/config)';
+    const optWs = document.createElement('option'); optWs.value = 'workspace'; optWs.textContent = 'Workspace (.agents)';
+    mcpScopeSel.append(optGlobal, optWs);
+    const mcpTypeSel = document.createElement('select');
+    mcpTypeSel.className = 'sb-select mcp-select';
+    const optHttp = document.createElement('option'); optHttp.value = 'http'; optHttp.textContent = 'HTTP (Streamable HTTP)';
+    const optStdio = document.createElement('option'); optStdio.value = 'stdio'; optStdio.textContent = 'Stdio (Local command)';
+    mcpTypeSel.append(optHttp, optStdio);
+    const mcpUrlIn = document.createElement('input');
+    mcpUrlIn.type = 'url';
+    mcpUrlIn.className = 'mcp-input';
+    mcpUrlIn.placeholder = 'https://example.com/mcp';
+    mcpUrlIn.autocomplete = 'off';
+    const mcpCmdIn = document.createElement('input');
+    mcpCmdIn.type = 'text';
+    mcpCmdIn.className = 'mcp-input';
+    mcpCmdIn.placeholder = 'npx';
+    mcpCmdIn.autocomplete = 'off';
+    const mcpArgsIn = document.createElement('input');
+    mcpArgsIn.type = 'text';
+    mcpArgsIn.className = 'mcp-input';
+    mcpArgsIn.placeholder = '-y @modelcontextprotocol/server-filesystem .';
+    mcpArgsIn.autocomplete = 'off';
+    const mcpTimeoutIn = document.createElement('input');
+    mcpTimeoutIn.type = 'number';
+    mcpTimeoutIn.className = 'mcp-input';
+    mcpTimeoutIn.placeholder = '300 (optional)';
+
+    const fName = mkField('Name', mcpNameIn);
+    const fScope = mkField('Scope', mcpScopeSel);
+    const fType = mkField('Transport', mcpTypeSel);
+    const fUrl = mkField('Server URL', mcpUrlIn, 'mcp-field-wide');
+    const fCmd = mkField('Command', mcpCmdIn);
+    const fArgs = mkField('Arguments', mcpArgsIn, 'mcp-field-wide');
+    const fTimeout = mkField('Timeout (s)', mcpTimeoutIn);
+    const syncMcpFormType = () => {
+      const isHttp = mcpTypeSel.value === 'http';
+      fUrl.hidden = !isHttp;
+      fCmd.hidden = isHttp;
+      fArgs.hidden = isHttp;
+    };
+    mcpTypeSel.addEventListener('change', syncMcpFormType);
+    syncMcpFormType();
+    mcpFormGrid.append(fName, fScope, fType, fUrl, fCmd, fArgs, fTimeout);
+
+    const mcpFormErr = h('div', 'mcp-form-err');
+    const mcpFormBtns = h('div', 'mcp-form-btns');
+    const mcpSaveBtn = h('button', 'mcp-btn primary', 'Save server');
+    mcpSaveBtn.type = 'submit';
+    const mcpCancelBtn = h('button', 'mcp-btn', 'Cancel');
+    mcpCancelBtn.type = 'button';
+    mcpCancelBtn.addEventListener('click', () => { mcpAdding = false; mcpFormErr.textContent = ''; renderMcp(); });
+    mcpFormBtns.append(mcpSaveBtn, mcpCancelBtn);
+    mcpForm.append(mcpFormTitle, mcpFormGrid, mcpFormErr, mcpFormBtns);
+    mcpForm.addEventListener('submit', ev => {
+      ev.preventDefault();
+      const name = mcpNameIn.value.trim();
+      const scope = mcpScopeSel.value;
+      const transport = mcpTypeSel.value;
+      const payload = { action: 'add', name, scope, transport };
+      if (transport === 'http') payload.url = mcpUrlIn.value.trim();
+      else {
+        payload.command = mcpCmdIn.value.trim();
+        payload.args = parseShellArgs(mcpArgsIn.value.trim());
+      }
+      const tVal = Number(mcpTimeoutIn.value.trim());
+      if (mcpTimeoutIn.value.trim() && Number.isFinite(tVal) && tVal !== 0) payload.timeoutSeconds = Math.trunc(tVal);
+      mutateMcp(payload, () => {
+        mcpAdding = false;
+        mcpNameIn.value = '';
+        mcpUrlIn.value = '';
+        mcpCmdIn.value = '';
+        mcpArgsIn.value = '';
+        mcpTimeoutIn.value = '';
+        mcpFormErr.textContent = '';
+      }, err => { mcpFormErr.textContent = err; });
+    });
+
+    const mcpListEl = h('div', 'mcp-list');
+    const mcpOrphansEl = h('div', 'mcp-orphans');
+    mcpInner.append(mcpBanner, mcpErrorBar, mcpForm, mcpListEl, mcpOrphansEl);
+    mcpBody.appendChild(mcpInner);
+    mcpEl.append(mcpHead, mcpBody);
+    el.appendChild(mcpEl);
+
+    function openMcp() {
+      if (!canMcp()) return;
+      if (boardOpen) closeBoard(false);
+      if (!mcpOpen) {
+        mcpOpen = true;
+        mcpEl.hidden = false;
+        el.classList.add('board-open');
+      }
+      mcpConfirmRemove = '';
+      renderMcp();
+      if (!opts.touch) mcpEl.focus({ preventScroll: true });
+      loadMcp(true);
+    }
+
+    function closeMcp(restoreFocus) {
+      if (!mcpOpen) return;
+      mcpOpen = false;
+      mcpEl.hidden = true;
+      mcpAdding = false;
+      mcpConfirmRemove = '';
+      if (!boardOpen) el.classList.remove('board-open');
+      if (mcpAbort) { try { mcpAbort.abort(); } catch { } mcpAbort = null; }
+      if (restoreFocus && !opts.touch && !input.disabled) input.focus({ preventScroll: true });
+    }
+
+    function onMcpVisibility() {
+      if (!document.hidden && mcpOpen && !away()) loadMcp(true);
+    }
+    document.addEventListener('visibilitychange', onMcpVisibility);
+
+    async function loadMcp(probe = true) {
+      if (!opts.mcpUrl || disposed) return null;
+      if (mcpAbort) { try { mcpAbort.abort(); } catch { } }
+      const ac = new AbortController();
+      mcpAbort = ac;
+      mcpLoading = true;
+      mcpError = '';
+      renderMcp();
+      try {
+        const res = await fetch(opts.mcpUrl(probe), { cache: 'no-store', signal: ac.signal });
+        if (ac.signal.aborted) return null;
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          mcpError = data.error || `Could not read MCP servers (HTTP ${res.status}).`;
+          return null;
+        }
+        mcpSnap = data;
+        if (mcpAuthLaunched) {
+          const hit = (data.servers || []).find(s => s.name === mcpAuthLaunched);
+          if (hit && !hit.needsAuth && hit.hasOAuthToken) mcpDirty = true;
+        }
+        return data;
+      } catch (err) {
+        if (!ac.signal.aborted) mcpError = `Could not reach MCP service: ${err && err.message || 'network error'}`;
+        return null;
+      } finally {
+        if (mcpAbort === ac) { mcpAbort = null; mcpLoading = false; renderMcp(); }
+      }
+    }
+
+    async function mutateMcp(payload, onOk, onErr) {
+      if (!opts.mcpUrl || mcpBusy) return false;
+      mcpBusy = true;
+      mcpError = '';
+      renderMcp();
+      try {
+        const res = await fetch(opts.mcpUrl(true), {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify(payload),
+          cache: 'no-store',
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          const msg = data.error || `MCP update failed (HTTP ${res.status}).`;
+          if (onErr) onErr(msg); else mcpError = msg;
+          return false;
+        }
+        mcpSnap = data;
+        mcpDirty = true;
+        mcpConfirmRemove = '';
+        if (onOk) onOk(data);
+        return true;
+      } catch (err) {
+        const msg = `Could not update MCP config: ${err && err.message || 'network error'}`;
+        if (onErr) onErr(msg); else mcpError = msg;
+        return false;
+      } finally {
+        mcpBusy = false;
+        renderMcp();
+      }
+    }
+
+    function triggerMcpReconnect() {
+      if (!opts.canReconnectHost) return;
+      if (model.state === 'busy' || model.state === 'waiting') {
+        mcpError = 'Finish or stop the current turn before reconnecting this session.';
+        renderMcp();
+        return;
+      }
+      mcpDirty = false;
+      mcpAuthLaunched = '';
+      mcpError = '';
+      renderMcp();
+      post({ type: 'restartHost', id });
+      closeMcp(false);
+    }
+
+    async function runMcpCommand(req) {
+      if (req.action === 'open') { openMcp(); return; }
+      if (req.action === 'list') {
+        const data = await loadMcp(true);
+        if (!data) {
+          model.add({ kind: 'note', tone: 'error', text: mcpError || 'Could not list Antigravity MCP servers.' });
+        } else {
+          const needs = (data.servers || []).filter(s => s.needsAuth).map(s => s.name);
+          const suffix = needs.length ? ` Needs OAuth sign-in: ${needs.join(', ')}.` : '';
+          model.add({ kind: 'note', tone: 'plain', text: mcpSummaryNote(data) + suffix });
+        }
+        schedule();
+        return;
+      }
+      const ok = await mutateMcp(req, () => {
+        const verb = req.action === 'add' ? `Saved MCP server "${req.name}"`
+          : req.action === 'remove' ? `Removed MCP server "${req.name}"`
+          : req.disabled ? `Disabled MCP server "${req.name}"` : `Enabled MCP server "${req.name}"`;
+        const hint = opts.canReconnectHost ? 'Run /mcp and click Reconnect (or restart the tab) to apply.' : 'Restart this session on desktop to apply.';
+        model.add({ kind: 'note', tone: 'plain', text: `${verb}. ${hint}` });
+        schedule();
+      }, err => {
+        model.add({ kind: 'note', tone: 'error', text: err });
+        schedule();
+      });
+      if (!ok && mcpError) {
+        model.add({ kind: 'note', tone: 'error', text: mcpError });
+        schedule();
+      }
+    }
+
+    function syncMcpTurnState() {
+      const busyTurn = model.state === 'busy' || model.state === 'waiting';
+      mcpReconnectBtn.hidden = !opts.canReconnectHost;
+      mcpReconnectBtn.disabled = mcpBusy || busyTurn;
+      mcpReconnectBtn.classList.toggle('primary', mcpDirty && !busyTurn);
+      mcpReconnectBtn.title = busyTurn
+        ? 'Finish or stop the current turn before reconnecting'
+        : 'Restart this Antigravity session to reload MCP configs and OAuth tokens';
+      const bannerBtn = mcpBanner.querySelector('button.mcp-btn');
+      if (bannerBtn) bannerBtn.disabled = mcpBusy || busyTurn;
+    }
+
+    function renderMcp() {
+      if (!mcpOpen) return;
+      const servers = (mcpSnap && Array.isArray(mcpSnap.servers)) ? mcpSnap.servers : [];
+      const enabledCount = servers.filter(s => !s.disabled && !s.shadowed).length;
+      const needsAuthCount = servers.filter(s => s.needsAuth).length;
+
+      mcpStatePill.dataset.mode = mcpLoading || mcpBusy ? 'watching' : mcpError ? 'offline' : 'live';
+      mcpStateText.textContent = mcpBusy ? 'Saving…'
+        : mcpLoading ? 'Checking…'
+        : mcpSnap ? `${enabledCount} enabled` + (needsAuthCount ? ` · ${needsAuthCount} needs auth` : '')
+        : 'Ready';
+
+      mcpRefreshBtn.disabled = mcpLoading || mcpBusy;
+      mcpAddBtn.textContent = mcpAdding ? 'Cancel add' : '+ Add';
+      mcpAddBtn.disabled = mcpBusy;
+      const busyTurn = model.state === 'busy' || model.state === 'waiting';
+      syncMcpTurnState();
+
+      mcpMeta.textContent = '';
+      if (mcpSnap) {
+        const addLink = (label, filePath, exists) => {
+          if (!filePath) return;
+          if (!opts.touch) {
+            const btn = h('button', 'mcp-link', label);
+            btn.type = 'button';
+            btn.title = filePath;
+            btn.addEventListener('click', () => post({ type: 'open', uri: filePath }));
+            mcpMeta.appendChild(btn);
+          } else {
+            mcpMeta.appendChild(h('span', 'mcp-path', `${label}: ${filePath}${exists ? '' : ' (not created yet)'}`));
+          }
+        };
+        addLink('Global config', mcpSnap.globalConfigPath, mcpSnap.hasGlobalConfig);
+        if (mcpSnap.workspaceConfigPath) addLink(mcpSnap.hasWorkspaceConfig ? 'Workspace config' : 'Workspace (.agents)', mcpSnap.workspaceConfigPath, mcpSnap.hasWorkspaceConfig);
+        optWs.disabled = !mcpSnap.workspaceConfigPath;
+        if (optWs.disabled && mcpScopeSel.value === 'workspace') mcpScopeSel.value = 'global';
+      }
+
+      mcpBanner.textContent = '';
+      if (mcpAuthLaunched || mcpDirty) {
+        mcpBanner.hidden = false;
+        const msg = mcpAuthLaunched
+          ? `Opened AGY CLI /mcp${mcpAuthLaunched !== '*' ? ` for ${mcpAuthLaunched}` : ''} in a new tab. After completing sign-in, click Refresh and Reconnect to load the token here.`
+          : opts.canReconnectHost
+            ? 'MCP configuration changed. Reconnect this session so Antigravity picks up the updated servers.'
+            : 'MCP configuration changed. Restart this session from the desktop app to reload MCP servers.';
+        mcpBanner.appendChild(h('span', 'mcp-banner-text', msg));
+        if (opts.canReconnectHost) {
+          const rec = h('button', 'mcp-btn primary', 'Reconnect now');
+          rec.type = 'button';
+          rec.disabled = mcpBusy || busyTurn;
+          rec.addEventListener('click', () => triggerMcpReconnect());
+          mcpBanner.appendChild(rec);
+        }
+      } else {
+        mcpBanner.hidden = true;
+      }
+
+      mcpErrorBar.textContent = '';
+      if (mcpError) {
+        mcpErrorBar.hidden = false;
+        mcpErrorBar.appendChild(h('span', 'mcp-error-text', mcpError));
+        const dis = h('button', 'mcp-btn', 'Dismiss');
+        dis.type = 'button';
+        dis.addEventListener('click', () => { mcpError = ''; renderMcp(); });
+        mcpErrorBar.appendChild(dis);
+      } else {
+        mcpErrorBar.hidden = true;
+      }
+
+      mcpForm.hidden = !mcpAdding;
+      mcpSaveBtn.disabled = mcpBusy;
+
+      mcpListEl.textContent = '';
+      if (!mcpSnap && mcpLoading) {
+        mcpListEl.appendChild(h('div', 'sb-empty', 'Loading Antigravity MCP servers…'));
+      } else if (!servers.length) {
+        const empty = h('div', 'sb-empty');
+        empty.append(
+          h('div', 'sb-empty-title', 'No MCP servers configured'),
+          h('div', 'sb-empty-body', 'Add a Streamable HTTP or local stdio MCP server to expose external tools to Antigravity.'),
+        );
+        const addNow = h('button', 'mcp-btn primary', '+ Add MCP server');
+        addNow.type = 'button';
+        addNow.addEventListener('click', () => { mcpAdding = true; renderMcp(); mcpNameIn.focus({ preventScroll: true }); });
+        empty.appendChild(addNow);
+        mcpListEl.appendChild(empty);
+      } else {
+        for (const srv of servers) {
+          const info = mcpStatusInfo(srv);
+          const cardKey = `${srv.scope}:${srv.name}`;
+          const card = h('article', 'mcp-card');
+          card.dataset.tone = info.tone;
+
+          const top = h('div', 'mcp-card-top');
+          const ident = h('div', 'mcp-ident');
+          ident.append(
+            h('span', 'mcp-dot'),
+            h('span', 'mcp-name', srv.name),
+            h('span', 'sb-pill', srv.scope === 'plugin' && srv.plugin ? `Plugin: ${srv.plugin}` : srv.scope),
+            h('span', 'sb-pill', srv.transport.toUpperCase()),
+            h('span', 'mcp-status-badge', info.label),
+          );
+
+          const actions = h('div', 'mcp-actions');
+          const canOAuth = srv.transport === 'http' && !srv.disabled && !srv.shadowed && !srv.hasHeaders && !srv.authProviderType;
+          if (canOAuth && opts.canMcpAuthCli) {
+            const authBtn = h('button', 'mcp-btn' + (srv.needsAuth ? ' primary' : ''), srv.hasOAuthToken ? 'Re-authenticate…' : 'Authenticate in AGY CLI…');
+            authBtn.type = 'button';
+            authBtn.title = 'Open an AGY CLI terminal at /mcp to run OAuth sign-in';
+            authBtn.addEventListener('click', () => {
+              mcpAuthLaunched = srv.name || '*';
+              post({ type: 'mcpAuth', id, server: srv.name });
+              renderMcp();
+            });
+            actions.appendChild(authBtn);
+          }
+          if (srv.editable) {
+            const tog = h('button', 'mcp-btn', srv.disabled ? 'Enable' : 'Disable');
+            tog.type = 'button';
+            tog.disabled = mcpBusy;
+            tog.addEventListener('click', () => mutateMcp({ action: 'toggle', name: srv.name, scope: srv.scope, disabled: !srv.disabled }));
+            actions.appendChild(tog);
+
+            const confirming = mcpConfirmRemove === cardKey;
+            const rem = h('button', 'mcp-btn' + (confirming ? ' danger' : ''), confirming ? 'Confirm remove' : 'Remove');
+            rem.type = 'button';
+            rem.disabled = mcpBusy;
+            rem.addEventListener('click', () => {
+              if (!confirming) { mcpConfirmRemove = cardKey; renderMcp(); return; }
+              mutateMcp({ action: 'remove', name: srv.name, scope: srv.scope });
+            });
+            actions.appendChild(rem);
+          }
+          top.append(ident, actions);
+          card.appendChild(top);
+
+          if (srv.target) card.appendChild(h('div', 'mcp-target', srv.target));
+
+          const detailParts = [];
+          if (srv.statusDetail) detailParts.push(srv.statusDetail);
+          if (srv.timeoutSeconds) detailParts.push(`timeout ${srv.timeoutSeconds}s`);
+          if (srv.headerKeys && srv.headerKeys.length) detailParts.push(`headers: ${srv.headerKeys.join(', ')}`);
+          if (srv.envKeys && srv.envKeys.length) detailParts.push(`env: ${srv.envKeys.join(', ')}`);
+          if (srv.hasManualOAuth) detailParts.push('custom OAuth client');
+          if (detailParts.length) card.appendChild(h('div', 'mcp-detail', detailParts.join(' · ')));
+
+          if (srv.needsAuth && !opts.canMcpAuthCli) {
+            card.appendChild(h('div', 'mcp-auth-hint', 'OAuth sign-in runs in AGY CLI (/mcp) on desktop.'));
+          }
+
+          const tools = Array.isArray(srv.tools) ? srv.tools : [];
+          if (tools.length) {
+            const det = h('details', 'mcp-tools');
+            if (openedMcpTools.has(cardKey)) det.open = true;
+            det.addEventListener('toggle', () => { if (det.open) openedMcpTools.add(cardKey); else openedMcpTools.delete(cardKey); });
+            const activeTools = tools.filter(t => !t.disabled).length;
+            const eagerTools = tools.filter(t => t.eager && !t.disabled).length;
+            const sum = h('summary', 'mcp-tools-sum');
+            sum.appendChild(h('span', 'mcp-tools-label', `Tools (${activeTools}/${tools.length} cached${eagerTools ? `, ${eagerTools} eager` : ''})`));
+            const cachedMs = srv.toolsCachedAt ? Date.parse(srv.toolsCachedAt) : NaN;
+            if (Number.isFinite(cachedMs)) sum.appendChild(h('span', 'mcp-tools-time', 'cached ' + ago(cachedMs, Date.now())));
+            const tBody = h('div', 'mcp-tools-body');
+
+            const listWrap = h('div', 'mcp-tool-list');
+            const renderToolRows = query => {
+              const q = String(query || '').trim().toLowerCase();
+              const filtered = q ? tools.filter(t => (t.name + ' ' + (t.summary || '')).toLowerCase().includes(q)) : tools;
+              listWrap.textContent = '';
+              if (!filtered.length) { listWrap.appendChild(h('div', 'sb-note', 'No tools match that filter.')); return; }
+              for (const t of filtered) {
+                const row = h('div', 'mcp-tool-row' + (t.disabled ? ' disabled' : ''));
+                const infoBox = h('div', 'mcp-tool-info');
+                infoBox.appendChild(h('span', 'mcp-tool-name', t.name));
+                if (t.summary) infoBox.appendChild(h('span', 'mcp-tool-desc', t.summary));
+                row.appendChild(infoBox);
+                if (srv.editable) {
+                  const chips = h('div', 'mcp-tool-chips');
+                  const eagerBtn = h('button', 'mcp-chip' + (t.eager ? ' on' : ''), t.eager ? 'Eager' : 'Lazy');
+                  eagerBtn.type = 'button';
+                  eagerBtn.disabled = mcpBusy || t.disabled;
+                  eagerBtn.title = t.eager ? 'Preloaded in every turn (click for lazy)' : 'Loaded on demand (click for eager)';
+                  eagerBtn.addEventListener('click', () => mutateMcp({ action: 'toggleEager', name: srv.name, scope: srv.scope, tool: t.name, eager: !t.eager }));
+                  const enBtn = h('button', 'mcp-chip' + (t.disabled ? '' : ' on'), t.disabled ? 'Off' : 'On');
+                  enBtn.type = 'button';
+                  enBtn.disabled = mcpBusy;
+                  enBtn.title = t.disabled ? 'Enable this tool' : 'Disable this tool';
+                  enBtn.addEventListener('click', () => mutateMcp({ action: 'toggleTool', name: srv.name, scope: srv.scope, tool: t.name, enabled: t.disabled }));
+                  chips.append(eagerBtn, enBtn);
+                  row.appendChild(chips);
+                }
+                listWrap.appendChild(row);
+              }
+            };
+
+            if (tools.length > 8) {
+              const filterIn = document.createElement('input');
+              filterIn.type = 'search';
+              filterIn.className = 'sb-search mcp-tool-filter';
+              filterIn.placeholder = `Filter ${tools.length} tools…`;
+              filterIn.value = mcpToolFilters.get(cardKey) || '';
+              filterIn.addEventListener('input', () => {
+                mcpToolFilters.set(cardKey, filterIn.value);
+                renderToolRows(filterIn.value);
+              });
+              tBody.appendChild(filterIn);
+            }
+            renderToolRows(mcpToolFilters.get(cardKey) || '');
+            tBody.appendChild(listWrap);
+            det.append(sum, tBody);
+            card.appendChild(det);
+          }
+
+          mcpListEl.appendChild(card);
+        }
+      }
+
+      const orphans = (mcpSnap && Array.isArray(mcpSnap.orphanedCaches)) ? mcpSnap.orphanedCaches : [];
+      mcpOrphansEl.hidden = orphans.length === 0;
+      mcpOrphansEl.textContent = orphans.length ? `Cached tool schemas from unconfigured servers: ${orphans.join(', ')}` : '';
+    }
+
     // ---- the socket ----
 
     function connect() {
@@ -3525,10 +4169,13 @@
 
     return {
       model,
-      focus() { retime(false); if (boardOpen) { boardEl.focus({ preventScroll: true }); pollBoardNow(); } else input.focus(); },
+      focus() { retime(false); if (mcpOpen) { mcpEl.focus({ preventScroll: true }); loadMcp(true); } else if (boardOpen) { boardEl.focus({ preventScroll: true }); pollBoardNow(); } else input.focus(); },
       openBoard,
       closeBoard: () => closeBoard(true),
       get boardOpen() { return boardOpen; },
+      openMcp,
+      closeMcp: () => closeMcp(true),
+      get mcpOpen() { return mcpOpen; },
       // Type and send in one step, for a shell around the page that has its own way of taking words.
       send(text) { setBox(String(text || '')); grow(); return submit(); },
       get state() { return el.dataset.state; },
@@ -3556,6 +4203,8 @@
         disposed = true;
         stopBoardPoll();
         document.removeEventListener('visibilitychange', onBoardVisibility);
+        document.removeEventListener('visibilitychange', onMcpVisibility);
+        if (mcpAbort) { try { mcpAbort.abort(); } catch { } mcpAbort = null; }
         if (frame) cancelAnimationFrame(frame);
         if (later) clearTimeout(later);
         if (shownAgain) shownAgain.disconnect();

@@ -68,6 +68,9 @@ internal partial class DeckPane : UserControl
     /// <summary>The tab's menu asked for a restart; the window owns the resume logic.</summary>
     public event Action<DeckTab>? RestartRequested;
 
+    /// <summary>An Antigravity chat's /mcp overlay asked to open the AGY CLI terminal for OAuth sign-in.</summary>
+    public event Action<DeckTab, string>? McpAuthRequested;
+
     /// <summary>A column's "+" asked for a new session there: "claude", "codex" or "shell". The column is focused first.</summary>
     public event Action<string>? NewSessionRequested;
 
@@ -123,6 +126,7 @@ internal partial class DeckPane : UserControl
         InitializeComponent();
         DataContext = this;
         _browser = new DeckBrowser(_dark) { Margin = new Thickness(3, 0, 6, 6) };
+        _browser.HostLookup = id => FindByHost(id)?.View.Host;
         _browser.Message += Route;
         _browser.Ready += ReopenAll;
         _browser.PageMessage += (type, root) => RoutePage(type, root);
@@ -168,6 +172,17 @@ internal partial class DeckPane : UserControl
         {
             var g = GroupOf(tab);
             if (g != null && Groups.IndexOf(g) != _model.Focused) { _model.Focused = Groups.IndexOf(g); Mark(); LayoutChanged?.Invoke(); }
+            return;
+        }
+        if (type == "restartHost")
+        {
+            RestartRequested?.Invoke(tab);
+            return;
+        }
+        if (type == "mcpAuth")
+        {
+            string server = root.TryGetProperty("server", out var sv) && sv.ValueKind == JsonValueKind.String ? sv.GetString() ?? "" : "";
+            McpAuthRequested?.Invoke(tab, server);
             return;
         }
         tab.View.OnMessage(type, root);
