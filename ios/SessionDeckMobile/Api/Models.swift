@@ -49,7 +49,7 @@ struct CatalogEntry: Codable, Identifiable, Hashable {
         case "Agy": return "◈"
         case "OpenCode": return "◇"
         case "Shell": return ">"
-        default: return "✳"
+        default: return "✳\u{FE0E}"
         }
     }
 }
@@ -68,9 +68,40 @@ struct EventsFrame: Codable {
     let machine: MachineLoad?
 }
 
-/// A page of the deck's own machine that the gateway lets this phone read; absent when the deck names none, and on older gateways.
-struct PhonePageInfo: Codable, Equatable {
+/// A dashboard the gateway lists for this phone: a loopback page relayed through the gateway (`url == nil`),
+/// or a direct HTTPS dashboard (`url != nil`, e.g. Fleet) opened in the sheet with persistent cookies.
+struct PhonePageInfo: Codable, Equatable, Identifiable {
+    let slug: String?
     let name: String
+    let icon: String?
+    let url: String?
+
+    enum CodingKeys: String, CodingKey {
+        case slug = "id"
+        case name
+        case icon
+        case url
+    }
+
+    init(slug: String? = nil, name: String, icon: String? = nil, url: String? = nil) {
+        self.slug = slug
+        self.name = name
+        self.icon = icon
+        self.url = url
+    }
+
+    var id: String { slug ?? name }
+
+    var effectiveIcon: String {
+        if let icon, !icon.isEmpty { return icon }
+        return directURL != nil ? "server.rack" : "chart.bar"
+    }
+
+    /// Valid remote HTTPS URL when the page loads directly; nil for gateway-relayed loopback pages.
+    var directURL: URL? {
+        guard let url, let parsed = URL(string: url), parsed.scheme?.lowercased() == "https", parsed.host != nil else { return nil }
+        return parsed
+    }
 }
 
 struct Meta: Codable {
@@ -78,8 +109,15 @@ struct Meta: Codable {
     let providers: [String]
     let machine: MachineLoad?
     let page: PhonePageInfo?
+    let pages: [PhonePageInfo]?
     /// Where the gateway can be reached on its own network, e.g. `http://192.168.1.5:7420`; absent on older gateways.
     let lan: String?
+
+    var allPages: [PhonePageInfo] {
+        if let pages, !pages.isEmpty { return pages }
+        if let page { return [page] }
+        return []
+    }
 }
 
 struct StartResponse: Codable {

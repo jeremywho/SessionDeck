@@ -1,19 +1,27 @@
 import SwiftUI
 import WebKit
+import UIKit
 
-/// The one page of the deck's machine that the gateway lets a phone read (a dashboard that listens
-/// only there), shown as it is and put away with Done or a swipe down.
+/// A dashboard sheet opened from the session list: either a loopback page of the deck's machine
+/// relayed read-only through the gateway (`page.directURL == nil`), or a direct HTTPS dashboard
+/// (`page.directURL != nil`, e.g. Fleet) with persistent cookies and full interactivity.
 struct PageSheet: View {
     @EnvironmentObject var gateway: GatewayStore
     @Environment(\.dismiss) private var dismiss
     let page: PhonePageInfo
     @State private var reloads = 0
+    @State private var backTrigger = 0
+    @State private var canGoBack = false
 
     var body: some View {
         NavigationStack {
             Group {
-                if let pairing = gateway.pairing {
-                    PageWebView(pairing: pairing, reloads: reloads).ignoresSafeArea(.container, edges: .bottom)
+                if let directURL = page.directURL {
+                    DirectPageWebView(url: directURL, reloads: reloads, backTrigger: backTrigger, canGoBack: $canGoBack)
+                        .ignoresSafeArea(.container, edges: .bottom)
+                } else if let pairing = gateway.pairing {
+                    PageWebView(pairing: pairing, pageId: page.slug, reloads: reloads)
+                        .ignoresSafeArea(.container, edges: .bottom)
                 } else {
                     Text("Not connected to the deck.").foregroundStyle(.secondary)
                 }
@@ -21,7 +29,10 @@ struct PageSheet: View {
             .navigationTitle(page.name)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
+                ToolbarItemGroup(placement: .topBarLeading) {
+                    if canGoBack {
+                        Button { backTrigger += 1 } label: { Image(systemName: "chevron.left") }.accessibilityLabel("Back")
+                    }
                     Button { reloads += 1 } label: { Image(systemName: "arrow.clockwise") }.accessibilityLabel("Reload")
                 }
                 ToolbarItem(placement: .topBarTrailing) { Button("Done") { dismiss() } }
@@ -30,25 +41,27 @@ struct PageSheet: View {
     }
 }
 
-/// Answers everything the page asks for by asking the gateway: `sdpage://page/x` is `GET /page/x`
-/// there, with this phone's credential. The page was written for a browser on the deck's machine and
-/// fetches from the root of its own server (`/api/…`), which a scheme of our own lets it go on
-/// doing: its origin is this handler, wherever the phone is. Only reads are passed on. Whatever the
-/// page would change is answered 405 here, and the gateway refuses it too.
+/// Answers everything a loopback page asks for by asking the gateway: `sdpage://page/x` is
+/// `GET /page/x` (or `GET /pages/<id>/x`) there, with this phone's credential. Only reads are passed on.
 @MainActor
 final class PageLoader: NSObject, WKURLSchemeHandler {
     static let scheme = "sdpage"
     static let home = URL(string: "sdpage://page/")!
 
     var pairing: Pairing
+    let pageId: String?
     private var running: [ObjectIdentifier: Task<Void, Never>] = [:]
 
-    init(pairing: Pairing) { self.pairing = pairing }
+    init(pairing: Pairing, pageId: String? = nil) {
+        self.pairing = pairing
+        self.pageId = pageId
+    }
 
     /// The gateway's address for something the page asks for.
-    nonisolated static func request(for url: URL, via pairing: Pairing) -> URLRequest {
+    nonisolated static func request(for url: URL, via pairing: Pairing, pageId: String? = nil) -> URLRequest {
+        let prefix = pageId.map { "/pages/\($0)" } ?? "/page"
         let path = (url.path.isEmpty ? "/" : url.path).addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? "/"
-        var request = URLRequest(url: URL(string: pairing.baseURL.absoluteString + "/page" + path) ?? pairing.baseURL.appendingPathComponent("page"))
+        var request = URLRequest(url: URL(string: pairing.baseURL.absoluteString + prefix + path) ?? pairing.baseURL.appendingPathComponent("page"))
         request.setValue("Bearer \(pairing.token)", forHTTPHeaderField: "Authorization")
         request.timeoutInterval = 20
         return request
@@ -66,7 +79,7 @@ final class PageLoader: NSObject, WKURLSchemeHandler {
             answer(task, url, 405, "text/plain; charset=utf-8", Data("This page is read-only here.".utf8))
             return
         }
-        let request = Self.request(for: url, via: pairing)
+        let request = Self.request(for: url, via: pairing, pageId: pageId)
         let id = ObjectIdentifier(task)
         let document = url.path.isEmpty || url.path == "/"
         running[id] = Task { [weak self] in
@@ -104,6 +117,7 @@ final class PageLoader: NSObject, WKURLSchemeHandler {
 
 struct PageWebView: UIViewRepresentable {
     let pairing: Pairing
+    let pageId: String?
     let reloads: Int
 
     final class Coordinator {
@@ -114,7 +128,7 @@ struct PageWebView: UIViewRepresentable {
     func makeCoordinator() -> Coordinator { Coordinator() }
 
     func makeUIView(context: Context) -> WKWebView {
-        let loader = PageLoader(pairing: pairing)
+        let loader = PageLoader(pairing: pairing, pageId: pageId)
         context.coordinator.loader = loader
         context.coordinator.reloads = reloads
         let config = WKWebViewConfiguration()
@@ -136,5 +150,92 @@ struct PageWebView: UIViewRepresentable {
         guard moved || context.coordinator.reloads != reloads else { return }
         context.coordinator.reloads = reloads
         uiView.load(URLRequest(url: PageLoader.home))
+    }
+}
+
+/// Interactive HTTPS dashboard opened directly with persistent cookies (e.g. Fleet at https://fleet.0a.gg).
+struct DirectPageWebView: UIViewRepresentable {
+    let url: URL
+    let reloads: Int
+    let backTrigger: Int
+    @Binding var canGoBack: Bool
+
+    @MainActor
+    final class Coordinator: NSObject, WKNavigationDelegate {
+        let allowedHost: String
+        let startURL: URL
+        var reloads = 0
+        var backTrigger = 0
+        var setCanGoBack: (Bool) -> Void
+
+        init(url: URL, setCanGoBack: @escaping (Bool) -> Void) {
+            self.allowedHost = (url.host ?? "").lowercased()
+            self.startURL = url
+            self.setCanGoBack = setCanGoBack
+        }
+
+        func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction, decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+            guard let target = navigationAction.request.url else { decisionHandler(.cancel); return }
+            let scheme = target.scheme?.lowercased() ?? ""
+            if scheme == "about" { decisionHandler(.allow); return }
+            if scheme == "https", target.host?.lowercased() == allowedHost { decisionHandler(.allow); return }
+            if navigationAction.navigationType == .linkActivated, scheme == "https" || scheme == "http" {
+                UIApplication.shared.open(target)
+            }
+            decisionHandler(.cancel)
+        }
+
+        func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+            setCanGoBack(webView.canGoBack)
+        }
+
+        func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+            setCanGoBack(webView.canGoBack)
+        }
+
+        func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+            let ns = error as NSError
+            guard ns.domain != NSURLErrorDomain || ns.code != NSURLErrorCancelled else { return }
+            let html = String(decoding: PageLoader.message("Could not load \(allowedHost): \(error.localizedDescription)"), as: UTF8.self)
+            webView.loadHTMLString(html, baseURL: nil)
+            setCanGoBack(webView.canGoBack)
+        }
+    }
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(url: url) { value in
+            if canGoBack != value { canGoBack = value }
+        }
+    }
+
+    func makeUIView(context: Context) -> WKWebView {
+        context.coordinator.reloads = reloads
+        context.coordinator.backTrigger = backTrigger
+        let config = WKWebViewConfiguration()
+        config.websiteDataStore = .default()
+        let view = WKWebView(frame: .zero, configuration: config)
+        view.navigationDelegate = context.coordinator
+        view.allowsBackForwardNavigationGestures = true
+        view.isOpaque = false
+        view.backgroundColor = UIColor(red: 0x12 / 255.0, green: 0x12 / 255.0, blue: 0x11 / 255.0, alpha: 1)
+        view.scrollView.backgroundColor = view.backgroundColor
+        view.accessibilityIdentifier = "deck-page"
+        view.load(URLRequest(url: url))
+        return view
+    }
+
+    func updateUIView(_ uiView: WKWebView, context: Context) {
+        if context.coordinator.backTrigger != backTrigger {
+            context.coordinator.backTrigger = backTrigger
+            if uiView.canGoBack { uiView.goBack() }
+        }
+        if context.coordinator.reloads != reloads {
+            context.coordinator.reloads = reloads
+            if let current = uiView.url, current.scheme?.lowercased() == "https" {
+                uiView.reload()
+            } else {
+                uiView.load(URLRequest(url: url))
+            }
+        }
     }
 }

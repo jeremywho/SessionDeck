@@ -87,7 +87,7 @@ final class ModelsTests: XCTestCase {
         XCTAssertEqual(first.id, "h1")
         XCTAssertEqual(first.state, "Completed")
         XCTAssertEqual(first.stateSince.timeIntervalSince1970, 1_793_300_000, accuracy: 0.001)
-        XCTAssertEqual(first.providerGlyph, "✳")
+        XCTAssertEqual(first.providerGlyph, "✳\u{FE0E}")
         XCTAssertTrue(first.mobileReady)
         XCTAssertEqual(frame.sessions[1].providerGlyph, ">")
         XCTAssertFalse(frame.sessions[1].mobileReady)
@@ -126,16 +126,35 @@ final class ModelsTests: XCTestCase {
     func testTheDecksPageIsOptionalInWhatTheGatewaySaysOfItself() throws {
         let named = try JSONDecoder().decode(Meta.self, from: Data(#"{"folders":[],"providers":["Claude"],"machine":null,"lan":null,"page":{"name":"Usage"}}"#.utf8))
         XCTAssertEqual(named.page, PhonePageInfo(name: "Usage"))
+        XCTAssertEqual(named.allPages, [PhonePageInfo(name: "Usage")])
+        XCTAssertNil(named.page?.directURL)
+        XCTAssertEqual(named.page?.effectiveIcon, "chart.bar")
+
+        let multi = try JSONDecoder().decode(Meta.self, from: Data(#"{"folders":[],"providers":[],"page":{"name":"LLM usage"},"pages":[{"id":"usage","name":"LLM usage","icon":"chart.bar","url":null},{"id":"fleet","name":"Fleet","icon":"server.rack","url":"https://fleet.0a.gg/"}]}"#.utf8))
+        XCTAssertEqual(multi.allPages.count, 2)
+        XCTAssertEqual(multi.allPages[0].id, "usage")
+        XCTAssertNil(multi.allPages[0].directURL)
+        XCTAssertEqual(multi.allPages[1].id, "fleet")
+        XCTAssertEqual(multi.allPages[1].effectiveIcon, "server.rack")
+        XCTAssertEqual(multi.allPages[1].directURL?.absoluteString, "https://fleet.0a.gg/")
+        // Plain HTTP is never accepted as a direct page URL.
+        XCTAssertNil(PhonePageInfo(slug: "bad", name: "Bad", url: "http://fleet.0a.gg/").directURL)
+
         // None named, and a gateway from before there was such a thing.
         XCTAssertNil(try JSONDecoder().decode(Meta.self, from: Data(#"{"folders":[],"providers":[],"page":null}"#.utf8)).page)
-        XCTAssertNil(try JSONDecoder().decode(Meta.self, from: Data(#"{"folders":[],"providers":[]}"#.utf8)).page)
+        XCTAssertEmptyOrNilPages(try JSONDecoder().decode(Meta.self, from: Data(#"{"folders":[],"providers":[]}"#.utf8)))
+    }
+
+    private func XCTAssertEmptyOrNilPages(_ meta: Meta) {
+        XCTAssertNil(meta.page)
+        XCTAssertTrue(meta.allPages.isEmpty)
     }
 
     func testWhatThePageAsksForIsAskedOfTheGatewayUnderItsPagePathWithThisPhonesCredential() throws {
         let home = Pairing(host: "192.168.1.5", port: 7420, token: "T0KEN", deviceId: "d1")
         let away = Pairing(host: "deck.example.com", port: 443, token: "KEY", deviceId: "relay", scheme: "https")
-        func asked(_ url: String, _ pairing: Pairing) -> (String, String?) {
-            let request = PageLoader.request(for: URL(string: url)!, via: pairing)
+        func asked(_ url: String, _ pairing: Pairing, pageId: String? = nil) -> (String, String?) {
+            let request = PageLoader.request(for: URL(string: url)!, via: pairing, pageId: pageId)
             return (request.url!.absoluteString, request.value(forHTTPHeaderField: "Authorization"))
         }
         XCTAssertEqual(asked("sdpage://page/", home).0, "http://192.168.1.5:7420/page/")
@@ -143,6 +162,8 @@ final class ModelsTests: XCTestCase {
         XCTAssertEqual(asked("sdpage://page/api/usage", home).0, "http://192.168.1.5:7420/page/api/usage")
         XCTAssertEqual(asked("sdpage://page/api/usage?x=1", home).0, "http://192.168.1.5:7420/page/api/usage")
         XCTAssertEqual(asked("sdpage://page/api/usage", away).0, "https://deck.example.com:443/page/api/usage")
+        XCTAssertEqual(asked("sdpage://page/api/usage", home, pageId: "usage").0, "http://192.168.1.5:7420/pages/usage/api/usage")
+        XCTAssertEqual(asked("sdpage://page/", home, pageId: "usage").0, "http://192.168.1.5:7420/pages/usage/")
         XCTAssertEqual(asked("sdpage://page/a%20b", home).0, "http://192.168.1.5:7420/page/a%20b")
         XCTAssertEqual(asked("sdpage://page/", home).1, "Bearer T0KEN")
         XCTAssertEqual(asked("sdpage://page/", away).1, "Bearer KEY")

@@ -51,6 +51,8 @@ internal sealed class GatewayServer : IAsyncDisposable
     public Func<MachineLoad?> Machine = () => null;
     /// <summary>The page of this machine a phone may read (<see cref="PhonePage"/>), or null when none is named.</summary>
     public Func<PhonePage?> Page = () => null;
+    /// <summary>All dashboards a phone may open (loopback pages relayed here plus direct HTTPS pages). When null, falls back to <see cref="Page"/>.</summary>
+    public Func<IReadOnlyList<PhonePage>>? Pages;
     /// <summary>Where Antigravity keeps swarm folders and member transcripts (overridden in tests).</summary>
     public AgyDisk SwarmDisk { get; set; } = AgySwarmBoard.DefaultDisk();
     /// <summary>Where Antigravity keeps MCP configs, tool caches, and OAuth tokens (overridden in tests).</summary>
@@ -191,8 +193,20 @@ internal sealed class GatewayServer : IAsyncDisposable
                 await MiniHttp.WriteJson(s, 200, "OK", SessionCatalog.ToJson(_catalog()));
                 return;
             case ("GET", "/meta"):
-                await MiniHttp.WriteJson(s, 200, "OK", JsonSerializer.Serialize(new { folders = Folders(), providers = SessionStarter.Providers, machine = Machine(), lan = LanBase(), page = Page() is { } named ? new { name = named.Name } : null }, Json));
+            {
+                var pages = ConfiguredPages();
+                var legacyPage = pages.FirstOrDefault(p => !p.IsDirect);
+                await MiniHttp.WriteJson(s, 200, "OK", JsonSerializer.Serialize(new
+                {
+                    folders = Folders(),
+                    providers = SessionStarter.Providers,
+                    machine = Machine(),
+                    lan = LanBase(),
+                    page = legacyPage is { } named ? new { name = named.Name } : null,
+                    pages = pages.Count > 0 ? pages.Select(p => new { id = p.Id, name = p.Name, icon = p.Icon, url = p.IsDirect ? p.Page.ToString() : null }).ToArray() : null,
+                }, Json));
                 return;
+            }
             case ("POST", "/sessions"):
                 await Start(s, r);
                 return;
@@ -207,7 +221,21 @@ internal sealed class GatewayServer : IAsyncDisposable
         {
             // Read only: whatever the page itself can change is not reachable from a phone.
             if (r.Method != "GET") { await MiniHttp.WriteStatus(s, 405, "Method Not Allowed"); return; }
-            if (Page() is not { } page) { await MiniHttp.WriteStatus(s, 404, "Not Found"); return; }
+            if (ConfiguredPages().FirstOrDefault(p => !p.IsDirect) is not { } page) { await MiniHttp.WriteStatus(s, 404, "Not Found"); return; }
+            var answer = await page.Read(r.Path, PageFetcher, _stop.Token);
+            await MiniHttp.WriteBody(s, answer.Status, answer.Status == 200 ? "OK" : answer.Status == 404 ? "Not Found" : "Bad Gateway", answer.ContentType, answer.Body);
+            return;
+        }
+        var pagesRoute = Regex.Match(r.Path, @"^/pages/([a-z0-9-]+)(?:/.*)?$");
+        if (pagesRoute.Success)
+        {
+            if (r.Method != "GET") { await MiniHttp.WriteStatus(s, 405, "Method Not Allowed"); return; }
+            string pageId = pagesRoute.Groups[1].Value;
+            if (ConfiguredPages().FirstOrDefault(p => !p.IsDirect && string.Equals(p.Id, pageId, StringComparison.Ordinal)) is not { } page)
+            {
+                await MiniHttp.WriteStatus(s, 404, "Not Found");
+                return;
+            }
             var answer = await page.Read(r.Path, PageFetcher, _stop.Token);
             await MiniHttp.WriteBody(s, answer.Status, answer.Status == 200 ? "OK" : answer.Status == 404 ? "Not Found" : "Bad Gateway", answer.ContentType, answer.Body);
             return;
@@ -413,6 +441,12 @@ internal sealed class GatewayServer : IAsyncDisposable
         if (paired && !conn.Cancel.IsCancellationRequested) return true;
         await CloseAsync(conn.Socket, (WebSocketCloseStatus)RevokedClose, "revoked");
         return false;
+    }
+
+    IReadOnlyList<PhonePage> ConfiguredPages()
+    {
+        if (Pages != null) return Pages();
+        return Page() is { } single ? new[] { single } : Array.Empty<PhonePage>();
     }
 
     static string? BearerToken(MiniHttp.Request r)

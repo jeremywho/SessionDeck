@@ -230,4 +230,71 @@ public class PhonePageTests : IAsyncDisposable
         _fake.Dispose();
         Assert.Equal((HttpStatusCode.BadGateway, "Usage is not answering on the deck's computer."), await Ask("/page/api/usage"));
     }
+
+    [Fact]
+    public async Task Multiple_pages_mix_relayed_loopback_and_direct_https_without_proxying_remote_urls()
+    {
+        var json = JsonSerializer.Serialize(new object[]
+        {
+            new { id = "usage", name = "LLM usage", icon = "chart.bar", url = $"http://127.0.0.1:{_fake.Port}/", paths = new[] { "/api/usage" } },
+            new { id = "fleet", name = "Fleet", icon = "server.rack", url = "https://fleet.0a.gg/" },
+        });
+        var parsed = PhonePage.ParseAll(json);
+        Assert.Equal(2, parsed.Count);
+        Assert.False(parsed[0].IsDirect);
+        Assert.Equal(("usage", "LLM usage", "chart.bar"), (parsed[0].Id, parsed[0].Name, parsed[0].Icon));
+        Assert.True(parsed[1].IsDirect);
+        Assert.Equal(("fleet", "Fleet", "server.rack", "https://fleet.0a.gg/"), (parsed[1].Id, parsed[1].Name, parsed[1].Icon, parsed[1].Page.ToString()));
+        Assert.Null(parsed[1].Target("/page"));
+        Assert.Null(parsed[1].Target("/pages/fleet"));
+
+        // Invalid entries rejected: plaintext remote, loopback https, paths on direct https, invalid icon/id.
+        Assert.Empty(PhonePage.ParseAll("""[{ "name": "Bad", "url": "http://fleet.0a.gg/" }]"""));
+        Assert.Empty(PhonePage.ParseAll("""[{ "name": "Bad", "url": "https://127.0.0.1:5095/" }]"""));
+        Assert.Empty(PhonePage.ParseAll("""[{ "name": "Bad", "url": "https://fleet.0a.gg/", "paths": ["/api/fleet"] }]"""));
+        Assert.Empty(PhonePage.ParseAll("""[{ "id": "BAD_ID", "name": "Bad", "url": "https://fleet.0a.gg/" }]"""));
+        Assert.Empty(PhonePage.ParseAll("""[{ "icon": "bad icon!", "name": "Bad", "url": "https://fleet.0a.gg/" }]"""));
+
+        _server.Pages = () => parsed;
+        string token = await PairAsync();
+        using var phone = Client(token);
+
+        using (var meta = JsonDocument.Parse(await phone.GetStringAsync("/meta")))
+        {
+            Assert.Equal("LLM usage", meta.RootElement.GetProperty("page").GetProperty("name").GetString());
+            var pages = meta.RootElement.GetProperty("pages");
+            Assert.Equal(2, pages.GetArrayLength());
+            Assert.Equal("usage", pages[0].GetProperty("id").GetString());
+            Assert.Equal(JsonValueKind.Null, pages[0].GetProperty("url").ValueKind);
+            Assert.Equal("fleet", pages[1].GetProperty("id").GetString());
+            Assert.Equal("https://fleet.0a.gg/", pages[1].GetProperty("url").GetString());
+        }
+
+        // Loopback page reachable under both /pages/usage/... and legacy /page/...
+        Assert.Equal(HttpStatusCode.OK, (await phone.GetAsync("/pages/usage/")).StatusCode);
+        Assert.Equal(HttpStatusCode.OK, (await phone.GetAsync("/pages/usage/api/usage")).StatusCode);
+        Assert.Equal(HttpStatusCode.OK, (await phone.GetAsync("/page/api/usage")).StatusCode);
+        Assert.Equal(HttpStatusCode.NotFound, (await phone.GetAsync("/pages/usage/api/reset")).StatusCode);
+        Assert.Equal(HttpStatusCode.MethodNotAllowed, (await phone.PostAsync("/pages/usage/api/usage", new StringContent("{}"))).StatusCode);
+
+        // Direct HTTPS page is NEVER proxied by the gateway.
+        Assert.Equal(HttpStatusCode.NotFound, (await phone.GetAsync("/pages/fleet")).StatusCode);
+        Assert.Equal(HttpStatusCode.NotFound, (await phone.GetAsync("/pages/fleet/")).StatusCode);
+        Assert.Equal(HttpStatusCode.NotFound, (await phone.GetAsync("/pages/unknown/")).StatusCode);
+
+        // Wrapped { name, url, paths, pages: [...] } form also parses both pages while staying compatible with PhonePage.Parse.
+        var wrapped = JsonSerializer.Serialize(new
+        {
+            name = "LLM usage",
+            url = $"http://127.0.0.1:{_fake.Port}/",
+            paths = new[] { "/api/usage" },
+            pages = new object[]
+            {
+                new { id = "usage", name = "LLM usage", icon = "chart.bar", url = $"http://127.0.0.1:{_fake.Port}/", paths = new[] { "/api/usage" } },
+                new { id = "fleet", name = "Fleet", icon = "server.rack", url = "https://fleet.0a.gg/" },
+            },
+        });
+        Assert.Equal("LLM usage", PhonePage.Parse(wrapped)!.Name);
+        Assert.Equal(2, PhonePage.ParseAll(wrapped).Count);
+    }
 }

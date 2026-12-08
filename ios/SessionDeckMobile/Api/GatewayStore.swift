@@ -8,8 +8,9 @@ final class GatewayStore: ObservableObject {
     @Published private(set) var pairing: Pairing?
     @Published private(set) var sessions: [CatalogEntry] = []
     @Published private(set) var machine: MachineLoad?
-    @Published private(set) var page: PhonePageInfo?
+    @Published private(set) var pages: [PhonePageInfo] = []
     @Published private(set) var connected = false
+    var page: PhonePageInfo? { pages.first }
     @Published private(set) var lastError: String?
     @Published private(set) var viewed: [String: Date]
 
@@ -202,10 +203,10 @@ final class GatewayStore: ObservableObject {
         return await meta(via: pairing)
     }
 
-    /// Whether the deck has a page for this phone to read. An unanswered question leaves what was known.
+    /// Whether the deck has pages for this phone to open. An unanswered question leaves what was known.
     func loadPage() async {
         guard let meta = await meta() else { return }
-        page = meta.page
+        pages = meta.allPages
     }
 
     private func meta(via pairing: Pairing) async -> Meta? {

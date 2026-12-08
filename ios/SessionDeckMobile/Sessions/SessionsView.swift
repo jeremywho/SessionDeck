@@ -10,7 +10,7 @@ struct SessionsView: View {
     @State private var startError: String?
     @State private var confirmEnd: CatalogEntry?
     @State private var endError: String?
-    @State private var showPage = false
+    @State private var activePage: PhonePageInfo?
 
     /// "0.1.0 (57) 905e217": marketing version, commit count, commit, as build.sh stamps them.
     static var buildLabel: String {
@@ -105,14 +105,25 @@ struct SessionsView: View {
                 if entry.opensAsChat { ChatScreen(entry: entry) } else { TerminalScreen(entry: entry) }
             }
             .refreshable { await gateway.refresh(); await gateway.loadPage() }
-            .sheet(isPresented: $showPage) {
-                if let page = gateway.page { PageSheet(page: page).environmentObject(gateway) }
+            .sheet(item: $activePage) { page in
+                PageSheet(page: page).environmentObject(gateway)
             }
             .toolbar {
-                if let page = gateway.page {
+                if gateway.pages.count <= 2 {
+                    ForEach(gateway.pages) { page in
+                        ToolbarItem(placement: .topBarTrailing) {
+                            Button { activePage = page } label: { Image(systemName: page.effectiveIcon) }
+                                .accessibilityLabel(page.name)
+                        }
+                    }
+                } else {
                     ToolbarItem(placement: .topBarTrailing) {
-                        Button { showPage = true } label: { Image(systemName: "chart.bar") }
-                            .accessibilityLabel(page.name)
+                        Menu {
+                            ForEach(gateway.pages) { page in
+                                Button { activePage = page } label: { Label(page.name, systemImage: page.effectiveIcon) }
+                            }
+                        } label: { Image(systemName: "chart.bar") }
+                            .accessibilityLabel("Dashboards")
                     }
                 }
                 ToolbarItem(placement: .topBarTrailing) {
