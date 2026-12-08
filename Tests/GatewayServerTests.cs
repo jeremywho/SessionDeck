@@ -478,4 +478,36 @@ public class GatewayServerTests : IAsyncDisposable
         Assert.Equal(HttpStatusCode.OK, getRes.StatusCode);
         Assert.Contains("https://api.suno.com/mcp", await getRes.Content.ReadAsStringAsync());
     }
+
+    [Fact]
+    public async Task CatalogLoop_wake_cuts_the_idle_wait_short()
+    {
+        int ticks = 0;
+        var waiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var secondTick = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var cts = new CancellationTokenSource();
+        var loop = new CatalogLoop(
+            () =>
+            {
+                if (Interlocked.Increment(ref ticks) >= 2) secondTick.TrySetResult();
+                return new List<CatalogEntry> { _catalog[0] with { Name = $"tick-{ticks}" } };
+            },
+            _ => { },
+            () => 0,
+            busy: TimeSpan.FromSeconds(5),
+            idle: TimeSpan.FromMinutes(10),
+            delay: (_, token) =>
+            {
+                waiting.TrySetResult();
+                return Task.Delay(TimeSpan.FromMinutes(10), token);
+            });
+
+        var run = loop.RunAsync(cts.Token);
+        await waiting.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        loop.Wake();
+        await secondTick.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        cts.Cancel();
+        await run.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.True(ticks >= 2);
+    }
 }

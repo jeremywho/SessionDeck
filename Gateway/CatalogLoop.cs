@@ -14,7 +14,9 @@ internal sealed class CatalogLoop
     readonly Func<TimeSpan, CancellationToken, Task> _delay;
     readonly Func<string> _alsoWatch;
     readonly object _gate = new();
+    readonly object _wakeGate = new();
     string _lastJson = "";
+    CancellationTokenSource? _wake;
 
     public CatalogLoop(Func<List<CatalogEntry>> build, Action<List<CatalogEntry>> changed, Func<int> subscribers, TimeSpan? busy = null, TimeSpan? idle = null,
                        Func<TimeSpan, CancellationToken, Task>? delay = null, Func<string>? alsoWatch = null)
@@ -29,6 +31,14 @@ internal sealed class CatalogLoop
     }
 
     public List<CatalogEntry> Current { get; private set; } = new();
+
+    /// <summary>Cut the current wait short so the next scan runs at once (e.g. a phone just connected).</summary>
+    public void Wake()
+    {
+        CancellationTokenSource? wake;
+        lock (_wakeGate) wake = _wake;
+        try { wake?.Cancel(); } catch (ObjectDisposedException) { }
+    }
 
     /// <summary>One rebuild now, serialized against the running loop; true when the list (or what else is watched) changed.</summary>
     public bool Tick()
@@ -51,8 +61,11 @@ internal sealed class CatalogLoop
         {
             try { Tick(); }
             catch (Exception ex) { App.LogError(ex); }
-            try { await _delay(_subscribers() > 0 ? _busy : _idle, ct); }
+            using var wake = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            lock (_wakeGate) _wake = wake;
+            try { await _delay(_subscribers() > 0 ? _busy : _idle, wake.Token); }
             catch (OperationCanceledException) { }
+            finally { lock (_wakeGate) if (_wake == wake) _wake = null; }
         }
     }
 }

@@ -45,12 +45,20 @@ internal static class SessionRegistry
             : DateTime.MinValue;
     }
 
+    internal static Dictionary<string, long> ReadSettled(string path)
+    {
+        var map = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
+        var saved = AtomicFile.Read(path, text => JsonSerializer.Deserialize<List<SavedSession>>(text));
+        if (saved == null) return map;
+        foreach (var s in saved)
+            if (s.LastChanged > 0 && s.Id.Length > 0) map[s.Id] = s.LastChanged;
+        return map;
+    }
+
     static Dictionary<string, long> Settled()
     {
         if (_settled != null) return _settled;
-        _settled = new(StringComparer.OrdinalIgnoreCase);
-        foreach (var s in Load())
-            if (s.LastChanged > 0 && s.Id.Length > 0) _settled[s.Id] = s.LastChanged;
+        _settled = ReadSettled(FilePath);
         return _settled;
     }
 

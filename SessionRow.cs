@@ -205,7 +205,19 @@ internal sealed class SessionRow : INotifyPropertyChanged
     void TrackState(bool force = false)
     {
         var state = State;
-        if (!force && _stateSince != default && state == _stateFor) return;
+        if (!force && _stateSince != default && state == _stateFor)
+        {
+            if (state == SessionState.Completed
+                && _held == DateTime.MinValue
+                && Host.AgentStatus == "idle"
+                && Host.LastEvent is "Stop" or "Interrupt"
+                && Host.StatusAt is DateTime hostAt
+                && hostAt.ToUniversalTime() > _stateSince.ToUniversalTime())
+            {
+                _stateSince = hostAt.ToLocalTime();
+            }
+            return;
+        }
         _stateFor = state;
         _stateSince = LastChanged;
     }

@@ -107,4 +107,50 @@ public class SessionCatalogTests
         var entries = new SessionCatalog().Build(new() { z, a, gone }, settings, At(1));
         Assert.Equal(new[] { "alpha", "zeta", "aardvark" }, entries.Select(e => e.Name));
     }
+
+    [Fact]
+    public void An_agy_chat_turn_that_finishes_between_catalog_polls_advances_StateSinceMs()
+    {
+        var catalog = new SessionCatalog();
+        var settings = new Settings { ReadAt = new() { ["s-agy"] = new DateTimeOffset(At(11)).ToUnixTimeMilliseconds() } };
+
+        var turn1 = Pair("h-agy", "s-agy", "Agy", "idle", "agy chat", statusAt: At(10));
+        turn1.Item1.Kind = ChatStream.Kind;
+        var first = catalog.Build(new() { turn1 }, settings, At(10)).Single();
+        Assert.Equal("Completed", first.State);
+        Assert.Equal(new DateTimeOffset(At(10)).ToUnixTimeMilliseconds(), first.StateSinceMs);
+        Assert.True(first.StateSinceMs <= first.ReadAtMs);
+
+        var turn2 = Pair("h-agy", "s-agy", "Agy", "idle", "agy chat", statusAt: At(12));
+        turn2.Item1.Kind = ChatStream.Kind;
+        var second = catalog.Build(new() { turn2 }, settings, At(12)).Single();
+        Assert.Equal("Completed", second.State);
+        Assert.Equal(new DateTimeOffset(At(12)).ToUnixTimeMilliseconds(), second.StateSinceMs);
+        Assert.True(second.StateSinceMs > second.ReadAtMs);
+    }
+
+    [Fact]
+    public void A_restarted_host_holds_its_pre_restart_settled_time_until_it_takes_a_turn()
+    {
+        var catalog = new SessionCatalog();
+        var settings = new Settings { ReadAt = new() { ["s-agy"] = new DateTimeOffset(At(15)).ToUnixTimeMilliseconds() } };
+        var settled = new Dictionary<string, long> { ["s-agy"] = new DateTimeOffset(At(10)).ToUnixTimeMilliseconds() };
+
+        var restarted = Pair("h-new", "s-agy", "Agy", "idle", "restarted agy", statusAt: At(20));
+        restarted.Item1.Kind = ChatStream.Kind;
+        restarted.Item1.StartedAt = At(20);
+        restarted.Item1.LastEvent = "";
+        var held = catalog.Build(new() { restarted }, settings, At(20), settledAtMs: settled).Single();
+        Assert.Equal("Completed", held.State);
+        Assert.Equal(new DateTimeOffset(At(10)).ToUnixTimeMilliseconds(), held.StateSinceMs);
+        Assert.True(held.StateSinceMs <= held.ReadAtMs);
+
+        var afterTurn = Pair("h-new", "s-agy", "Agy", "idle", "restarted agy", statusAt: At(25));
+        afterTurn.Item1.Kind = ChatStream.Kind;
+        afterTurn.Item1.StartedAt = At(20);
+        afterTurn.Item1.LastEvent = "Stop";
+        var unread = catalog.Build(new() { afterTurn }, settings, At(25), settledAtMs: settled).Single();
+        Assert.Equal(new DateTimeOffset(At(25)).ToUnixTimeMilliseconds(), unread.StateSinceMs);
+        Assert.True(unread.StateSinceMs > unread.ReadAtMs);
+    }
 }

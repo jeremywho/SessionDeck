@@ -252,11 +252,17 @@ final class GatewayStore: ObservableObject {
         }
     }
 
+    func markAllRead() {
+        for entry in sessions where entry.opens && isUnread(entry) {
+            markViewed(entry.sessionId)
+        }
+    }
+
     func isUnread(_ entry: CatalogEntry) -> Bool { Self.unread(entry, seenHere: viewed[entry.sessionId]) }
 
     /// Unread = finished a turn after anyone last looked: here (this device's own record) or anywhere the deck knows of.
     nonisolated static func unread(_ entry: CatalogEntry, seenHere: Date?) -> Bool {
-        guard entry.state == "Completed", !entry.hostExited else { return false }
+        guard !entry.sessionId.isEmpty, entry.state == "Completed", !entry.hostExited, entry.stateSinceMs > 0 else { return false }
         let here = seenHere.map { Int64(($0.timeIntervalSince1970 * 1000).rounded()) } ?? 0
         let seen = max(here, entry.readAtMs ?? 0)
         return seen == 0 || entry.stateSinceMs > seen

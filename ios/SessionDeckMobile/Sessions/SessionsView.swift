@@ -2,6 +2,7 @@ import SwiftUI
 
 struct SessionsView: View {
     @EnvironmentObject var gateway: GatewayStore
+    @Environment(\.colorScheme) private var colorScheme
     @State private var showForget = false
     @State private var path: [CatalogEntry] = []
     @State private var autoOpened = false
@@ -65,9 +66,10 @@ struct SessionsView: View {
                 ForEach(grouped, id: \.name) { group in
                     Section(group.name.isEmpty ? "" : group.name) {
                         ForEach(group.entries) { entry in
+                            let isUnread = entry.opens && gateway.isUnread(entry)
                             Group {
                                 if entry.opens {
-                                    NavigationLink(value: entry) { SessionRowView(entry: entry, unread: gateway.isUnread(entry)) }
+                                    NavigationLink(value: entry) { SessionRowView(entry: entry, unread: isUnread) }
                                 } else {
                                     SessionRowView(entry: entry, unread: false)
                                         .opacity(0.45)
@@ -75,6 +77,14 @@ struct SessionsView: View {
                                             Text(entry.closedReason ?? "")
                                                 .font(.caption2).foregroundStyle(.secondary)
                                         }
+                                }
+                            }
+                            .listRowBackground(isUnread ? SessionRowView.unreadRowTint(for: colorScheme) : nil)
+                            .swipeActions(edge: .leading, allowsFullSwipe: true) {
+                                if isUnread {
+                                    Button { gateway.markViewed(entry.sessionId) } label: { Label("Read", systemImage: "checkmark.circle") }
+                                        .tint(SessionRowView.unreadAccent(for: colorScheme))
+                                        .accessibilityLabel("Mark as read")
                                 }
                             }
                             // Close and end the session. Something still at work is asked about first; anything else just goes.
@@ -128,6 +138,9 @@ struct SessionsView: View {
                 }
                 ToolbarItem(placement: .topBarTrailing) {
                     Menu {
+                        if gateway.sessions.contains(where: { $0.opens && gateway.isUnread($0) }) {
+                            Button { gateway.markAllRead() } label: { Label("Mark all as read", systemImage: "checkmark.circle") }
+                        }
                         Text(Self.buildLabel)
                         if gateway.usesRelay {
                             Text(gateway.pathLabel ?? "")
@@ -177,30 +190,68 @@ struct SessionsView: View {
 }
 
 struct SessionRowView: View {
+    @Environment(\.colorScheme) private var colorScheme
     let entry: CatalogEntry
     let unread: Bool
 
-    static func color(for state: String) -> Color {
+    static func unreadAccent(for scheme: ColorScheme) -> Color {
+        scheme == .light
+            ? Color(red: 0x6E / 255.0, green: 0x3B / 255.0, blue: 0xD6 / 255.0)
+            : Color(red: 0xB3 / 255.0, green: 0x88 / 255.0, blue: 0xFF / 255.0)
+    }
+
+    static func unreadRowTint(for scheme: ColorScheme) -> Color {
+        scheme == .light
+            ? Color(red: 0xEF / 255.0, green: 0xE8 / 255.0, blue: 0xFC / 255.0)
+            : Color(red: 0x2A / 255.0, green: 0x24 / 255.0, blue: 0x40 / 255.0)
+    }
+
+    static func color(for state: String, unread: Bool = false, scheme: ColorScheme = .dark) -> Color {
+        if state == "Completed" && unread { return unreadAccent(for: scheme) }
         switch state {
-        case "Working": return Color(red: 0.36, green: 0.61, blue: 0.96)
-        case "Awaiting": return Color(red: 0.90, green: 0.72, blue: 0.31)
-        case "Scheduled": return Color(red: 0.34, green: 0.71, blue: 0.76)
-        case "Completed": return Color(red: 0.36, green: 0.77, blue: 0.42)
-        case "Error": return Color(red: 0.95, green: 0.33, blue: 0.35)
-        default: return Color.gray
+        case "Working", "Scheduled":
+            return scheme == .light
+                ? Color(red: 0x2F / 255.0, green: 0x7F / 255.0, blue: 0xE0 / 255.0)
+                : Color(red: 0x4F / 255.0, green: 0x9B / 255.0, blue: 0xF0 / 255.0)
+        case "Awaiting":
+            return scheme == .light
+                ? Color(red: 0xB9 / 255.0, green: 0x81 / 255.0, blue: 0x1A / 255.0)
+                : Color(red: 0xD6 / 255.0, green: 0xA2 / 255.0, blue: 0x3C / 255.0)
+        case "Completed":
+            return scheme == .light
+                ? Color(red: 0x1F / 255.0, green: 0x9D / 255.0, blue: 0x57 / 255.0)
+                : Color(red: 0x47 / 255.0, green: 0xB5 / 255.0, blue: 0x6E / 255.0)
+        case "Error":
+            return scheme == .light
+                ? Color(red: 0xCF / 255.0, green: 0x4B / 255.0, blue: 0x32 / 255.0)
+                : Color(red: 0xE2 / 255.0, green: 0x66 / 255.0, blue: 0x4E / 255.0)
+        default:
+            return scheme == .light
+                ? Color(red: 0x6C / 255.0, green: 0x72 / 255.0, blue: 0x7C / 255.0)
+                : Color(red: 0x82 / 255.0, green: 0x88 / 255.0, blue: 0x92 / 255.0)
         }
     }
 
+    private var showUnread: Bool { entry.state == "Completed" && unread }
+
     var body: some View {
+        let accent = Self.unreadAccent(for: colorScheme)
         HStack(spacing: 10) {
-            Circle().fill(Self.color(for: entry.state)).frame(width: 10, height: 10)
+            SessionStatusGlyph(state: entry.state, unread: showUnread, colorScheme: colorScheme)
             Text(entry.providerGlyph).font(.system(size: 13)).foregroundStyle(.secondary).frame(width: 14)
             VStack(alignment: .leading, spacing: 2) {
-                Text(entry.name.isEmpty ? entry.provider : entry.name).font(.body).lineLimit(1)
+                Text(entry.name.isEmpty ? entry.provider : entry.name)
+                    .font(.body.weight(showUnread ? .semibold : .regular))
+                    .foregroundStyle(showUnread ? accent : .primary)
+                    .lineLimit(1)
                 HStack(spacing: 6) {
                     if !entry.modelChip.isEmpty { Text(entry.modelChip) }
                     if !entry.effort.isEmpty { Text(entry.effort) }
-                    Text(entry.state == "Completed" && unread ? "Unread" : entry.state)
+                    if showUnread {
+                        Text("Unread").fontWeight(.semibold).foregroundStyle(accent)
+                    } else {
+                        Text(entry.state)
+                    }
                     if entry.subagents > 0 { Text("\(entry.subagents) working") }
                 }
                 .font(.caption).foregroundStyle(.secondary)
@@ -208,6 +259,44 @@ struct SessionRowView: View {
             Spacer()
         }
         .padding(.vertical, 2)
-        .listRowBackground(unread ? Color(red: 0.45, green: 0.35, blue: 0.75).opacity(0.22) : nil)
+    }
+}
+
+private struct SessionStatusGlyph: View {
+    let state: String
+    let unread: Bool
+    let colorScheme: ColorScheme
+
+    var body: some View {
+        let color = SessionRowView.color(for: state, unread: unread, scheme: colorScheme)
+        ZStack {
+            switch state {
+            case "Completed":
+                Circle().fill(color)
+                Image(systemName: "checkmark")
+                    .font(.system(size: 9.5, weight: .bold))
+                    .foregroundStyle(.white)
+            case "Working":
+                Circle().fill(color)
+                Image(systemName: "play.fill")
+                    .font(.system(size: 8))
+                    .foregroundStyle(.white)
+                    .offset(x: 0.75)
+            case "Awaiting":
+                Circle().strokeBorder(color, lineWidth: 2)
+            case "Scheduled":
+                Circle().strokeBorder(color, lineWidth: 2)
+                Circle().fill(color).frame(width: 6, height: 6)
+            case "Error":
+                Circle().fill(color)
+                Text("!")
+                    .font(.system(size: 11, weight: .bold))
+                    .foregroundStyle(.white)
+            default:
+                Circle().strokeBorder(color, lineWidth: 2)
+            }
+        }
+        .frame(width: 18, height: 18)
+        .accessibilityLabel(state == "Completed" && unread ? "Unread" : state)
     }
 }

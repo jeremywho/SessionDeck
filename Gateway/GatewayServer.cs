@@ -86,6 +86,7 @@ internal sealed class GatewayServer : IAsyncDisposable
     public int Port { get; private set; }
     public int Subscribers => _connections.Keys.Count(c => c.Events != null);
     public event Action? QuitRequested;
+    public event Action? SubscriberConnected;
 
     public Task StartAsync()
     {
@@ -351,6 +352,7 @@ internal sealed class GatewayServer : IAsyncDisposable
         {
             if (!await StillPaired(conn)) return;
             conn.Events.Writer.TryWrite(EventsFrame());
+            SubscriberConnected?.Invoke();
             using var linked = CancellationTokenSource.CreateLinkedTokenSource(conn.Cancel.Token, _stop.Token);
             var send = Task.Run(async () =>
             {

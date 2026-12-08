@@ -35,7 +35,8 @@ internal sealed class SessionCatalog
     readonly Dictionary<string, SessionRow> _rows = new(StringComparer.OrdinalIgnoreCase);
 
     /// <param name="phoneRead">When a phone last looked at each session; the deck's own ledger comes from <paramref name="settings"/>.</param>
-    public List<CatalogEntry> Build(List<(Host.HostRecord Host, SessionInfo Info)> pairs, Settings settings, DateTime nowUtc, IReadOnlyDictionary<string, long>? phoneRead = null)
+    /// <param name="settledAtMs">Pre-restart settled times by session id (from <c>active-sessions.json</c>) so restarted hosts do not appear newly unread before taking a turn.</param>
+    public List<CatalogEntry> Build(List<(Host.HostRecord Host, SessionInfo Info)> pairs, Settings settings, DateTime nowUtc, IReadOnlyDictionary<string, long>? phoneRead = null, IReadOnlyDictionary<string, long>? settledAtMs = null)
     {
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var rows = new List<SessionRow>(pairs.Count);
@@ -43,7 +44,13 @@ internal sealed class SessionCatalog
         {
             seen.Add(host.Id);
             if (_rows.TryGetValue(host.Id, out var row)) row.Update(info, host);
-            else _rows[host.Id] = row = new SessionRow(host, info);
+            else
+            {
+                row = new SessionRow(host, info);
+                if (settledAtMs != null && row.LiveSessionId.Length > 0 && settledAtMs.TryGetValue(row.LiveSessionId, out var ms) && ms > 0)
+                    row.Hold(DateTimeOffset.FromUnixTimeMilliseconds(ms).LocalDateTime);
+                _rows[host.Id] = row;
+            }
             rows.Add(row);
         }
         foreach (var gone in _rows.Keys.Where(k => !seen.Contains(k)).ToList()) _rows.Remove(gone);

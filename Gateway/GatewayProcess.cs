@@ -120,6 +120,25 @@ internal static class GatewayProcess
         var gate = new object();
         List<CatalogEntry> current = new();
 
+        string activePath = Path.Combine(Settings.DataDir, "active-sessions.json");
+        (DateTime WriteUtc, long Length) activeStamp = default;
+        Dictionary<string, long> settledAt = new(StringComparer.OrdinalIgnoreCase);
+        IReadOnlyDictionary<string, long> SettledSnapshot()
+        {
+            try
+            {
+                var fi = new FileInfo(activePath);
+                var stamp = fi.Exists ? (fi.LastWriteTimeUtc, fi.Length) : default;
+                if (stamp != activeStamp)
+                {
+                    settledAt = fi.Exists ? SessionRegistry.ReadSettled(activePath) : new(StringComparer.OrdinalIgnoreCase);
+                    activeStamp = stamp;
+                }
+            }
+            catch { }
+            return settledAt;
+        }
+
         GatewayServer? server = null;
         var quit = new TaskCompletionSource();
         var machine = new MachineLoadMonitor();
@@ -128,7 +147,7 @@ internal static class GatewayProcess
             {
                 CodexScanner.Probe();
                 var pairs = SessionPipeline.Pair(SessionPipeline.Scan(prune: false));
-                var built = catalog.Build(pairs, Settings.Peek(), DateTime.UtcNow, phoneRead.Snapshot());
+                var built = catalog.Build(pairs, Settings.Peek(), DateTime.UtcNow, phoneRead.Snapshot(), SettledSnapshot());
                 lock (gate)
                 {
                     hosts.Clear();
@@ -147,6 +166,7 @@ internal static class GatewayProcess
             name => typeof(GatewayServer).Assembly.GetManifestResourceStream("www/" + name),
             adminToken, settings.Gateway.Relay.Key);
         server.QuitRequested += () => quit.TrySetResult();
+        server.SubscriberConnected += () => loop.Wake();
         server.Folders = () => SessionStarter.Folders(Settings.Peek());
         // Read when asked, so naming a page (or taking it away) needs no restart.
         string pageFile = Path.Combine(Settings.DataDir, PhonePage.FileName);

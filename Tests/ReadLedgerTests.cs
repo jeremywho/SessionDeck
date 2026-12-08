@@ -76,6 +76,28 @@ public class ReadLedgerTests
     }
 
     [Fact]
+    public void A_same_state_host_stop_with_newer_status_time_marks_a_viewed_session_unread()
+    {
+        var host1 = new SessionDeck.Host.HostRecord { Id = "h1", SessionId = "s1", Provider = "Agy", Kind = SessionDeck.Host.ChatStream.Kind, AgentStatus = "idle", LastEvent = "Stop", StatusAt = At(10), StartedAt = At(0) };
+        var info1 = new SessionInfo { SessionId = "s1", Provider = SessionProvider.Agy, Status = "idle", StatusUpdatedAt = At(10).ToLocalTime(), UpdatedAt = At(10).ToLocalTime(), Kind = "interactive", Name = "agy" };
+        var row = new SessionRow(host1, info1);
+        row.SetReadAt(At(11));
+        Assert.False(row.IsUnread);
+
+        var notifyHost = new SessionDeck.Host.HostRecord { Id = "h1", SessionId = "s1", Provider = "Agy", Kind = SessionDeck.Host.ChatStream.Kind, AgentStatus = "idle", LastEvent = "Notification", StatusAt = At(10), StartedAt = At(0) };
+        var notifyInfo = new SessionInfo { SessionId = "s1", Provider = SessionProvider.Agy, Status = "idle", StatusUpdatedAt = At(12).ToLocalTime(), UpdatedAt = At(12).ToLocalTime(), Kind = "interactive", Name = "agy" };
+        row.Update(notifyInfo, notifyHost);
+        Assert.False(row.IsUnread);
+        Assert.Equal(At(10), row.StateSince.ToUniversalTime());
+
+        var stopHost = new SessionDeck.Host.HostRecord { Id = "h1", SessionId = "s1", Provider = "Agy", Kind = SessionDeck.Host.ChatStream.Kind, AgentStatus = "idle", LastEvent = "Stop", StatusAt = At(13), StartedAt = At(0) };
+        var stopInfo = new SessionInfo { SessionId = "s1", Provider = SessionProvider.Agy, Status = "idle", StatusUpdatedAt = At(13).ToLocalTime(), UpdatedAt = At(13).ToLocalTime(), Kind = "interactive", Name = "agy" };
+        row.Update(stopInfo, stopHost);
+        Assert.True(row.IsUnread);
+        Assert.Equal(At(13), row.StateSince.ToUniversalTime());
+    }
+
+    [Fact]
     public void A_held_restart_time_is_the_time_the_session_finished()
     {
         var host = new SessionDeck.Host.HostRecord { Id = "h1", SessionId = "s1", StartedAt = At(9), LastEvent = "SessionStart" };
