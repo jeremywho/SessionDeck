@@ -29,7 +29,7 @@ struct RootView: View {
             }
         }
         .onChange(of: scenePhase) { _, phase in
-            if phase == .active { Task { await gateway.choosePath(); await gateway.refresh() } }
+            if phase == .active { Task { await gateway.choosePath(); await gateway.refresh(); await gateway.loadPage() } }
         }
         .task {
             AudioSessionLog.watch()

@@ -13,21 +13,31 @@ struct PageSheet: View {
     @State private var backTrigger = 0
     @State private var canGoBack = false
 
+    private var livePage: PhonePageInfo {
+        gateway.pages.first(where: { $0.id == page.id }) ?? page
+    }
+
     var body: some View {
+        let current = livePage
         NavigationStack {
             Group {
-                if let directURL = page.directURL {
-                    DirectPageWebView(url: directURL, authURL: page.authURL, token: page.token, reloads: reloads, backTrigger: backTrigger, canGoBack: $canGoBack)
+                if let directURL = current.directURL {
+                    DirectPageWebView(url: directURL, authURL: current.authURL, token: current.token, reloads: reloads, backTrigger: backTrigger, canGoBack: $canGoBack)
                         .ignoresSafeArea(.container, edges: .bottom)
                 } else if let pairing = gateway.pairing {
-                    PageWebView(pairing: pairing, pageId: page.slug, reloads: reloads)
+                    PageWebView(pairing: pairing, pageId: current.slug, reloads: reloads)
                         .ignoresSafeArea(.container, edges: .bottom)
                 } else {
                     Text("Not connected to the deck.").foregroundStyle(.secondary)
                 }
             }
-            .navigationTitle(page.name)
+            .navigationTitle(current.name)
             .navigationBarTitleDisplayMode(.inline)
+            .task {
+                if current.directURL != nil && current.authURL == nil {
+                    await gateway.loadPage()
+                }
+            }
             .toolbar {
                 ToolbarItemGroup(placement: .topBarLeading) {
                     if canGoBack {
@@ -154,8 +164,9 @@ struct PageWebView: UIViewRepresentable {
 }
 
 /// Interactive HTTPS dashboard opened directly with persistent cookies (e.g. Fleet at https://fleet.0a.gg).
-/// When `authURL` and `token` are configured, exchanges the Bearer token for the site's session cookie
-/// before loading (or if redirected to `/login`) so the phone opens straight into the dashboard.
+/// When `authURL` and `token` are configured, submits a native WebKit `POST authURL` with Bearer auth
+/// (`303 See Other` → `/`) so WebKit's own network process stores the hardened session cookie directly
+/// and navigates straight to the dashboard without a login prompt.
 struct DirectPageWebView: UIViewRepresentable {
     let url: URL
     let authURL: URL?
@@ -168,8 +179,8 @@ struct DirectPageWebView: UIViewRepresentable {
     final class Coordinator: NSObject, WKNavigationDelegate {
         let allowedHost: String
         let startURL: URL
-        let authURL: URL?
-        let token: String?
+        var authURL: URL?
+        var token: String?
         var reloads = 0
         var backTrigger = 0
         var didRetryAuth = false
@@ -183,6 +194,15 @@ struct DirectPageWebView: UIViewRepresentable {
             self.setCanGoBack = setCanGoBack
         }
 
+        private func authRequest() -> URLRequest? {
+            guard let authURL, let token, !token.isEmpty else { return nil }
+            var req = URLRequest(url: authURL)
+            req.httpMethod = "POST"
+            req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+            req.setValue("text/html", forHTTPHeaderField: "Accept")
+            return req
+        }
+
         private func hasHostCookie(in webView: WKWebView) async -> Bool {
             let cookies = await webView.configuration.websiteDataStore.httpCookieStore.allCookies()
             let now = Date()
@@ -194,43 +214,22 @@ struct DirectPageWebView: UIViewRepresentable {
             }
         }
 
-        @discardableResult
-        private func bootstrapSession(in webView: WKWebView) async -> Bool {
-            guard let authURL, let token, !token.isEmpty else { return false }
-            let config = URLSessionConfiguration.ephemeral
-            config.httpShouldSetCookies = false
-            config.httpCookieAcceptPolicy = .never
-            let session = URLSession(configuration: config)
-            defer { session.finishTasksAndInvalidate() }
-            var req = URLRequest(url: authURL)
-            req.httpMethod = "POST"
-            req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-            req.timeoutInterval = 12
-            guard let (_, response) = try? await session.data(for: req),
-                  let http = response as? HTTPURLResponse,
-                  (200...299).contains(http.statusCode) else { return false }
-            let headers = Dictionary(uniqueKeysWithValues: http.allHeaderFields.compactMap { k, v -> (String, String)? in
-                guard let ks = k as? String, let vs = v as? String else { return nil }
-                return (ks, vs)
-            })
-            let cookies = HTTPCookie.cookies(withResponseHeaderFields: headers, for: authURL)
-            guard !cookies.isEmpty else { return false }
-            let store = webView.configuration.websiteDataStore.httpCookieStore
-            for cookie in cookies {
-                await store.setCookie(cookie)
-            }
-            return true
-        }
-
         func startInitialLoad(in webView: WKWebView) {
             Task { [weak self, weak webView] in
                 guard let self, let webView else { return }
-                if self.authURL != nil, let t = self.token, !t.isEmpty, !(await self.hasHostCookie(in: webView)) {
+                if let req = self.authRequest(), !(await self.hasHostCookie(in: webView)) {
                     self.didRetryAuth = true
-                    _ = await self.bootstrapSession(in: webView)
+                    webView.load(req)
+                    return
                 }
                 webView.load(URLRequest(url: self.startURL))
             }
+        }
+
+        func retryAuthIfNeeded(in webView: WKWebView) {
+            guard !didRetryAuth, let req = authRequest() else { return }
+            didRetryAuth = true
+            webView.load(req)
         }
 
         func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction, decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
@@ -240,17 +239,10 @@ struct DirectPageWebView: UIViewRepresentable {
             if scheme == "https", target.host?.lowercased() == allowedHost {
                 if navigationAction.targetFrame?.isMainFrame == true,
                    target.path == "/login",
-                   !didRetryAuth, authURL != nil, let t = token, !t.isEmpty {
+                   !didRetryAuth, let req = authRequest() {
                     didRetryAuth = true
                     decisionHandler(.cancel)
-                    Task { [weak self, weak webView] in
-                        guard let self, let webView else { return }
-                        if await self.bootstrapSession(in: webView) {
-                            webView.load(URLRequest(url: self.startURL))
-                        } else {
-                            webView.load(URLRequest(url: target))
-                        }
-                    }
+                    webView.load(req)
                     return
                 }
                 decisionHandler(.allow)
@@ -302,13 +294,24 @@ struct DirectPageWebView: UIViewRepresentable {
     }
 
     func updateUIView(_ uiView: WKWebView, context: Context) {
+        let hadAuth = context.coordinator.authURL != nil && !(context.coordinator.token ?? "").isEmpty
+        context.coordinator.authURL = authURL
+        context.coordinator.token = token
+        let hasAuth = authURL != nil && !(token ?? "").isEmpty
+        if !hadAuth && hasAuth && (uiView.url == nil || uiView.url?.path == "/login") {
+            context.coordinator.didRetryAuth = false
+            context.coordinator.retryAuthIfNeeded(in: uiView)
+        }
         if context.coordinator.backTrigger != backTrigger {
             context.coordinator.backTrigger = backTrigger
             if uiView.canGoBack { uiView.goBack() }
         }
         if context.coordinator.reloads != reloads {
             context.coordinator.reloads = reloads
-            if let current = uiView.url, current.scheme?.lowercased() == "https" {
+            if uiView.url?.path == "/login", hasAuth {
+                context.coordinator.didRetryAuth = false
+                context.coordinator.retryAuthIfNeeded(in: uiView)
+            } else if let current = uiView.url, current.scheme?.lowercased() == "https" {
                 uiView.reload()
             } else {
                 context.coordinator.startInitialLoad(in: uiView)
