@@ -268,6 +268,31 @@ test('a message sent with images keeps its previews and is matched with the sess
   assert.deepEqual([m.items[2].text, m.items[2].imageCount], ['', 1]);
 });
 
+test('a message with PDFs goes as document blocks and matches the session echo by text and doc count', () => {
+  const pdf = { kind: 'document', mediaType: 'application/pdf', data: 'JVBERi0=', name: 'invoice.pdf' };
+  assert.deepEqual(Wire.content('review this', [pdf]), [
+    { type: 'text', text: 'review this' },
+    { type: 'document', title: 'invoice.pdf', source: { type: 'base64', media_type: 'application/pdf', data: 'JVBERi0=' } },
+  ]);
+  assert.deepEqual(Wire.content('', [pdf]).map(b => b.type), ['document']);
+
+  const m = new ChatModel();
+  const mine = m.sent('review this', [], ['invoice.pdf']);
+  assert.equal(mine.pending, true);
+  // Echo with no document is someone else's message, not ours.
+  m.durable({ type: 'user', isReplay: true, message: { role: 'user', content: 'review this' } });
+  assert.equal(mine.pending, true);
+  // Echo with 1 document matches our pending bubble.
+  m.durable({ type: 'user', isReplay: true, message: { role: 'user', content: [{ type: 'text', text: 'review this' }, { type: 'document', title: 'invoice.pdf', source: { type: 'base64', media_type: 'application/pdf', data: '', omitted: 8 } }] } });
+  assert.equal(mine.pending, false);
+  assert.deepEqual(mine.docs, ['invoice.pdf']);
+
+  // PDF with no words in history still renders as a user message with its filename.
+  m.durable({ type: 'user', history: true, message: { role: 'user', content: [{ type: 'document', title: 'spec.pdf', source: { type: 'base64', media_type: 'application/pdf', data: '', omitted: 99 } }] } });
+  const hist = m.items[m.items.length - 1];
+  assert.deepEqual([hist.text, hist.docCount, hist.docs], ['', 1, ['spec.pdf']]);
+});
+
 test('a command that is never echoed settles when its turn ends, and a late echo still finds it', () => {
   const m = new ChatModel();
   const typed = m.sent('/context');

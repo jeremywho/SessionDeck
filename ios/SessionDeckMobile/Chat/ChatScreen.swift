@@ -1,6 +1,7 @@
 import SwiftUI
 import WebKit
 import UIKit
+import UniformTypeIdentifiers
 
 /// One chat session: the deck's own conversation page, served by the gateway, in a web view.
 /// The page carries its own message box, so there is no native input bar here.
@@ -8,6 +9,11 @@ struct ChatScreen: View {
     @EnvironmentObject var gateway: GatewayStore
     let entry: CatalogEntry
     @StateObject private var bridge = ChatBridge()
+
+    private func deliverPendingShareIfReady() {
+        guard bridge.isConnected, let share = gateway.consumePendingShare() else { return }
+        bridge.attach(items: share.items, text: share.text)
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -22,8 +28,14 @@ struct ChatScreen: View {
         .background(Color(red: 0.110, green: 0.118, blue: 0.133))
         .navigationTitle(bridge.title ?? (entry.name.isEmpty ? entry.provider : entry.name))
         .navigationBarTitleDisplayMode(.inline)
-        .onAppear { gateway.markViewed(entry.sessionId) }
+        .onAppear {
+            gateway.markViewed(entry.sessionId)
+            gateway.recordOpened(entry)
+            deliverPendingShareIfReady()
+        }
         .onDisappear { gateway.markViewed(entry.sessionId) }
+        .onChange(of: bridge.isConnected) { _, _ in deliverPendingShareIfReady() }
+        .onChange(of: gateway.pendingShare) { _, _ in deliverPendingShareIfReady() }
     }
 }
 
@@ -32,6 +44,7 @@ struct ChatScreen: View {
 final class ChatBridge: NSObject, ObservableObject, WKScriptMessageHandler {
     @Published var note: String?
     @Published var title: String?
+    @Published var isConnected = false
     var pageBase: URL?
 
     func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
@@ -47,10 +60,15 @@ final class ChatBridge: NSObject, ObservableObject, WKScriptMessageHandler {
             if let url = Self.externalURL(body["uri"] as? String) { UIApplication.shared.open(url) }
         case "connected":
             note = nil
+            isConnected = true
             LaunchOptions.log("chat connected")
             sendLaunchLines()
-        case "disconnected": note = "Reconnecting…"
-        case "exit": note = "The session ended."
+        case "disconnected":
+            isConnected = false
+            note = "Reconnecting…"
+        case "exit":
+            isConnected = false
+            note = "The session ended."
         case "title": if let t = body["title"] as? String, !t.isEmpty { title = t }
         default: break
         }
@@ -58,6 +76,19 @@ final class ChatBridge: NSObject, ObservableObject, WKScriptMessageHandler {
 
     weak var webView: WKWebView?
     private var launchLinesSent = false
+
+    func attach(items: [SharedAttachItem], text: String) {
+        guard !items.isEmpty || !text.isEmpty else { return }
+        let jsItems: [[String: String]] = items.map {
+            ["name": $0.name, "mediaType": $0.mediaType, "data": $0.base64]
+        }
+        guard let itemsData = try? JSONSerialization.data(withJSONObject: jsItems),
+              let itemsJSON = String(data: itemsData, encoding: .utf8),
+              let textData = try? JSONSerialization.data(withJSONObject: [text]),
+              let textArrayJSON = String(data: textData, encoding: .utf8) else { return }
+        let script = "window.sdChat && window.sdChat.attachBase64(\(itemsJSON), (\(textArrayJSON))[0]);"
+        webView?.evaluateJavaScript(script, completionHandler: nil)
+    }
 
     /// A debug launch can carry `--send` lines: each is typed into the page and sent, once, so a chat can be exercised on a device nobody is touching.
     private func sendLaunchLines() {
@@ -85,21 +116,91 @@ final class ChatBridge: NSObject, ObservableObject, WKScriptMessageHandler {
 /// box and the keys. WebKit offers no switch for it: the view that takes the typing is private, and
 /// answers `inputAccessoryView` itself. That one view is given a subclass that answers nil. The page
 /// puts the keyboard away on a tap in the conversation, which is what the bar's "done" was for.
+///
+/// The same subclass also enables pasting PDFs from `UIPasteboard`: iOS's `WKContentView` hides
+/// Paste or drops `com.adobe.pdf` payloads when pasting into a `<textarea>`, so we advertise Paste
+/// when a PDF is on the pasteboard and hand valid `%PDF-` bytes straight to `ChatBridge`.
 enum FormBar {
-    static func remove(from webView: WKWebView) {
+    private static var bridgeKey: UInt8 = 0
+    private static let pdfHeader = Data("%PDF-".utf8)
+
+    private final class WeakBridge: NSObject {
+        weak var bridge: ChatBridge?
+        init(_ bridge: ChatBridge) { self.bridge = bridge }
+    }
+
+    static func remove(from webView: WKWebView, bridge: ChatBridge? = nil) {
         guard let content = webView.scrollView.subviews.first(where: { String(describing: type(of: $0)).hasPrefix("WKContent") }),
               let original: AnyClass = object_getClass(content) else { return }
-        let name = "\(NSStringFromClass(original))_SessionDeckNoFormBar"
+        if let bridge {
+            objc_setAssociatedObject(content, &bridgeKey, WeakBridge(bridge), .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
+        }
+        let originalName = NSStringFromClass(original)
+        if originalName.hasSuffix("_SessionDeckNoFormBar") { return }
+        let name = "\(originalName)_SessionDeckNoFormBar"
         var barless: AnyClass? = NSClassFromString(name)
         if barless == nil, let made = objc_allocateClassPair(original, name, 0) {
-            let selector = #selector(getter: UIResponder.inputAccessoryView)
-            guard let method = class_getInstanceMethod(original, selector) else { return }
-            let none: @convention(block) (AnyObject) -> UIView? = { _ in nil }
-            class_addMethod(made, selector, imp_implementationWithBlock(none), method_getTypeEncoding(method))
+            let accessorySel = #selector(getter: UIResponder.inputAccessoryView)
+            if let method = class_getInstanceMethod(original, accessorySel) {
+                let none: @convention(block) (AnyObject) -> UIView? = { _ in nil }
+                class_addMethod(made, accessorySel, imp_implementationWithBlock(none), method_getTypeEncoding(method))
+            }
+
+            let canSel = #selector(UIResponder.canPerformAction(_:withSender:))
+            if let canMethod = class_getInstanceMethod(original, canSel) {
+                let origImp = method_getImplementation(canMethod)
+                typealias CanFn = @convention(c) (AnyObject, Selector, Selector, AnyObject?) -> Bool
+                let origCan = unsafeBitCast(origImp, to: CanFn.self)
+                let pasteSel = #selector(UIResponderStandardEditActions.paste(_:))
+                let canBlock: @convention(block) (AnyObject, Selector, AnyObject?) -> Bool = { obj, action, sender in
+                    if origCan(obj, canSel, action, sender) { return true }
+                    if action == pasteSel, UIPasteboard.general.contains(pasteboardTypes: [UTType.pdf.identifier]) {
+                        return true
+                    }
+                    return false
+                }
+                class_addMethod(made, canSel, imp_implementationWithBlock(canBlock), method_getTypeEncoding(canMethod))
+            }
+
+            let pasteSel = #selector(UIResponderStandardEditActions.paste(_:))
+            if let pasteMethod = class_getInstanceMethod(original, pasteSel) {
+                let origImp = method_getImplementation(pasteMethod)
+                typealias PasteFn = @convention(c) (AnyObject, Selector, AnyObject?) -> Void
+                let origPaste = unsafeBitCast(origImp, to: PasteFn.self)
+                let pasteBlock: @convention(block) (AnyObject, AnyObject?) -> Void = { obj, sender in
+                    if let item = Self.pastedPDF(),
+                       let box = objc_getAssociatedObject(obj, &bridgeKey) as? WeakBridge,
+                       let bridge = box.bridge {
+                        Task { @MainActor in
+                            bridge.attach(items: [item], text: "")
+                        }
+                        return
+                    }
+                    origPaste(obj, pasteSel, sender)
+                }
+                class_addMethod(made, pasteSel, imp_implementationWithBlock(pasteBlock), method_getTypeEncoding(pasteMethod))
+            }
+
             objc_registerClassPair(made)
             barless = made
         }
         if let barless { object_setClass(content, barless) }
+    }
+
+    private static func pastedPDF() -> SharedAttachItem? {
+        let pb = UIPasteboard.general
+        guard pb.contains(pasteboardTypes: [UTType.pdf.identifier]),
+              let data = pb.data(forPasteboardType: UTType.pdf.identifier),
+              !data.isEmpty,
+              data.count <= SharedInbox.maxFileBytes,
+              data.starts(with: pdfHeader) else { return nil }
+        let name: String = {
+            if let urlName = pb.url?.lastPathComponent, urlName.lowercased().hasSuffix(".pdf") { return urlName }
+            if let str = pb.string?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !str.contains("\n"), str.count <= 100, str.lowercased().hasSuffix(".pdf") { return str }
+            return "pasted.pdf"
+        }()
+        return SharedAttachItem(name: name, mediaType: "application/pdf", base64: data.base64EncodedString())
     }
 }
 
@@ -122,7 +223,7 @@ struct ChatWebView: UIViewRepresentable {
         view.scrollView.bounces = false
         view.scrollView.contentInsetAdjustmentBehavior = .never
         view.accessibilityIdentifier = "chat-page"
-        FormBar.remove(from: view)
+        FormBar.remove(from: view, bridge: bridge)
         bridge.pageBase = pairing.baseURL
         bridge.webView = view
         view.load(URLRequest(url: Self.pageURL(pairing)))

@@ -102,12 +102,54 @@ public class GatewayServerTests : IAsyncDisposable
     }
 
     [Fact]
+    public async Task Share_staging_stores_and_consumes_by_id_or_latest()
+    {
+        string token = await PairAsync();
+        using var c = Client(token);
+
+        Assert.Equal(HttpStatusCode.NoContent, (await c.GetAsync("/share/latest")).StatusCode);
+
+        var payload = JsonSerializer.Serialize(new
+        {
+            text = "check this pdf",
+            files = new[] { new { name = "report.pdf", mediaType = "application/pdf", data = "JVBERi0=" } },
+        });
+        var post = await c.PostAsync("/share", new StringContent(payload, Encoding.UTF8, "application/json"));
+        Assert.Equal(HttpStatusCode.Created, post.StatusCode);
+        using var created = JsonDocument.Parse(await post.Content.ReadAsStringAsync());
+        string id = created.RootElement.GetProperty("id").GetString()!;
+        Assert.False(string.IsNullOrEmpty(id));
+
+        var get = await c.GetAsync($"/share/{id}");
+        Assert.Equal(HttpStatusCode.OK, get.StatusCode);
+        using var fetched = JsonDocument.Parse(await get.Content.ReadAsStringAsync());
+        Assert.Equal("check this pdf", fetched.RootElement.GetProperty("text").GetString());
+        Assert.Equal(("report.pdf", "application/pdf", "JVBERi0="), (
+            fetched.RootElement.GetProperty("files")[0].GetProperty("name").GetString(),
+            fetched.RootElement.GetProperty("files")[0].GetProperty("mediaType").GetString(),
+            fetched.RootElement.GetProperty("files")[0].GetProperty("data").GetString()));
+
+        // Consumed on first read.
+        Assert.Equal(HttpStatusCode.NotFound, (await c.GetAsync($"/share/{id}")).StatusCode);
+
+        // Latest fallback consumes the most recently staged share.
+        var post2 = await c.PostAsync("/share", new StringContent(JsonSerializer.Serialize(new { text = "https://example.com" }), Encoding.UTF8, "application/json"));
+        Assert.Equal(HttpStatusCode.Created, post2.StatusCode);
+        var latest = await c.GetAsync("/share/latest");
+        Assert.Equal(HttpStatusCode.OK, latest.StatusCode);
+        using var latestDoc = JsonDocument.Parse(await latest.Content.ReadAsStringAsync());
+        Assert.Equal("https://example.com", latestDoc.RootElement.GetProperty("text").GetString());
+        Assert.Equal(HttpStatusCode.NoContent, (await c.GetAsync("/share/latest")).StatusCode);
+    }
+
+    [Fact]
     public async Task Unknown_tokens_are_refused_everywhere_and_revocation_cuts_live_sockets()
     {
         using (var anon = Client())
         {
             Assert.Equal(HttpStatusCode.Unauthorized, (await anon.GetAsync("/sessions")).StatusCode);
             Assert.Equal(HttpStatusCode.Unauthorized, (await anon.GetAsync("/devices")).StatusCode);
+            Assert.Equal(HttpStatusCode.Unauthorized, (await anon.GetAsync("/share/latest")).StatusCode);
             Assert.Equal(HttpStatusCode.OK, (await anon.GetAsync("/mobile/xterm.js")).StatusCode);
         }
         using (var wrong = Client("nope"))

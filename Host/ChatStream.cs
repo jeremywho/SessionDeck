@@ -27,8 +27,10 @@ internal sealed class ChatStream
     /// 7: a viewer that attaches is given what is being said right now, and a turn that ends with something
     /// half said keeps it (<see cref="ChatLive"/>): every viewer shows the same whenever it attached. A host
     /// from before this can show a viewer that was watching more than one that was not; the pane says so.
+    /// 8: PDF document attachments (<c>type: "document"</c>): stripped from scrollback like images, and saved
+    /// to host disk for agents without native PDF blocks (ACP / Codex).
     /// </summary>
-    public const int Revision = 7;
+    public const int Revision = 8;
 
     /// <summary>Flags every chat launch carries; the session flags and the hook settings follow them.</summary>
     public const string ProtocolFlags = "-p --input-format stream-json --output-format stream-json --verbose --include-partial-messages --replay-user-messages --permission-prompt-tool stdio";
@@ -389,7 +391,7 @@ internal sealed class ChatStream
         }
         else if (node is System.Text.Json.Nodes.JsonObject obj)
         {
-            if (obj["type"] is System.Text.Json.Nodes.JsonValue type && type.TryGetValue<string>(out var kind) && kind == "image"
+            if (obj["type"] is System.Text.Json.Nodes.JsonValue type && type.TryGetValue<string>(out var kind) && kind is "image" or "document"
                 && obj["source"] is System.Text.Json.Nodes.JsonObject source
                 && source["data"] is System.Text.Json.Nodes.JsonValue data && data.TryGetValue<string>(out var bytes) && bytes.Length > 0)
             {

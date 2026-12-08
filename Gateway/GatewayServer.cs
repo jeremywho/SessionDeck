@@ -21,9 +21,17 @@ namespace SessionDeck.Gateway;
 internal sealed class GatewayServer : IAsyncDisposable
 {
     const int MaxBody = 64 * 1024;
+    const int MaxShareBody = 30 * 1024 * 1024;
+    const int MaxStagedShares = 8;
+    static readonly TimeSpan ShareTtl = TimeSpan.FromMinutes(15);
     const int RevokedClose = 4401;
     static readonly Regex SafeFile = new(@"^[A-Za-z0-9._-]+$", RegexOptions.Compiled);
     static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
+
+    sealed record StagedShareFile(string Name, string MediaType, string Data);
+    sealed record StagedShare(string Id, DateTime CreatedUtc, string Text, List<StagedShareFile> Files);
+    readonly object _sharesLock = new();
+    readonly List<StagedShare> _shares = new();
 
     readonly IPAddress _bind;
     readonly int _requestedPort;
@@ -213,6 +221,12 @@ internal sealed class GatewayServer : IAsyncDisposable
             case ("POST", "/read"):
                 await Read(s, r);
                 return;
+            case ("POST", "/share"):
+                await StageShare(s, r);
+                return;
+            case ("GET", "/share/latest"):
+                await TakeShare(s, null);
+                return;
             case ("GET", "/devices"):
                 await MiniHttp.WriteJson(s, 200, "OK", JsonSerializer.Serialize(_devices.Devices.Select(d => new { d.Id, d.Name, d.PairedAtUtc, d.LastSeenUtc }), Json));
                 return;
@@ -296,6 +310,12 @@ internal sealed class GatewayServer : IAsyncDisposable
             await MiniHttp.WriteStatus(s, ended ? 204 : 404, ended ? "No Content" : "Not Found");
             return;
         }
+        var shareById = Regex.Match(r.Path, @"^/share/([A-Za-z0-9-]+)$");
+        if (r.Method == "GET" && shareById.Success)
+        {
+            await TakeShare(s, shareById.Groups[1].Value);
+            return;
+        }
         var del = Regex.Match(r.Path, @"^/devices/([A-Za-z0-9]+)$");
         if (r.Method == "DELETE" && del.Success)
         {
@@ -334,6 +354,80 @@ internal sealed class GatewayServer : IAsyncDisposable
         if (sessionId.Length == 0 || sessionId.Length > 128) { await MiniHttp.WriteStatus(s, 400, "Bad Request"); return; }
         MarkRead(sessionId);
         await MiniHttp.WriteStatus(s, 204, "No Content");
+    }
+
+    /// <summary><c>POST /share</c>: stages shared files/text from an iOS Share Extension so the main app can attach them to the most recent chat.</summary>
+    async Task StageShare(NetworkStream s, MiniHttp.Request r)
+    {
+        if (long.TryParse(r.Header("Content-Length"), out var contentLen) && contentLen > MaxShareBody)
+        {
+            await MiniHttp.WriteJson(s, 413, "Payload Too Large", "{\"error\":\"share payload too large\"}");
+            return;
+        }
+        var body = await MiniHttp.ReadBody(s, r, MaxShareBody);
+        string text = "";
+        var files = new List<StagedShareFile>();
+        try
+        {
+            using var doc = JsonDocument.Parse(body);
+            if (doc.RootElement.ValueKind != JsonValueKind.Object) { await MiniHttp.WriteStatus(s, 400, "Bad Request"); return; }
+            if (doc.RootElement.TryGetProperty("text", out var t) && t.ValueKind == JsonValueKind.String) text = (t.GetString() ?? "").Trim();
+            if (doc.RootElement.TryGetProperty("files", out var list) && list.ValueKind == JsonValueKind.Array)
+                foreach (var item in list.EnumerateArray())
+                {
+                    if (item.ValueKind != JsonValueKind.Object) continue;
+                    string name = item.TryGetProperty("name", out var n) && n.ValueKind == JsonValueKind.String ? (n.GetString() ?? "").Trim() : "";
+                    string mediaType = item.TryGetProperty("mediaType", out var m) && m.ValueKind == JsonValueKind.String ? (m.GetString() ?? "").Trim() : "";
+                    string data = item.TryGetProperty("data", out var d) && d.ValueKind == JsonValueKind.String ? d.GetString() ?? "" : "";
+                    if (mediaType.Length > 0 && data.Length > 0) files.Add(new StagedShareFile(name, mediaType, data));
+                }
+        }
+        catch (JsonException) { await MiniHttp.WriteStatus(s, 400, "Bad Request"); return; }
+
+        if (text.Length == 0 && files.Count == 0)
+        {
+            await MiniHttp.WriteJson(s, 400, "Bad Request", "{\"error\":\"nothing to share\"}");
+            return;
+        }
+
+        string id = Guid.NewGuid().ToString("N");
+        var now = DateTime.UtcNow;
+        lock (_sharesLock)
+        {
+            _shares.RemoveAll(x => now - x.CreatedUtc > ShareTtl);
+            while (_shares.Count >= MaxStagedShares) _shares.RemoveAt(0);
+            _shares.Add(new StagedShare(id, now, text, files));
+        }
+        await MiniHttp.WriteJson(s, 201, "Created", JsonSerializer.Serialize(new { id }, Json));
+    }
+
+    async Task TakeShare(NetworkStream s, string? id)
+    {
+        StagedShare? found = null;
+        var now = DateTime.UtcNow;
+        lock (_sharesLock)
+        {
+            _shares.RemoveAll(x => now - x.CreatedUtc > ShareTtl);
+            int idx = id == null
+                ? _shares.Count - 1
+                : _shares.FindIndex(x => string.Equals(x.Id, id, StringComparison.OrdinalIgnoreCase));
+            if (idx >= 0)
+            {
+                found = _shares[idx];
+                _shares.RemoveAt(idx);
+            }
+        }
+        if (found == null)
+        {
+            await MiniHttp.WriteStatus(s, id == null ? 204 : 404, id == null ? "No Content" : "Not Found");
+            return;
+        }
+        await MiniHttp.WriteJson(s, 200, "OK", JsonSerializer.Serialize(new
+        {
+            id = found.Id,
+            text = found.Text,
+            files = found.Files.Select(f => new { name = f.Name, mediaType = f.MediaType, data = f.Data }).ToArray(),
+        }, Json));
     }
 
     async Task Pair(NetworkStream s, MiniHttp.Request r, DateTime now)

@@ -43,11 +43,14 @@ EOF
 generate() {
   write_secrets
   xcodegen generate --quiet
-  local sha count
+  local sha count plist
   sha="$(git rev-parse --short HEAD)"; count="$(git rev-list --count HEAD)"
-  /usr/libexec/PlistBuddy -c "Delete :SDCommit" SessionDeckMobile/Info.plist >/dev/null 2>&1 || true
-  /usr/libexec/PlistBuddy -c "Add :SDCommit string $sha" SessionDeckMobile/Info.plist
-  /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $count" SessionDeckMobile/Info.plist
+  for plist in SessionDeckMobile/Info.plist SessionDeckShare/Info.plist; do
+    [[ -f "$plist" ]] || continue
+    /usr/libexec/PlistBuddy -c "Delete :SDCommit" "$plist" >/dev/null 2>&1 || true
+    /usr/libexec/PlistBuddy -c "Add :SDCommit string $sha" "$plist"
+    /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $count" "$plist"
+  done
 }
 
 simulator_udid() {
@@ -67,10 +70,18 @@ build_device() {
   unlock_keychain
   rm -rf "$APP"
   mkdir -p "$DERIVED"
+  local asc_args=()
+  local asc_env="${SD_ASC_ENV:-$HOME/.appstoreconnect/tallyfoot.env}"
+  if [[ -r "$asc_env" ]]; then
+    source "$asc_env"
+    if [[ -n "${ASC_KEY_ID:-}" && -n "${ASC_ISSUER_ID:-}" && -f "${ASC_KEY_PATH:-}" ]]; then
+      asc_args=(-authenticationKeyPath "$ASC_KEY_PATH" -authenticationKeyID "$ASC_KEY_ID" -authenticationKeyIssuerID "$ASC_ISSUER_ID")
+    fi
+  fi
   set +e
   xcodebuild build -project "$PROJECT" -scheme SessionDeckMobile -configuration Debug \
     -destination "generic/platform=iOS" -derivedDataPath "$DERIVED" \
-    -allowProvisioningUpdates -allowProvisioningDeviceRegistration DEVELOPMENT_TEAM="$SD_TEAM" > "$DERIVED/build.log" 2>&1
+    -allowProvisioningUpdates -allowProvisioningDeviceRegistration "${asc_args[@]}" DEVELOPMENT_TEAM="$SD_TEAM" > "$DERIVED/build.log" 2>&1
   local rc=$?
   set -e
   grep -E "error:|BUILD|Signing Identity|Provisioning Profile" "$DERIVED/build.log" || true

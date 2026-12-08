@@ -1,3 +1,4 @@
+using System.IO;
 using System.Text;
 using System.Text.Json;
 using SessionDeck.Host;
@@ -550,6 +551,45 @@ public class AcpChatTests
         var image = Params(Sent(chat.FromViewer(onlyPicture, record, T0)).Single()).GetProperty("prompt").EnumerateArray().Single();
         Assert.Equal(("image", "image/jpeg"), (Str(image, "type"), Str(image, "mimeType")));
         Assert.Empty(chat.FromViewer(J(UserSays("")), record, T0));
+    }
+
+    [Fact]
+    public void A_pdf_is_saved_to_disk_for_the_agent_and_shown_as_a_document_block()
+    {
+        string attachDir = Path.Combine(Path.GetTempPath(), "sd-acp-pdf-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            var chat = new AcpChat("Agy", Cwd, "", "", "", "", attachmentsDir: attachDir);
+            var record = new HostRecord();
+            var hello = Sent(chat.Start()).Single();
+            var create = Sent(chat.FromCli(J(Response(Id(hello), AgyInit)), record, T0)).Single();
+            chat.FromCli(J(Response(Id(create), AgyNew)), record, T0);
+
+            string b64 = Convert.ToBase64String(Encoding.UTF8.GetBytes("%PDF-1.4\nhello"));
+            var line = J("""{"type":"user","message":{"role":"user","content":[{"type":"text","text":"summarize"},{"type":"document","title":"q4/report.pdf","source":{"type":"base64","media_type":"application/pdf","data":"DATA"}}]}}""".Replace("DATA", b64));
+            var sent = chat.FromViewer(line, record, T0);
+
+            var blocks = Params(Sent(sent).Single()).GetProperty("prompt");
+            Assert.Equal(2, blocks.GetArrayLength());
+            Assert.Equal(("text", "summarize"), (Str(blocks[0], "type"), Str(blocks[0], "text")));
+            string refText = Str(blocks[1], "text");
+            Assert.StartsWith("[Attached PDF: report.pdf -> ", refText);
+            string savedPath = refText["[Attached PDF: report.pdf -> ".Length..^1];
+            Assert.True(File.Exists(savedPath));
+            Assert.Equal("%PDF-1.4\nhello", File.ReadAllText(savedPath));
+
+            var shown = Kept(sent).Single().GetProperty("message").GetProperty("content");
+            Assert.Equal(("text", "summarize"), (Str(shown[0], "type"), Str(shown[0], "text")));
+            Assert.Equal(("document", "report.pdf", "application/pdf", ""), (
+                Str(shown[1], "type"),
+                Str(shown[1], "title"),
+                Str(shown[1].GetProperty("source"), "media_type"),
+                Str(shown[1].GetProperty("source"), "data")));
+        }
+        finally
+        {
+            try { if (Directory.Exists(attachDir)) Directory.Delete(attachDir, recursive: true); } catch { }
+        }
     }
 
     [Fact]

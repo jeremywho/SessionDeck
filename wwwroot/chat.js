@@ -8,6 +8,7 @@
   // The host revision (ChatStream.Revision) from which a viewer that attaches is given what is being said, and a turn
   // keeps what it left half said. Before it, a viewer that was watching can show more than one that was not.
   const HOST_REPLAYS = 7;
+  const HOST_DOCUMENTS = 8;
   const SOLO_TOOLS = new Set(['AskUserQuestion', 'ExitPlanMode', 'Agent', 'Task', 'Advisor']);
   // Tools the service runs for the model, by the name the pane shows: the advisor is a second model asked for a
   // review, and reads as a step of its own. Any other keeps the name it came with.
@@ -109,6 +110,7 @@
     return content.map(b => {
       if (b && b.type === 'text') return b.text || '';
       if (b && b.type === 'image') return '[image]';
+      if (b && b.type === 'document') return b.title ? `[PDF: ${b.title}]` : '[PDF]';
       return JSON.stringify(b);
     }).join('\n');
   }
@@ -239,11 +241,11 @@
     }
 
     // A message typed here, shown at once and matched with the session's own copy when that arrives.
-    // `images` are this viewer's own previews of what was attached; the session's copy carries none.
-    sent(text, images) {
+    // `images` are this viewer's own previews of what was attached; `docs` are attached PDF filenames.
+    sent(text, images, docs) {
       const at = this.now ? this.now() : null;
       this.clock(at);
-      const item = this.add({ kind: 'user', text, images: images || [], pending: true, at });
+      const item = this.add({ kind: 'user', text, images: images || [], docs: docs || [], pending: true, at });
       this.pending.push(item);
       return item;
     }
@@ -338,7 +340,10 @@
       if (line.parent_tool_use_id) return;
       const text = textOf(content);
       const imageCount = Array.isArray(content) ? content.filter(b => b && b.type === 'image').length : 0;
-      if (!text && !imageCount) return;
+      const docBlocks = Array.isArray(content) ? content.filter(b => b && b.type === 'document') : [];
+      const docCount = docBlocks.length;
+      const docs = docBlocks.map(b => typeof b.title === 'string' && b.title.trim() ? b.title.trim() : '').filter(Boolean);
+      if (!text && !imageCount && !docCount) return;
       const lead = text.trim();
       if (lead.startsWith(INTERRUPTED)) { this.settleDrafts(); this.add({ kind: 'note', tone: 'plain', text: 'Interrupted' }); return; }
       if (line.compactSummary) { this.add({ kind: 'note', tone: 'plain', text: 'Earlier conversation was summarized', detail: text }); return; }
@@ -352,7 +357,7 @@
         return;
       }
       if (!line.history) this.busy = true;
-      const i = this.pending.findIndex(p => p.text === text && (p.images || []).length === imageCount);
+      const i = this.pending.findIndex(p => p.text === text && (p.images || []).length === imageCount && (p.docs || []).length === docCount);
       if (i >= 0) {
         const item = this.pending.splice(i, 1)[0];
         item.pending = false;
@@ -361,7 +366,7 @@
         this.touch(item);
         return;
       }
-      this.add({ kind: 'user', text, imageCount, history: !!line.history, at: stampOf(line) });
+      this.add({ kind: 'user', text, imageCount, docCount, docs, history: !!line.history, at: stampOf(line) });
     }
 
     // What a subagent does while it runs, kept under the call that started it.
@@ -579,10 +584,13 @@
   // ---- what a viewer sends ----
 
   const Wire = {
-    // `content` is the text, or text and image blocks when something was attached.
+    // `content` is the text, or text and image/document blocks when something was attached.
     user: content => JSON.stringify({ type: 'user', message: { role: 'user', content }, parent_tool_use_id: null, session_id: '' }),
-    content: (text, images) => !images || !images.length ? text
-      : (text ? [{ type: 'text', text }] : []).concat(images.map(i => ({ type: 'image', source: { type: 'base64', media_type: i.mediaType, data: i.data } }))),
+    content: (text, attachments) => !attachments || !attachments.length ? text
+      : (text ? [{ type: 'text', text }] : []).concat(attachments.map(a =>
+        a.kind === 'document' || a.mediaType === 'application/pdf'
+          ? Object.assign({ type: 'document', source: { type: 'base64', media_type: a.mediaType || 'application/pdf', data: a.data } }, a.name ? { title: a.name } : {})
+          : { type: 'image', source: { type: 'base64', media_type: a.mediaType, data: a.data } })),
     // A change to the running session: set_model {model}, set_permission_mode {mode}, apply_flag_settings {settings:{effortLevel}}.
     set: (subtype, fields) => JSON.stringify({ type: 'control_request', request_id: SET_PREFIX + Date.now().toString(36) + Math.random().toString(36).slice(2, 8), request: Object.assign({ subtype }, fields) }),
     interrupt: () => JSON.stringify({ type: 'control_request', request_id: 'interrupt-' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8), request: { subtype: 'interrupt' } }),
@@ -1430,13 +1438,13 @@
     // Pasting is how an image gets in on a desktop; a phone has no such gesture worth relying on, so there is a button too.
     const picker = document.createElement('input');
     picker.type = 'file';
-    picker.accept = 'image/png,image/jpeg,image/gif,image/webp';
+    picker.accept = 'image/png,image/jpeg,image/gif,image/webp,application/pdf,.pdf';
     picker.multiple = true;
     picker.hidden = true;
     const addImage = h('button', 'chat-attach');
     addImage.type = 'button';
-    addImage.setAttribute('aria-label', 'Attach image');
-    addImage.title = 'Attach image';
+    addImage.setAttribute('aria-label', 'Attach image or PDF');
+    addImage.title = 'Attach image or PDF';
     addImage.innerHTML = '<svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path d="M8 3v10M3 8h10" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>';
     addImage.hidden = true;
     row.append(addImage, picker, modelPick, effortPick, modePick, stateText, action);
@@ -1833,6 +1841,17 @@
             node.appendChild(strip);
           } else if (item.imageCount) {
             node.appendChild(h('div', 'user-attached', item.imageCount === 1 ? '1 image attached' : `${item.imageCount} images attached`));
+          }
+          if (item.docs && item.docs.length) {
+            const strip = h('div', 'user-docs');
+            for (const name of item.docs) {
+              const pill = h('span', 'user-doc');
+              pill.append(h('span', 'doc-badge', 'PDF'), h('span', 'doc-name', name));
+              strip.appendChild(pill);
+            }
+            node.appendChild(strip);
+          } else if (item.docCount) {
+            node.appendChild(h('div', 'user-attached', item.docCount === 1 ? '1 PDF attached' : `${item.docCount} PDFs attached`));
           }
           return node;
         }
@@ -2432,16 +2451,21 @@
         runMcpCommand(mcpReq);
         return;
       }
-      let images = [];
+      if (taken.some(s => s.kind === 'document') && hostRevision > 0 && hostRevision < HOST_DOCUMENTS) {
+        model.add({ kind: 'note', tone: 'plain', text: 'Restart this session to attach PDFs: it was started by an older version.' });
+        schedule();
+        return;
+      }
+      let payloads = [];
       if (taken.length) {
         preparing = true;
         paintStatus();
-        try { images = await Promise.all(taken.map(s => s.ready)); }
+        try { payloads = await Promise.all(taken.map(s => s.ready)); }
         catch { preparing = false; paintShelf(); paintStatus(); return; }
         preparing = false;
       }
-      if (!sendLine(Wire.user(Wire.content(text, images)))) { paintStatus(); return; }
-      model.sent(text, taken.map(s => s.url));
+      if (!sendLine(Wire.user(Wire.content(text, payloads)))) { paintStatus(); return; }
+      model.sent(text, taken.filter(s => s.kind !== 'document').map(s => s.url), taken.filter(s => s.kind === 'document').map(s => s.name || 'document.pdf'));
       shots = [];
       setBox('');
       keepDraft();
@@ -2454,7 +2478,17 @@
 
     function interrupt() { if (model.state === 'busy' || model.state === 'waiting') sendLine(Wire.interrupt()); }
 
-    // ---- attached images ----
+    // ---- attached images and PDFs ----
+
+    const MAX_PDF_BYTES = 20 * 1024 * 1024;
+    const isPdfFile = f => !!f && (f.type === 'application/pdf' || /\.pdf$/i.test(String(f.name || '')));
+    const isImageFile = f => !!f && typeof f.type === 'string' && f.type.startsWith('image/');
+    function formatFileSize(bytes) {
+      if (!Number.isFinite(bytes) || bytes <= 0) return '';
+      if (bytes < 1024) return `${bytes} B`;
+      if (bytes < 1024 * 1024) return `${Math.max(1, Math.round(bytes / 1024))} KB`;
+      return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+    }
 
     // The image as the session gets it: as pasted when it is a kind and size the API takes, else redrawn smaller.
     async function prepare(file) {
@@ -2479,12 +2513,42 @@
         r.onerror = () => fail(r.error);
         r.readAsDataURL(blob);
       });
-      return { mediaType: type, data };
+      return { kind: 'image', mediaType: type, data };
+    }
+
+    async function preparePdf(file) {
+      if (!file || file.size === 0) throw new Error('This PDF file is empty');
+      if (file.size > MAX_PDF_BYTES) throw new Error('PDF is too large (max 20 MB)');
+      const data = await new Promise((done, fail) => {
+        const r = new FileReader();
+        r.onload = () => done(String(r.result).split(',')[1] || '');
+        r.onerror = () => fail(r.error);
+        r.readAsDataURL(file);
+      });
+      if (!data) throw new Error('This PDF could not be read');
+      return { kind: 'document', mediaType: 'application/pdf', data, name: file.name || 'document.pdf', size: file.size };
     }
 
     function attach(files) {
+      let warnedOldPdf = false;
       for (const file of files) {
-        const shot = { id: nextShot++, url: URL.createObjectURL(file), error: '' };
+        if (isPdfFile(file)) {
+          if (connected && hostRevision > 0 && hostRevision < HOST_DOCUMENTS) {
+            if (!warnedOldPdf) {
+              warnedOldPdf = true;
+              model.add({ kind: 'note', tone: 'plain', text: 'Restart this session to attach PDFs: it was started by an older version.' });
+              schedule();
+            }
+            continue;
+          }
+          const name = file.name || 'document.pdf';
+          const shot = { id: nextShot++, kind: 'document', name, size: file.size || 0, url: '', error: '' };
+          shot.ready = preparePdf(file);
+          shot.ready.catch(err => { shot.error = err && err.message ? err.message : 'This PDF could not be read'; paintShelf(); paintStatus(); });
+          shots.push(shot);
+          continue;
+        }
+        const shot = { id: nextShot++, kind: 'image', name: file.name || '', size: file.size || 0, url: URL.createObjectURL(file), error: '' };
         shot.ready = prepare(file);
         shot.ready.catch(() => { shot.error = 'This image could not be read'; paintShelf(); paintStatus(); });
         shots.push(shot);
@@ -2493,29 +2557,91 @@
       paintStatus();
     }
 
+    function attachBase64(items, sharedText) {
+      const text = typeof sharedText === 'string' ? sharedText.trim() : '';
+      if (text) {
+        input.value = input.value.trim() ? input.value.replace(/\s+$/, '') + '\n' + text : text;
+        grow();
+        keepDraft();
+      }
+      const list = Array.isArray(items) ? items : [];
+      const toConvert = [];
+      let warnedOldPdf = false;
+      for (const item of list) {
+        if (!item || typeof item.data !== 'string' || !item.data) continue;
+        const mediaType = String(item.mediaType || '').toLowerCase();
+        const name = String(item.name || '');
+        const isPdf = mediaType === 'application/pdf' || /\.pdf$/i.test(name);
+        if (isPdf) {
+          if (connected && hostRevision > 0 && hostRevision < HOST_DOCUMENTS) {
+            if (!warnedOldPdf) {
+              warnedOldPdf = true;
+              model.add({ kind: 'note', tone: 'plain', text: 'Restart this session to attach PDFs: it was started by an older version.' });
+              schedule();
+            }
+            continue;
+          }
+          const size = Math.floor(item.data.length * 3 / 4);
+          const docName = name || 'document.pdf';
+          const shot = { id: nextShot++, kind: 'document', name: docName, size, url: '', error: '' };
+          if (size > MAX_PDF_BYTES) {
+            shot.error = 'PDF is too large (max 20 MB)';
+            shot.ready = Promise.reject(new Error(shot.error));
+            shot.ready.catch(() => { });
+          } else {
+            shot.ready = Promise.resolve({ kind: 'document', mediaType: 'application/pdf', data: item.data, name: docName, size });
+          }
+          shots.push(shot);
+        } else if (mediaType.startsWith('image/')) {
+          try {
+            const raw = atob(item.data);
+            const bytes = new Uint8Array(raw.length);
+            for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);
+            toConvert.push(new File([bytes], name || 'image.png', { type: mediaType }));
+          } catch { }
+        }
+      }
+      if (toConvert.length) attach(toConvert);
+      else { paintShelf(); paintStatus(); }
+      schedule();
+    }
+
     function paintShelf() {
       shelf.textContent = '';
       shelf.hidden = shots.length === 0;
       for (const shot of shots) {
-        const chip = h('div', 'shot' + (shot.error ? ' failed' : ''));
-        const img = document.createElement('img');
-        img.src = shot.url;
-        img.alt = 'Image to send';
+        const chip = h('div', 'shot' + (shot.kind === 'document' ? ' doc' : '') + (shot.error ? ' failed' : ''));
+        if (shot.kind === 'document') {
+          const card = h('div', 'doc-card');
+          card.appendChild(h('span', 'doc-badge', 'PDF'));
+          const meta = h('div', 'doc-meta');
+          meta.appendChild(h('span', 'doc-name', shot.name || 'document.pdf'));
+          const sizeLabel = formatFileSize(shot.size);
+          if (sizeLabel) meta.appendChild(h('span', 'doc-size', sizeLabel));
+          card.appendChild(meta);
+          chip.appendChild(card);
+        } else {
+          const img = document.createElement('img');
+          img.src = shot.url;
+          img.alt = 'Image to send';
+          chip.appendChild(img);
+        }
         const remove = h('button', 'shot-remove', '×');
         remove.type = 'button';
-        remove.setAttribute('aria-label', 'Remove image');
-        remove.title = 'Remove image';
-        remove.addEventListener('click', () => { shots = shots.filter(s => s !== shot); URL.revokeObjectURL(shot.url); paintShelf(); paintStatus(); input.focus(); });
-        chip.append(img, remove);
+        remove.setAttribute('aria-label', shot.kind === 'document' ? 'Remove PDF' : 'Remove image');
+        remove.title = shot.kind === 'document' ? 'Remove PDF' : 'Remove image';
+        remove.addEventListener('click', () => { shots = shots.filter(s => s !== shot); if (shot.url) URL.revokeObjectURL(shot.url); paintShelf(); paintStatus(); input.focus(); });
+        chip.appendChild(remove);
         if (shot.error) chip.appendChild(h('span', 'shot-error', shot.error));
         shelf.appendChild(chip);
       }
     }
 
     // A paste that carries text is text, even when the clipboard also holds a picture of it (a copy from a document does that).
+    // Pasted PDF files are always attached even when the OS also puts the filename in text/plain.
     addImage.addEventListener('click', () => picker.click());
     picker.addEventListener('change', () => {
-      const files = Array.from(picker.files || []).filter(f => f.type.startsWith('image/'));
+      const files = Array.from(picker.files || []).filter(f => isImageFile(f) || isPdfFile(f));
       picker.value = '';
       if (files.length) attach(files);
       if (!opts.touch) input.focus();
@@ -2523,12 +2649,18 @@
 
     input.addEventListener('paste', ev => {
       const data = ev.clipboardData;
-      if (!data || Array.from(data.types).includes('text/plain')) return;
-      const files = Array.from(data.files).filter(f => f.type.startsWith('image/'));
+      if (!data) return;
+      const rawFiles = data.files && data.files.length
+        ? Array.from(data.files)
+        : Array.from(data.items || []).map(i => i && i.kind === 'file' ? i.getAsFile() : null).filter(Boolean);
+      const pdfs = rawFiles.filter(isPdfFile);
+      const hasPlainText = Array.from(data.types || []).includes('text/plain');
+      const imgs = hasPlainText ? [] : rawFiles.filter(isImageFile);
+      const files = pdfs.concat(imgs);
       if (!files.length) return;
       ev.preventDefault();
       // A host from before images were handled would keep the whole image in its scrollback and lose the conversation to it.
-      if (!hostTakesImages) { model.add({ kind: 'note', tone: 'plain', text: 'Restart this session to attach images: it was started by an older version.' }); schedule(); return; }
+      if (!hostTakesImages) { model.add({ kind: 'note', tone: 'plain', text: 'Restart this session to attach files: it was started by an older version.' }); schedule(); return; }
       attach(files);
     });
 
@@ -4187,6 +4319,7 @@
         paintStatus();
         keepDraft();
       },
+      attachBase64,
       kill() { if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: 'kill' })); },
       applyLook(look) {
         el.style.setProperty('--chat-mono', `"${look.font}", "Cascadia Code", Consolas, monospace`);
@@ -4213,7 +4346,7 @@
         clocks.delete(retime);
         endReload();
         try { if (ws) ws.close(); } catch { }
-        for (const shot of shots) URL.revokeObjectURL(shot.url);
+        for (const shot of shots) if (shot.url) URL.revokeObjectURL(shot.url);
         for (const item of model.items) for (const url of item.images || []) URL.revokeObjectURL(url);
       },
     };

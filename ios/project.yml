@@ -16,6 +16,10 @@ targets:
     platform: iOS
     sources:
       - SessionDeckMobile
+      - Shared
+    dependencies:
+      - target: SessionDeckShare
+        embed: true
     info:
       path: SessionDeckMobile/Info.plist
       properties:
@@ -31,12 +35,43 @@ targets:
         NSSpeechRecognitionUsageDescription: Speech recognition turns what you say into text for the session.
         NSAppTransportSecurity:
           NSAllowsLocalNetworking: true
+        CFBundleURLTypes:
+          - CFBundleTypeRole: Editor
+            CFBundleURLName: com.jeremywho.sessiondeck
+            CFBundleURLSchemes:
+              - sessiondeck
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.jeremywho.sessiondeck
         TARGETED_DEVICE_FAMILY: "1,2"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         INFOPLIST_KEY_UIApplicationSceneManifest_Generation: true
+  SessionDeckShare:
+    type: app-extension
+    platform: iOS
+    sources:
+      - SessionDeckShare
+      - Shared
+      - path: SessionDeckMobile/Generated/RelaySecrets.swift
+    info:
+      path: SessionDeckShare/Info.plist
+      properties:
+        CFBundleDisplayName: Session Deck
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.share-services
+          NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).ShareViewController
+          NSExtensionAttributes:
+            NSExtensionActivationRule:
+              NSExtensionActivationSupportsAttachmentsWithMaxCount: 10
+              NSExtensionActivationSupportsFileWithMaxCount: 10
+              NSExtensionActivationSupportsImageWithMaxCount: 10
+              NSExtensionActivationSupportsText: true
+              NSExtensionActivationSupportsWebURLWithMaxCount: 5
+              NSExtensionActivationSupportsWebPageWithMaxCount: 1
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.jeremywho.sessiondeck.share
+        TARGETED_DEVICE_FAMILY: "1,2"
   SessionDeckMobileTests:
     type: bundle.unit-test
     platform: iOS
@@ -64,6 +99,7 @@ schemes:
     build:
       targets:
         SessionDeckMobile: all
+        SessionDeckShare: all
         SessionDeckMobileTests: [test]
     run:
       config: Debug

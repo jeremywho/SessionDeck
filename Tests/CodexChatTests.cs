@@ -1,3 +1,4 @@
+using System.IO;
 using System.Text;
 using System.Text.Json;
 using SessionDeck.Host;
@@ -127,6 +128,44 @@ public class CodexChatTests
         var input = Sent(chat.FromViewer(withImage, record, T0)).Single().GetProperty("params").GetProperty("input");
         Assert.Equal(("image", "data:image/png;base64,QUJD"), (input[0].GetProperty("type").GetString(), input[0].GetProperty("url").GetString()));
         Assert.Empty(chat.FromViewer(J(UserSays("")), record, T0));
+    }
+
+    [Fact]
+    public void A_pdf_is_saved_to_disk_for_codex_and_echoes_back_as_a_document_block()
+    {
+        string attachDir = Path.Combine(Path.GetTempPath(), "sd-codex-pdf-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            var chat = new CodexChat(@"C:\work", "", "", "", CodexChat.Full, attachmentsDir: attachDir);
+            var record = new HostRecord();
+            var hello = Sent(chat.Start());
+            var next = Sent(chat.FromCli(J(Response(Id(hello[0]), "{}")), record, T0));
+            chat.FromCli(J(Response(Id(next.Single(m => Method(m) == "thread/start")), ThreadResult.Replace("THREAD", Thread))), record, T0);
+
+            string b64 = Convert.ToBase64String(Encoding.UTF8.GetBytes("%PDF-1.4\ncodex"));
+            var withPdf = J("""{"type":"user","message":{"role":"user","content":[{"type":"text","text":"read this"},{"type":"document","title":"spec.pdf","source":{"type":"base64","media_type":"application/pdf","data":"DATA"}}]}}""".Replace("DATA", b64));
+            var input = Sent(chat.FromViewer(withPdf, record, T0)).Single().GetProperty("params").GetProperty("input");
+            Assert.Equal(2, input.GetArrayLength());
+            Assert.Equal("read this", input[0].GetProperty("text").GetString());
+            string refText = input[1].GetProperty("text").GetString()!;
+            Assert.StartsWith("[Attached PDF: spec.pdf -> ", refText);
+            string savedPath = refText["[Attached PDF: spec.pdf -> ".Length..^1];
+            Assert.True(File.Exists(savedPath));
+            Assert.Equal("%PDF-1.4\ncodex", File.ReadAllText(savedPath));
+
+            string escapedRef = JsonEncodedText.Encode(refText).ToString();
+            var echo = chat.FromCli(J(Item("completed", "{\"type\":\"userMessage\",\"id\":\"u-pdf\",\"content\":[{\"type\":\"text\",\"text\":\"read this\"},{\"type\":\"text\",\"text\":\"" + escapedRef + "\"}]}")), record, T0);
+            var content = Kept(echo).Single().GetProperty("message").GetProperty("content");
+            Assert.Equal(("text", "read this"), (content[0].GetProperty("type").GetString(), content[0].GetProperty("text").GetString()));
+            Assert.Equal(("document", "spec.pdf", "application/pdf"), (
+                content[1].GetProperty("type").GetString(),
+                content[1].GetProperty("title").GetString(),
+                content[1].GetProperty("source").GetProperty("media_type").GetString()));
+        }
+        finally
+        {
+            try { if (Directory.Exists(attachDir)) Directory.Delete(attachDir, recursive: true); } catch { }
+        }
     }
 
     [Fact]

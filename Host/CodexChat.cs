@@ -28,6 +28,7 @@ internal sealed class CodexChat : IChatAgent
     sealed record Pending(string What, string Request = "", string Tag = "", string Uuid = "", string Session = "", string Name = "");
 
     readonly string _cwd;
+    readonly string? _attachmentsDir;
     readonly int _budget;
     readonly Dictionary<long, Pending> _pending = new();
     /// <summary>Requests for approval the app server is waiting on, by the id a viewer answers with: the JSON-RPC id, and whether it is for a file change.</summary>
@@ -42,9 +43,10 @@ internal sealed class CodexChat : IChatAgent
 
     /// <param name="session">The thread to resume, or empty to start one.</param>
     /// <param name="budget">How many bytes of earlier conversation the scrollback is started with.</param>
-    public CodexChat(string cwd, string session, string model, string effort, string mode, int budget = 2 * 1024 * 1024)
+    public CodexChat(string cwd, string session, string model, string effort, string mode, int budget = 2 * 1024 * 1024, string? attachmentsDir = null)
     {
         _cwd = cwd;
+        _attachmentsDir = attachmentsDir;
         _resume = session;
         _model = model;
         _effort = effort;
@@ -162,17 +164,23 @@ internal sealed class CodexChat : IChatAgent
         return effects;
     }
 
-    /// <summary>A viewer's message as the app server takes it: text, and images as data URLs.</summary>
-    static JsonElement Input(JsonElement content)
+    /// <summary>A viewer's message as the app server takes it: text, images as data URLs, and PDFs saved to disk.</summary>
+    JsonElement Input(JsonElement content)
     {
         var parts = new List<object>();
         if (content.ValueKind == JsonValueKind.String) { if (content.GetString() is { Length: > 0 } text) parts.Add(new { type = "text", text, text_elements = Array.Empty<object>() }); }
         else if (content.ValueKind == JsonValueKind.Array)
             foreach (var block in content.EnumerateArray())
             {
-                if (Text(block, "type") == "text" && Text(block, "text") is { Length: > 0 } said) parts.Add(new { type = "text", text = said, text_elements = Array.Empty<object>() });
-                else if (Text(block, "type") == "image" && Get(block, "source", out var source) && Text(source, "data") is { Length: > 0 } data)
+                string type = Text(block, "type");
+                if (type == "text" && Text(block, "text") is { Length: > 0 } said) parts.Add(new { type = "text", text = said, text_elements = Array.Empty<object>() });
+                else if (type == "image" && Get(block, "source", out var source) && Text(source, "data") is { Length: > 0 } data)
                     parts.Add(new { type = "image", url = $"data:{Text(source, "media_type")};base64,{data}" });
+                else if (type == "document" && Get(block, "source", out var docSource) && Text(docSource, "data") is { Length: > 0 } docData)
+                {
+                    if (ChatAttachments.SavePdf(Text(block, "title"), docData, _attachmentsDir) is { } saved)
+                        parts.Add(new { type = "text", text = ChatAttachments.FormatReference(saved.Name, saved.Path), text_elements = Array.Empty<object>() });
+                }
             }
         return JsonSerializer.SerializeToElement(parts);
     }
@@ -671,7 +679,13 @@ internal sealed class CodexChat : IChatAgent
             foreach (var part in content.EnumerateArray())
             {
                 string type = Text(part, "type");
-                if (type == "text") text += (text.Length > 0 ? "\n" : "") + Text(part, "text");
+                if (type == "text")
+                {
+                    var (clean, docs) = ChatAttachments.ExtractReferences(Text(part, "text"));
+                    if (clean.Length > 0) text += (text.Length > 0 ? "\n" : "") + clean;
+                    foreach (var name in docs)
+                        blocks.Add(new { type = "document", title = name, source = new { type = "base64", media_type = "application/pdf", data = "", omitted = 1 } });
+                }
                 // The picture itself stays out of the scrollback, as with Claude: megabytes no later viewer reads.
                 else if (type is "image" or "localImage") blocks.Add(new { type = "image", source = new { type = "base64", media_type = "", data = "", omitted = Text(part, "url").Length } });
             }
@@ -682,10 +696,16 @@ internal sealed class CodexChat : IChatAgent
 
     static string FirstText(JsonElement item)
     {
+        string? docFallback = null;
         if (Get(item, "content", out var content) && content.ValueKind == JsonValueKind.Array)
             foreach (var part in content.EnumerateArray())
-                if (Text(part, "type") == "text" && Text(part, "text") is { Length: > 0 } text) return text;
-        return "";
+                if (Text(part, "type") == "text" && Text(part, "text") is { Length: > 0 } text)
+                {
+                    var (clean, docs) = ChatAttachments.ExtractReferences(text);
+                    if (clean.Length > 0) return clean;
+                    if (docFallback == null && docs.Count > 0) docFallback = docs[0];
+                }
+        return docFallback ?? "";
     }
 
     List<byte[]> Chronological(JsonElement page, out string? next) => Chronological(page, out next, null, out _);

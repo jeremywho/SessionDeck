@@ -55,6 +55,7 @@ internal sealed class AcpChat : IChatAgent
     }
 
     readonly string _provider, _cwd;
+    readonly string? _attachmentsDir;
     readonly int _budget;
     readonly Dictionary<long, Pending> _pending = new();
     readonly Dictionary<string, OpenRequest> _open = new(StringComparer.Ordinal);
@@ -288,12 +289,13 @@ internal sealed class AcpChat : IChatAgent
     internal long LogMost = 64L * 1024 * 1024;
     internal const int PageBytes = 256 * 1024, PageLines = 400;
 
-    public AcpChat(string provider, string cwd, string session, string model, string effort, string mode, int budget = 2 * 1024 * 1024, IChatNames? names = null, IAgentDisk? disk = null)
+    public AcpChat(string provider, string cwd, string session, string model, string effort, string mode, int budget = 2 * 1024 * 1024, IChatNames? names = null, IAgentDisk? disk = null, string? attachmentsDir = null)
     {
         _names = names ?? new MemoryChatNames();
         _disk = disk ?? new NoAgentDisk();
         _provider = provider;
         _cwd = cwd;
+        _attachmentsDir = attachmentsDir;
         _resume = session;
         _wantModel = model;
         _wantEffort = effort;
@@ -457,17 +459,23 @@ internal sealed class AcpChat : IChatAgent
         if (!_titled && FirstText(prompt) is { Length: > 0 } first) { _titled = true; Title(Short(first), record, effects); }
     }
 
-    /// <summary>A viewer's message as ACP content blocks: text, and images with their bytes.</summary>
-    static JsonElement Prompt(JsonElement content)
+    /// <summary>A viewer's message as ACP content blocks: text, images with their bytes, and PDFs saved to disk.</summary>
+    JsonElement Prompt(JsonElement content)
     {
         var blocks = new List<object>();
         if (content.ValueKind == JsonValueKind.String) { if (content.GetString() is { Length: > 0 } text) blocks.Add(new { type = "text", text }); }
         else if (content.ValueKind == JsonValueKind.Array)
             foreach (var block in content.EnumerateArray())
             {
-                if (Text(block, "type") == "text" && Text(block, "text") is { Length: > 0 } said) blocks.Add(new { type = "text", text = said });
-                else if (Text(block, "type") == "image" && Get(block, "source", out var source) && Text(source, "data") is { Length: > 0 } data)
+                string type = Text(block, "type");
+                if (type == "text" && Text(block, "text") is { Length: > 0 } said) blocks.Add(new { type = "text", text = said });
+                else if (type == "image" && Get(block, "source", out var source) && Text(source, "data") is { Length: > 0 } data)
                     blocks.Add(new { type = "image", mimeType = Text(source, "media_type"), data });
+                else if (type == "document" && Get(block, "source", out var docSource) && Text(docSource, "data") is { Length: > 0 } docData)
+                {
+                    if (ChatAttachments.SavePdf(Text(block, "title"), docData, _attachmentsDir) is { } saved)
+                        blocks.Add(new { type = "text", text = ChatAttachments.FormatReference(saved.Name, saved.Path) });
+                }
             }
         return JsonSerializer.SerializeToElement(blocks);
     }
@@ -1979,9 +1987,15 @@ internal sealed class AcpChat : IChatAgent
 
     static string FirstText(JsonElement prompt)
     {
+        string? docFallback = null;
         foreach (var block in prompt.EnumerateArray())
-            if (Text(block, "type") == "text" && Text(block, "text") is { Length: > 0 } text) return text;
-        return "";
+            if (Text(block, "type") == "text" && Text(block, "text") is { Length: > 0 } text)
+            {
+                var (clean, docs) = ChatAttachments.ExtractReferences(text);
+                if (clean.Length > 0) return clean;
+                if (docFallback == null && docs.Count > 0) docFallback = docs[0];
+            }
+        return docFallback ?? "";
     }
 
     /// <summary>What was first said in replayed lines, for a conversation the agent gave no name.</summary>
@@ -2001,14 +2015,20 @@ internal sealed class AcpChat : IChatAgent
 
     // ---- lines ----
 
-    /// <summary>What was said to the agent, as a viewer reads it: the words, and a picture as a picture that is not kept.</summary>
+    /// <summary>What was said to the agent, as a viewer reads it: the words, and pictures or documents without their bytes.</summary>
     static byte[] UserLine(string id, JsonElement prompt, bool history)
     {
         var blocks = new List<object>();
         string text = "";
         foreach (var block in prompt.EnumerateArray())
         {
-            if (Text(block, "type") == "text") text += (text.Length > 0 ? "\n" : "") + Text(block, "text");
+            if (Text(block, "type") == "text")
+            {
+                var (clean, docs) = ChatAttachments.ExtractReferences(Text(block, "text"));
+                if (clean.Length > 0) text += (text.Length > 0 ? "\n" : "") + clean;
+                foreach (var name in docs)
+                    blocks.Add(new { type = "document", title = name, source = new { type = "base64", media_type = "application/pdf", data = "", omitted = 1 } });
+            }
             else if (Text(block, "type") == "image") blocks.Add(new { type = "image", source = new { type = "base64", media_type = Text(block, "mimeType"), data = "", omitted = Text(block, "data").Length } });
         }
         object content = text;

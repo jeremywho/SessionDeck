@@ -282,6 +282,18 @@ public class ChatStreamTests : IDisposable
         var history = History(path, 1 << 20).Single();
         Assert.True(history.Length < 400);
         Assert.Equal(5000, Line(Encoding.UTF8.GetString(history)).GetProperty("message").GetProperty("content")[1].GetProperty("source").GetProperty("omitted").GetInt32());
+
+        // PDF documents go the same way: base64 bytes stay out of scrollback while title and media_type survive.
+        var pdfLine = Encoding.UTF8.GetBytes("""{"type":"user","isReplay":true,"message":{"role":"user","content":[{"type":"text","text":"summarize"},{"type":"document","title":"report.pdf","source":{"type":"base64","media_type":"application/pdf","data":"DATA"}}]}}""".Replace("DATA", data));
+        var strippedPdf = Line(Encoding.UTF8.GetString(ChatStream.WithoutImageData(pdfLine)));
+        var pdfBlock = strippedPdf.GetProperty("message").GetProperty("content")[1];
+        Assert.Equal(("document", "report.pdf", "", 5000, "application/pdf"), (
+            pdfBlock.GetProperty("type").GetString(),
+            pdfBlock.GetProperty("title").GetString(),
+            pdfBlock.GetProperty("source").GetProperty("data").GetString(),
+            pdfBlock.GetProperty("source").GetProperty("omitted").GetInt32(),
+            pdfBlock.GetProperty("source").GetProperty("media_type").GetString()));
+        Assert.True(ChatStream.WithoutImageData(pdfLine).Length < 450);
     }
 
     [Fact]

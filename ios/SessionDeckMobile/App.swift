@@ -28,11 +28,24 @@ struct RootView: View {
                 SessionsView()
             }
         }
+        .onOpenURL { url in
+            if let id = SharedInbox.shareId(from: url) {
+                Task { await gateway.receiveShare(id: id) }
+            }
+        }
         .onChange(of: scenePhase) { _, phase in
-            if phase == .active { Task { await gateway.choosePath(); await gateway.refresh(); await gateway.loadPage() } }
+            if phase == .active {
+                Task {
+                    await gateway.choosePath()
+                    await gateway.refresh()
+                    await gateway.loadPage()
+                    await gateway.receiveShare()
+                }
+            }
         }
         .task {
             AudioSessionLog.watch()
+            Task { await gateway.receiveShare() }
             if let text = LaunchOptions.clipboard { UIPasteboard.general.string = text; LaunchOptions.log("clipboard set to \(text.debugDescription)") }
             if LaunchOptions.openSettings, let url = URL(string: UIApplication.openSettingsURLString) {
                 try? await Task.sleep(nanoseconds: 1_000_000_000)

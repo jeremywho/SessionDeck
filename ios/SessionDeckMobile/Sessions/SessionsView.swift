@@ -21,6 +21,18 @@ struct SessionsView: View {
         return "Build \(version) (\(build)) \(commit)"
     }
 
+    private func routePendingShareIfReady() {
+        guard gateway.pendingShare != nil else { return }
+        if path.last?.opensAsChat == true { return }
+        let recent = SharedInbox.lastSession()
+        guard let target = GatewayStore.mostRecentChatSession(
+            in: gateway.sessions,
+            preferredHostId: recent?.hostId,
+            preferredSessionId: recent?.sessionId
+        ) else { return }
+        path = [target]
+    }
+
     private func start(_ provider: String, chat: Bool = false) {
         Task {
             do { awaitingHost = try await gateway.startSession(provider: provider, cwd: "", name: "", prompt: "", chat: chat) }
@@ -179,15 +191,19 @@ struct SessionsView: View {
             .alert("Could not start the session", isPresented: Binding(get: { startError != nil }, set: { if !$0 { startError = nil } })) {
                 Button("OK") { startError = nil }
             } message: { Text(startError ?? "") }
-            .task { await gateway.refresh(); await gateway.loadPage() }
+            .task { await gateway.refresh(); await gateway.loadPage(); routePendingShareIfReady() }
             .onChange(of: gateway.connected) { _, connected in
                 if connected { Task { await gateway.loadPage() } }
+            }
+            .onChange(of: gateway.pendingShare) { _, _ in
+                routePendingShareIfReady()
             }
             .onChange(of: gateway.sessions) { _, sessions in
                 if let hostId = awaitingHost, let entry = sessions.first(where: { $0.hostId == hostId }) {
                     awaitingHost = nil
                     if entry.opens { path = [entry] }
                 }
+                routePendingShareIfReady()
                 guard !autoOpened, let hostId = LaunchOptions.open, let entry = sessions.first(where: { $0.hostId == hostId }) else { return }
                 autoOpened = true
                 LaunchOptions.log("listed \(sessions.count) sessions, opening \(hostId)")

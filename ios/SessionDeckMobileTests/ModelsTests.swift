@@ -218,4 +218,48 @@ final class ModelsTests: XCTestCase {
         XCTAssertNil(Pairing.parseQR("sessiondeck://pair?host=&port=7420&code=X"))
         XCTAssertNil(Pairing.parseQR("sessiondeck://pair?host=a&port=notaport&code=X"))
     }
+
+    func testSharedInboxParsesShareURLsSanitizesFilenamesAndTracksLastSession() throws {
+        let suite = "sd-inbox-test-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        XCTAssertEqual(SharedInbox.sanitizedFilename("../q4/report", mediaType: "application/pdf"), "report.pdf")
+        XCTAssertEqual(SharedInbox.sanitizedFilename("", mediaType: "application/pdf"), "shared.pdf")
+        XCTAssertEqual(SharedInbox.sanitizedFilename("photo.jpg", mediaType: "image/jpeg"), "photo.jpg")
+
+        let shareURL = try XCTUnwrap(SharedInbox.shareURL(id: "abc123"))
+        XCTAssertEqual(SharedInbox.shareId(from: shareURL), "abc123")
+        XCTAssertNil(SharedInbox.shareId(from: URL(string: "sessiondeck://share?id=../escape")!))
+        XCTAssertNil(SharedInbox.shareId(from: URL(string: "https://example.com/share?id=abc123")!))
+
+        XCTAssertNil(SharedInbox.lastSession(defaults: defaults))
+        SharedInbox.recordLastSession(hostId: "h-42", sessionId: "s-42", name: "My Chat", defaults: defaults)
+        let saved = try XCTUnwrap(SharedInbox.lastSession(defaults: defaults))
+        XCTAssertEqual(saved.hostId, "h-42")
+        XCTAssertEqual(saved.sessionId, "s-42")
+        XCTAssertEqual(saved.name, "My Chat")
+    }
+
+    func testMostRecentChatSessionPrefersLastOpenedThenMostRecentlyActiveChat() throws {
+        func make(hostId: String, sessionId: String, stateSinceMs: Int64, readAtMs: Int64? = nil, kind: String = "chat", chatReady: Bool = true, exited: Bool = false) throws -> CatalogEntry {
+            let read = readAtMs.map { ",\"readAtMs\":\($0)" } ?? ""
+            let json = """
+            {"hostId":"\(hostId)","sessionId":"\(sessionId)","provider":"Agy","name":"\(hostId)","modelChip":"","effort":"","state":"Completed","stateSinceMs":\(stateSinceMs),"subagents":0,"group":"","groupOrder":0,"sortPriority":0,"cwd":"","hostExited":\(exited),"mobileReady":true,"kind":"\(kind)","chatReady":\(chatReady)\(read)}
+            """
+            return try JSONDecoder().decode(CatalogEntry.self, from: Data(json.utf8))
+        }
+
+        let older = try make(hostId: "h-old", sessionId: "s-old", stateSinceMs: 1000)
+        let newer = try make(hostId: "h-new", sessionId: "s-new", stateSinceMs: 5000)
+        let term = try make(hostId: "h-term", sessionId: "s-term", stateSinceMs: 9000, kind: "", chatReady: false)
+        let exited = try make(hostId: "h-dead", sessionId: "s-dead", stateSinceMs: 9999, exited: true)
+        let list = [older, newer, term, exited]
+
+        XCTAssertEqual(GatewayStore.mostRecentChatSession(in: list, preferredHostId: "h-old", preferredSessionId: nil)?.hostId, "h-old")
+        XCTAssertEqual(GatewayStore.mostRecentChatSession(in: list, preferredHostId: "missing", preferredSessionId: "s-old")?.hostId, "h-old")
+        XCTAssertEqual(GatewayStore.mostRecentChatSession(in: list, preferredHostId: "h-dead", preferredSessionId: nil)?.hostId, "h-new")
+        XCTAssertEqual(GatewayStore.mostRecentChatSession(in: list, preferredHostId: nil, preferredSessionId: nil)?.hostId, "h-new")
+        XCTAssertNil(GatewayStore.mostRecentChatSession(in: [term, exited], preferredHostId: nil, preferredSessionId: nil))
+    }
 }

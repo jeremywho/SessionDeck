@@ -2,6 +2,18 @@ import Foundation
 import Combine
 import CryptoKit
 
+struct SharedAttachItem: Equatable {
+    let name: String
+    let mediaType: String
+    let base64: String
+}
+
+struct PendingSharePayload: Equatable {
+    let id: String
+    let text: String
+    let items: [SharedAttachItem]
+}
+
 /// The phone's view of the gateway: the pairing, the live session list, and whether the feed is up.
 @MainActor
 final class GatewayStore: ObservableObject {
@@ -10,6 +22,7 @@ final class GatewayStore: ObservableObject {
     @Published private(set) var machine: MachineLoad?
     @Published private(set) var pages: [PhonePageInfo] = []
     @Published private(set) var connected = false
+    @Published var pendingShare: PendingSharePayload?
     var page: PhonePageInfo? { pages.first }
     @Published private(set) var lastError: String?
     @Published private(set) var viewed: [String: Date]
@@ -251,6 +264,51 @@ final class GatewayStore: ObservableObject {
         if let body = try? JSONEncoder().encode(["sessionId": sessionId]), let request = authorized("read", method: "POST", body: body) {
             Task { _ = try? await URLSession.shared.data(for: request) }
         }
+    }
+
+    func recordOpened(_ entry: CatalogEntry) {
+        guard entry.opensAsChat else { return }
+        SharedInbox.recordLastSession(
+            hostId: entry.hostId,
+            sessionId: entry.sessionId,
+            name: entry.name.isEmpty ? entry.provider : entry.name
+        )
+    }
+
+    func receiveShare(id: String? = nil) async {
+        guard let pairing else { return }
+        guard let loaded = await SharedInbox.fetchRemote(baseURL: pairing.baseURL, token: pairing.token, id: id) else { return }
+        if pendingShare?.id == loaded.id { return }
+        let items = loaded.files.map {
+            SharedAttachItem(name: $0.name, mediaType: $0.mediaType, base64: $0.data)
+        }
+        pendingShare = PendingSharePayload(id: loaded.id, text: loaded.text, items: items)
+    }
+
+    func consumePendingShare() -> PendingSharePayload? {
+        guard let share = pendingShare else { return nil }
+        pendingShare = nil
+        return share
+    }
+
+    /// Picks the default chat session to receive a shared file/link/text: the last chat opened here if still open,
+    /// otherwise the most recently active openable chat session.
+    nonisolated static func mostRecentChatSession(
+        in sessions: [CatalogEntry],
+        preferredHostId: String?,
+        preferredSessionId: String?
+    ) -> CatalogEntry? {
+        let chats = sessions.filter(\.opensAsChat)
+        guard !chats.isEmpty else { return nil }
+        if let hostId = preferredHostId, !hostId.isEmpty, let match = chats.first(where: { $0.hostId == hostId }) {
+            return match
+        }
+        if let sessionId = preferredSessionId, !sessionId.isEmpty, let match = chats.first(where: { $0.sessionId == sessionId }) {
+            return match
+        }
+        return chats.max { lhs, rhs in
+            max(lhs.stateSinceMs, lhs.readAtMs ?? 0) < max(rhs.stateSinceMs, rhs.readAtMs ?? 0)
+        } ?? chats.first
     }
 
     func markAllRead() {
