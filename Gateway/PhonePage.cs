@@ -40,9 +40,12 @@ internal sealed class PhonePage
     public IReadOnlyList<string> Paths { get; }
     /// <summary>True for a public HTTPS dashboard opened directly by the phone (never proxied by the gateway).</summary>
     public bool IsDirect { get; }
+    /// <summary>Optional same-origin path on a direct HTTPS dashboard where the phone POSTs <see cref="AuthToken"/> as a Bearer token to obtain a session cookie.</summary>
+    public string? AuthPath { get; }
+    public string? AuthToken { get; }
 
-    PhonePage(string id, string name, string icon, Uri page, IReadOnlyList<string> paths, bool isDirect) =>
-        (Id, Name, Icon, Page, Paths, IsDirect) = (id, name, icon, page, paths, isDirect);
+    PhonePage(string id, string name, string icon, Uri page, IReadOnlyList<string> paths, bool isDirect, string? authPath = null, string? authToken = null) =>
+        (Id, Name, Icon, Page, Paths, IsDirect, AuthPath, AuthToken) = (id, name, icon, page, paths, isDirect, authPath, authToken);
 
     /// <summary>The first loopback page the file names; null when there is no file or no loopback page.</summary>
     public static PhonePage? Load(string file)
@@ -99,7 +102,7 @@ internal sealed class PhonePage
             string id = parsed.Id;
             int suffix = 2;
             while (!used.Add(id)) id = $"{parsed.Id}-{suffix++}";
-            list.Add(id == parsed.Id ? parsed : new PhonePage(id, parsed.Name, parsed.Icon, parsed.Page, parsed.Paths, parsed.IsDirect));
+            list.Add(id == parsed.Id ? parsed : new PhonePage(id, parsed.Name, parsed.Icon, parsed.Page, parsed.Paths, parsed.IsDirect, parsed.AuthPath, parsed.AuthToken));
         }
         return list;
     }
@@ -140,7 +143,22 @@ internal sealed class PhonePage
             }
             if (direct && paths.Count > 0) return null;
         }
-        return new PhonePage(id, name, icon, page, paths, direct);
+
+        string? authPath = null;
+        string? authToken = null;
+        if (root.TryGetProperty("authPath", out var authPathProp) && authPathProp.ValueKind != JsonValueKind.Null)
+        {
+            if (!direct || authPathProp.ValueKind != JsonValueKind.String || authPathProp.GetString() is not { } rawAuthPath || !SafePath.IsMatch(rawAuthPath) || rawAuthPath.Contains("..")) return null;
+            authPath = rawAuthPath;
+        }
+        if (root.TryGetProperty("token", out var tokenProp) && tokenProp.ValueKind != JsonValueKind.Null)
+        {
+            if (!direct || tokenProp.ValueKind != JsonValueKind.String || tokenProp.GetString() is not { } rawToken || rawToken.Length is 0 or > 256 || rawToken.Any(c => char.IsControl(c) || char.IsWhiteSpace(c))) return null;
+            authToken = rawToken;
+        }
+        if ((authPath == null) != (authToken == null)) return null;
+
+        return new PhonePage(id, name, icon, page, paths, direct, authPath, authToken);
     }
 
     static string Slugify(string name)

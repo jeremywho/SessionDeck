@@ -291,10 +291,19 @@ public class PhonePageTests : IAsyncDisposable
             pages = new object[]
             {
                 new { id = "usage", name = "LLM usage", icon = "chart.bar", url = $"http://127.0.0.1:{_fake.Port}/", paths = new[] { "/api/usage" } },
-                new { id = "fleet", name = "Fleet", icon = "server.rack", url = "https://fleet.0a.gg/" },
+                new { id = "fleet", name = "Fleet", icon = "server.rack", url = "https://fleet.0a.gg/", authPath = "/login/token", token = "secret-app-token" },
             },
         });
         Assert.Equal("LLM usage", PhonePage.Parse(wrapped)!.Name);
-        Assert.Equal(2, PhonePage.ParseAll(wrapped).Count);
+        var wrappedPages = PhonePage.ParseAll(wrapped);
+        Assert.Equal(2, wrappedPages.Count);
+        Assert.Equal(("/login/token", "secret-app-token"), (wrappedPages[1].AuthPath, wrappedPages[1].AuthToken));
+
+        // Auth config requires direct HTTPS and both authPath and token valid.
+        Assert.Empty(PhonePage.ParseAll("""[{ "name": "Bad", "url": "https://fleet.0a.gg/", "authPath": "/login/token" }]"""));
+        Assert.Empty(PhonePage.ParseAll("""[{ "name": "Bad", "url": "https://fleet.0a.gg/", "token": "tok" }]"""));
+        Assert.Empty(PhonePage.ParseAll("""[{ "name": "Bad", "url": "https://fleet.0a.gg/", "authPath": "/../evil", "token": "tok" }]"""));
+        Assert.Empty(PhonePage.ParseAll("""[{ "name": "Bad", "url": "https://fleet.0a.gg/", "authPath": "/login/token", "token": "bad token" }]"""));
+        Assert.Empty(PhonePage.ParseAll("""[{ "name": "Bad", "url": "http://127.0.0.1:8318/", "authPath": "/login/token", "token": "tok" }]"""));
     }
 }

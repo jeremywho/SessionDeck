@@ -75,19 +75,25 @@ struct PhonePageInfo: Codable, Equatable, Identifiable {
     let name: String
     let icon: String?
     let url: String?
+    let authPath: String?
+    let token: String?
 
     enum CodingKeys: String, CodingKey {
         case slug = "id"
         case name
         case icon
         case url
+        case authPath
+        case token
     }
 
-    init(slug: String? = nil, name: String, icon: String? = nil, url: String? = nil) {
+    init(slug: String? = nil, name: String, icon: String? = nil, url: String? = nil, authPath: String? = nil, token: String? = nil) {
         self.slug = slug
         self.name = name
         self.icon = icon
         self.url = url
+        self.authPath = authPath
+        self.token = token
     }
 
     var id: String { slug ?? name }
@@ -101,6 +107,15 @@ struct PhonePageInfo: Codable, Equatable, Identifiable {
     var directURL: URL? {
         guard let url, let parsed = URL(string: url), parsed.scheme?.lowercased() == "https", parsed.host != nil else { return nil }
         return parsed
+    }
+
+    /// Same-origin HTTPS token-login URL when configured for automatic app sign-in.
+    var authURL: URL? {
+        guard let base = directURL, let authPath, authPath.hasPrefix("/"), !authPath.hasPrefix("//"),
+              let resolved = URL(string: authPath, relativeTo: base)?.absoluteURL,
+              resolved.scheme?.lowercased() == "https",
+              resolved.host?.lowercased() == base.host?.lowercased() else { return nil }
+        return resolved
     }
 }
 

@@ -203,7 +203,7 @@ internal sealed class GatewayServer : IAsyncDisposable
                     machine = Machine(),
                     lan = LanBase(),
                     page = legacyPage is { } named ? new { name = named.Name } : null,
-                    pages = pages.Count > 0 ? pages.Select(p => new { id = p.Id, name = p.Name, icon = p.Icon, url = p.IsDirect ? p.Page.ToString() : null }).ToArray() : null,
+                    pages = pages.Count > 0 ? pages.Select(p => new { id = p.Id, name = p.Name, icon = p.Icon, url = p.IsDirect ? p.Page.ToString() : null, authPath = p.AuthPath, token = p.AuthToken }).ToArray() : null,
                 }, Json));
                 return;
             }

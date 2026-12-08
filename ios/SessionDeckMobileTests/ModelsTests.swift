@@ -130,15 +130,19 @@ final class ModelsTests: XCTestCase {
         XCTAssertNil(named.page?.directURL)
         XCTAssertEqual(named.page?.effectiveIcon, "chart.bar")
 
-        let multi = try JSONDecoder().decode(Meta.self, from: Data(#"{"folders":[],"providers":[],"page":{"name":"LLM usage"},"pages":[{"id":"usage","name":"LLM usage","icon":"chart.bar","url":null},{"id":"fleet","name":"Fleet","icon":"server.rack","url":"https://fleet.0a.gg/"}]}"#.utf8))
+        let multi = try JSONDecoder().decode(Meta.self, from: Data(#"{"folders":[],"providers":[],"page":{"name":"LLM usage"},"pages":[{"id":"usage","name":"LLM usage","icon":"chart.bar","url":null},{"id":"fleet","name":"Fleet","icon":"server.rack","url":"https://fleet.0a.gg/","authPath":"/login/token","token":"t0k"}]}"#.utf8))
         XCTAssertEqual(multi.allPages.count, 2)
         XCTAssertEqual(multi.allPages[0].id, "usage")
         XCTAssertNil(multi.allPages[0].directURL)
+        XCTAssertNil(multi.allPages[0].authURL)
         XCTAssertEqual(multi.allPages[1].id, "fleet")
         XCTAssertEqual(multi.allPages[1].effectiveIcon, "server.rack")
         XCTAssertEqual(multi.allPages[1].directURL?.absoluteString, "https://fleet.0a.gg/")
-        // Plain HTTP is never accepted as a direct page URL.
+        XCTAssertEqual(multi.allPages[1].authURL?.absoluteString, "https://fleet.0a.gg/login/token")
+        XCTAssertEqual(multi.allPages[1].token, "t0k")
+        // Plain HTTP and protocol-relative auth paths are rejected.
         XCTAssertNil(PhonePageInfo(slug: "bad", name: "Bad", url: "http://fleet.0a.gg/").directURL)
+        XCTAssertNil(PhonePageInfo(slug: "bad", name: "Bad", url: "https://fleet.0a.gg/", authPath: "//evil.example/x", token: "t").authURL)
 
         // None named, and a gateway from before there was such a thing.
         XCTAssertNil(try JSONDecoder().decode(Meta.self, from: Data(#"{"folders":[],"providers":[],"page":null}"#.utf8)).page)

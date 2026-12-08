@@ -17,7 +17,7 @@ struct PageSheet: View {
         NavigationStack {
             Group {
                 if let directURL = page.directURL {
-                    DirectPageWebView(url: directURL, reloads: reloads, backTrigger: backTrigger, canGoBack: $canGoBack)
+                    DirectPageWebView(url: directURL, authURL: page.authURL, token: page.token, reloads: reloads, backTrigger: backTrigger, canGoBack: $canGoBack)
                         .ignoresSafeArea(.container, edges: .bottom)
                 } else if let pairing = gateway.pairing {
                     PageWebView(pairing: pairing, pageId: page.slug, reloads: reloads)
@@ -154,8 +154,12 @@ struct PageWebView: UIViewRepresentable {
 }
 
 /// Interactive HTTPS dashboard opened directly with persistent cookies (e.g. Fleet at https://fleet.0a.gg).
+/// When `authURL` and `token` are configured, exchanges the Bearer token for the site's session cookie
+/// before loading (or if redirected to `/login`) so the phone opens straight into the dashboard.
 struct DirectPageWebView: UIViewRepresentable {
     let url: URL
+    let authURL: URL?
+    let token: String?
     let reloads: Int
     let backTrigger: Int
     @Binding var canGoBack: Bool
@@ -164,21 +168,94 @@ struct DirectPageWebView: UIViewRepresentable {
     final class Coordinator: NSObject, WKNavigationDelegate {
         let allowedHost: String
         let startURL: URL
+        let authURL: URL?
+        let token: String?
         var reloads = 0
         var backTrigger = 0
+        var didRetryAuth = false
         var setCanGoBack: (Bool) -> Void
 
-        init(url: URL, setCanGoBack: @escaping (Bool) -> Void) {
+        init(url: URL, authURL: URL?, token: String?, setCanGoBack: @escaping (Bool) -> Void) {
             self.allowedHost = (url.host ?? "").lowercased()
             self.startURL = url
+            self.authURL = authURL
+            self.token = token
             self.setCanGoBack = setCanGoBack
+        }
+
+        private func hasHostCookie(in webView: WKWebView) async -> Bool {
+            let cookies = await webView.configuration.websiteDataStore.httpCookieStore.allCookies()
+            let now = Date()
+            return cookies.contains { cookie in
+                let domain = cookie.domain.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
+                guard domain == allowedHost else { return false }
+                if let exp = cookie.expiresDate, exp <= now { return false }
+                return true
+            }
+        }
+
+        @discardableResult
+        private func bootstrapSession(in webView: WKWebView) async -> Bool {
+            guard let authURL, let token, !token.isEmpty else { return false }
+            let config = URLSessionConfiguration.ephemeral
+            config.httpShouldSetCookies = false
+            config.httpCookieAcceptPolicy = .never
+            let session = URLSession(configuration: config)
+            defer { session.finishTasksAndInvalidate() }
+            var req = URLRequest(url: authURL)
+            req.httpMethod = "POST"
+            req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+            req.timeoutInterval = 12
+            guard let (_, response) = try? await session.data(for: req),
+                  let http = response as? HTTPURLResponse,
+                  (200...299).contains(http.statusCode) else { return false }
+            let headers = Dictionary(uniqueKeysWithValues: http.allHeaderFields.compactMap { k, v -> (String, String)? in
+                guard let ks = k as? String, let vs = v as? String else { return nil }
+                return (ks, vs)
+            })
+            let cookies = HTTPCookie.cookies(withResponseHeaderFields: headers, for: authURL)
+            guard !cookies.isEmpty else { return false }
+            let store = webView.configuration.websiteDataStore.httpCookieStore
+            for cookie in cookies {
+                await store.setCookie(cookie)
+            }
+            return true
+        }
+
+        func startInitialLoad(in webView: WKWebView) {
+            Task { [weak self, weak webView] in
+                guard let self, let webView else { return }
+                if self.authURL != nil, let t = self.token, !t.isEmpty, !(await self.hasHostCookie(in: webView)) {
+                    self.didRetryAuth = true
+                    _ = await self.bootstrapSession(in: webView)
+                }
+                webView.load(URLRequest(url: self.startURL))
+            }
         }
 
         func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction, decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
             guard let target = navigationAction.request.url else { decisionHandler(.cancel); return }
             let scheme = target.scheme?.lowercased() ?? ""
             if scheme == "about" { decisionHandler(.allow); return }
-            if scheme == "https", target.host?.lowercased() == allowedHost { decisionHandler(.allow); return }
+            if scheme == "https", target.host?.lowercased() == allowedHost {
+                if navigationAction.targetFrame?.isMainFrame == true,
+                   target.path == "/login",
+                   !didRetryAuth, authURL != nil, let t = token, !t.isEmpty {
+                    didRetryAuth = true
+                    decisionHandler(.cancel)
+                    Task { [weak self, weak webView] in
+                        guard let self, let webView else { return }
+                        if await self.bootstrapSession(in: webView) {
+                            webView.load(URLRequest(url: self.startURL))
+                        } else {
+                            webView.load(URLRequest(url: target))
+                        }
+                    }
+                    return
+                }
+                decisionHandler(.allow)
+                return
+            }
             if navigationAction.navigationType == .linkActivated, scheme == "https" || scheme == "http" {
                 UIApplication.shared.open(target)
             }
@@ -203,7 +280,7 @@ struct DirectPageWebView: UIViewRepresentable {
     }
 
     func makeCoordinator() -> Coordinator {
-        Coordinator(url: url) { value in
+        Coordinator(url: url, authURL: authURL, token: token) { value in
             if canGoBack != value { canGoBack = value }
         }
     }
@@ -220,7 +297,7 @@ struct DirectPageWebView: UIViewRepresentable {
         view.backgroundColor = UIColor(red: 0x12 / 255.0, green: 0x12 / 255.0, blue: 0x11 / 255.0, alpha: 1)
         view.scrollView.backgroundColor = view.backgroundColor
         view.accessibilityIdentifier = "deck-page"
-        view.load(URLRequest(url: url))
+        context.coordinator.startInitialLoad(in: view)
         return view
     }
 
@@ -234,7 +311,7 @@ struct DirectPageWebView: UIViewRepresentable {
             if let current = uiView.url, current.scheme?.lowercased() == "https" {
                 uiView.reload()
             } else {
-                uiView.load(URLRequest(url: url))
+                context.coordinator.startInitialLoad(in: uiView)
             }
         }
     }
