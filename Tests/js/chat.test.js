@@ -1956,3 +1956,20 @@ test('mcpStatusInfo and mcpSummaryNote format server status clearly', () => {
     servers: [{ name: 'suno', transport: 'http', status: 'needs_auth', tools: [{ name: 'a' }, { name: 'b' }] }],
   }), /suno \(http, needs auth, 2 cached tools\)/);
 });
+
+test('goalStatusInfo, formatGoalMeta, and ChatModel.setGoal handle Codex goal states cleanly', () => {
+  const { goalStatusInfo, formatGoalMeta } = require('../../wwwroot/chat.js');
+  assert.deepEqual(goalStatusInfo('paused'), { label: 'Paused', tone: 'warn', canResume: true, canPause: false });
+  assert.deepEqual(goalStatusInfo('active'), { label: 'Active', tone: 'ok', canResume: false, canPause: true });
+  assert.deepEqual(goalStatusInfo('blocked'), { label: 'Blocked', tone: 'bad', canResume: true, canPause: false });
+  assert.deepEqual(goalStatusInfo('complete'), { label: 'Complete', tone: 'ok', canResume: false, canPause: false });
+  assert.equal(formatGoalMeta({ tokensUsed: 48436545, tokenBudget: null, timeUsedSeconds: 366186 }), '48.4M tokens · 101h');
+  assert.equal(formatGoalMeta({ tokensUsed: 1200000, tokenBudget: 5000000, timeUsedSeconds: 5400 }), '1.2M / 5.0M tokens · 1h 30m');
+
+  const m = new ChatModel();
+  assert.equal(m.goal, null);
+  m.setGoal({ type: 'goal', goal: { objective: 'Ship Axe-Fx parity', status: 'paused', tokensUsed: 1000, timeUsedSeconds: 120 } });
+  assert.deepEqual([m.goal.objective, m.goal.status, m.goal.tokensUsed], ['Ship Axe-Fx parity', 'paused', 1000]);
+  m.setGoal({ type: 'goal', goal: null });
+  assert.equal(m.goal, null);
+});

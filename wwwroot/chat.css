@@ -178,6 +178,28 @@
 .chat button.chat-to-latest:hover { color: var(--fg); }
 .chat button.chat-to-latest[hidden] { display: none; }
 .chat button.chat-to-latest.news::after { content: ""; position: absolute; top: 1px; right: 1px; width: 9px; height: 9px; border-radius: 50%; background: var(--pr-blue); }
+.chat .goal-bar { margin-bottom: 8px; padding: 8px 12px; background: var(--chat-raised); border: 1px solid var(--pr-line-strong); border-radius: 12px; display: flex; flex-direction: column; gap: 4px; }
+.chat .goal-bar[hidden] { display: none; }
+.chat .goal-row { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.chat .goal-bar.expanded .goal-row { align-items: flex-start; }
+.chat .goal-status { flex: none; display: inline-flex; align-items: center; gap: 5px; padding: 2px 8px; border-radius: 999px; font-size: 0.75em; font-weight: 600; letter-spacing: 0.01em; line-height: 1.4; background: var(--chat-tint); color: var(--fg2); user-select: none; }
+.chat .goal-dot { width: 7px; height: 7px; border-radius: 50%; background: currentColor; flex: none; }
+.chat .goal-status.ok { color: var(--pr-green); background: color-mix(in srgb, var(--pr-green) 16%, transparent); }
+.chat .goal-status.warn { color: var(--pr-amber); background: color-mix(in srgb, var(--pr-amber) 16%, transparent); }
+.chat .goal-status.bad { color: var(--pr-red); background: color-mix(in srgb, var(--pr-red) 16%, transparent); }
+.chat button.goal-text { flex: 1 1 auto; min-width: 0; padding: 0; margin: 0; border: 0; background: transparent; color: var(--fg); font: inherit; font-size: 0.875em; line-height: 1.45; text-align: left; cursor: pointer; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.chat .goal-bar.expanded button.goal-text { white-space: normal; overflow: visible; text-overflow: clip; overflow-wrap: anywhere; }
+.chat button.goal-text:hover { color: var(--fg); opacity: 0.9; }
+.chat .goal-actions { flex: none; display: inline-flex; align-items: center; gap: 6px; }
+.chat button.goal-btn { flex: none; padding: 3px 10px; border-radius: 7px; border: 1px solid var(--pr-line-strong); background: var(--chat-tint); color: var(--fg); font: inherit; font-size: 0.8125em; font-weight: 600; line-height: 1.35; cursor: pointer; }
+.chat button.goal-btn:hover:not(:disabled) { background: var(--chat-tint-strong); }
+.chat button.goal-btn.primary { background: var(--pr-blue); border-color: var(--pr-blue); color: var(--chat-onaccent); }
+.chat button.goal-btn.primary:hover:not(:disabled) { background: color-mix(in srgb, var(--pr-blue) 86%, var(--fg)); }
+.chat button.goal-btn.clear { padding: 3px 7px; color: var(--fg2); background: transparent; border-color: transparent; }
+.chat button.goal-btn.clear:hover:not(:disabled) { color: var(--fg); background: var(--chat-tint); }
+.chat button.goal-btn.clear.armed { color: var(--pr-red); border-color: var(--pr-red); background: color-mix(in srgb, var(--pr-red) 14%, transparent); padding: 3px 8px; }
+.chat button.goal-btn:disabled { opacity: 0.45; cursor: default; }
+.chat .goal-meta { color: var(--fg3); font-size: 0.75em; line-height: 1.3; padding-left: 2px; }
 .chat .composer { position: relative; background: var(--chat-raised); border: 1px solid var(--pr-line-strong); border-radius: 16px; padding: 12px 12px 8px 16px; }
 .chat .composer:focus-within { border-color: var(--pr-blue); }
 .chat .composer textarea { display: block; width: 100%; box-sizing: border-box; font: inherit; color: var(--fg); background: transparent; border: 0; outline: 0; padding: 0; margin: 0; resize: none; min-height: 1.65em; scrollbar-width: thin; }
@@ -334,6 +356,8 @@
 .pane.chat.touch .composer-state:empty { display: none; }
 .pane.chat.touch button.chat-to-latest { width: 40px; height: 40px; }
 .pane.chat.touch button.chat-attach { width: 36px; height: 36px; margin: 0; background: var(--chat-tint); }
+.pane.chat.touch .goal-bar { padding: 8px 10px; }
+.pane.chat.touch button.goal-btn { min-height: 30px; padding: 4px 10px; }
 .pane.chat.touch select.pick { max-width: 100%; min-height: 36px; font-size: 16px; padding: 6px 20px 6px 8px; border-radius: 8px; background-color: var(--chat-tint); background-position: right 6px center; }
 .pane.chat.touch .pick-ruler { font-size: 16px; }
 .pane.chat.touch button.chat-send { grid-column: 6; width: 40px; height: 40px; }

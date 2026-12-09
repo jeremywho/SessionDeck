@@ -962,10 +962,11 @@ internal static class HostProgram
                 if (data.Length > 0) client.Out.Writer.TryWrite((false, data));
                 if (_pipe != null)
                 {
-                    string catalog, settings;
-                    lock (_record) { catalog = _agent?.CatalogFrame() ?? _chat.CatalogFrame(); settings = _agent?.SettingsFrame() ?? _chat.SettingsFrame(); }
+                    string catalog, settings, goal;
+                    lock (_record) { catalog = _agent?.CatalogFrame() ?? _chat.CatalogFrame(); settings = _agent?.SettingsFrame() ?? _chat.SettingsFrame(); goal = _agent?.GoalFrame() ?? ""; }
                     if (catalog.Length > 0) client.Out.Writer.TryWrite((true, Encoding.UTF8.GetBytes(catalog)));
                     client.Out.Writer.TryWrite((true, Encoding.UTF8.GetBytes(settings)));
+                    if (goal.Length > 0) client.Out.Writer.TryWrite((true, Encoding.UTF8.GetBytes(goal)));
                     // After the scrollback, what is being said right now: this viewer then shows what the others do.
                     foreach (var said in _live?.Now() ?? new List<byte[]>()) client.Out.Writer.TryWrite((true, ChatStream.LiveFrame(said)));
                 }

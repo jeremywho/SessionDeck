@@ -177,7 +177,8 @@ public class CodexChatTests
         Assert.Empty(chat.FromViewer(J(UserSays("early")), record, T0));
         var next = Sent(chat.FromCli(J(Response(Id(hello[0]), "{}")), record, T0));
         var opened = Sent(chat.FromCli(J(Response(Id(next.Single(m => Method(m) == "thread/start")), ThreadResult.Replace("THREAD", Thread))), record, T0));
-        Assert.Equal(("turn/start", "early"), (Method(opened.Single()), opened.Single().GetProperty("params").GetProperty("input")[0].GetProperty("text").GetString()));
+        var startedTurn = opened.Single(m => Method(m) == "turn/start");
+        Assert.Equal(("turn/start", "early"), (Method(startedTurn), startedTurn.GetProperty("params").GetProperty("input")[0].GetProperty("text").GetString()));
     }
 
     const string Exec = """{"type":"commandExecution","id":"exec-1","command":"\"C:\\\\pwsh.exe\" -Command 'echo hi'","commandActions":[{"type":"unknown","command":"echo hi"}],"status":"STATUS","aggregatedOutput":OUTPUT,"exitCode":CODE}""";
@@ -359,7 +360,7 @@ public class CodexChatTests
         var resume = next.Single(m => Method(m) == "thread/resume");
         Assert.Equal((Thread, true), (resume.GetProperty("params").GetProperty("threadId").GetString(), resume.GetProperty("params").GetProperty("excludeTurns").GetBoolean()));
         var opened = chat.FromCli(J(Response(Id(resume), ThreadResult.Replace("THREAD", Thread).Replace("\"preview\":\"\"", "\"preview\":\"what was first asked\""))), record, T0);
-        var seed = Sent(opened).Single();
+        var seed = Sent(opened).Single(m => Method(m) == "thread/turns/list");
         Assert.Equal(("thread/turns/list", "desc", "full"), (Method(seed), seed.GetProperty("params").GetProperty("sortDirection").GetString(), seed.GetProperty("params").GetProperty("itemsView").GetString()));
         Assert.False(seed.GetProperty("params").TryGetProperty("cursor", out _));
 
@@ -410,7 +411,7 @@ public class CodexChatTests
         var chat = new CodexChat(@"C:\work", Thread, "", "", CodexChat.Full, budget: 600);
         var record = new HostRecord();
         var next = Sent(chat.FromCli(J(Response(Id(Sent(chat.Start())[0]), "{}")), record, T0));
-        var seed = Sent(chat.FromCli(J(Response(Id(next.Single(m => Method(m) == "thread/resume")), ThreadResult.Replace("THREAD", Thread))), record, T0)).Single();
+        var seed = Sent(chat.FromCli(J(Response(Id(next.Single(m => Method(m) == "thread/resume")), ThreadResult.Replace("THREAD", Thread))), record, T0)).Single(m => Method(m) == "thread/turns/list");
         var reset = chat.FromCli(J(Response(Id(seed), Page(null, Turn("t1", "completed", UserItem("u1", new string('a', 400)), AgentItem("a1", new string('b', 400)), UserItem("u2", "short"), AgentItem("a2", "tail"))))), record, T0)
             .Single(e => e.Kind == ChatEffectKind.Reset).Seed!;
         Assert.True(reset.Earlier);
@@ -458,7 +459,7 @@ public class CodexChatTests
         var resume = Sent(chat.Resume("r1", Other, "viewer-a")).Single();
         Assert.Equal(("thread/resume", Other), (Method(resume), resume.GetProperty("params").GetProperty("threadId").GetString()));
         Assert.Contains("already changing", Of(chat.Resume("r2", "33333333-3333-4333-8333-333333333333", "viewer-b").Single()).GetProperty("error").GetString());
-        var seed = Sent(chat.FromCli(J(Response(Id(resume), ThreadResult.Replace("THREAD", Other).Replace("\"name\":null", "\"name\":\"Named thread\"").Replace("gpt-6-astra", "gpt-6-luna"))), record, T0)).Single();
+        var seed = Sent(chat.FromCli(J(Response(Id(resume), ThreadResult.Replace("THREAD", Other).Replace("\"name\":null", "\"name\":\"Named thread\"").Replace("gpt-6-astra", "gpt-6-luna"))), record, T0)).Single(m => Method(m) == "thread/turns/list");
         // Nothing a viewer sees has changed yet, and the record still names the conversation being left.
         Assert.Equal(Thread, record.SessionId);
         var served = chat.FromCli(J(Response(Id(seed), Page(null, Turn("o1", "completed", UserItem("ou1", "said there"), AgentItem("oa1", "answered there"))))), record, T0);
@@ -525,7 +526,7 @@ public class CodexChatTests
         var (chat, record) = Open();
         var set = Sent(chat.Rename("n1", "for the one left", "viewer-a", record)).Single();
         var resume = Sent(chat.Resume("r1", Other, "viewer-a")).Single();
-        var seed = Sent(chat.FromCli(J(Response(Id(resume), ThreadResult.Replace("THREAD", Other).Replace("\"name\":null", "\"name\":\"Named thread\""))), record, T0)).Single();
+        var seed = Sent(chat.FromCli(J(Response(Id(resume), ThreadResult.Replace("THREAD", Other).Replace("\"name\":null", "\"name\":\"Named thread\""))), record, T0)).Single(m => Method(m) == "thread/turns/list");
         chat.FromCli(J(Response(Id(seed), Page(null, Turn("o1", "completed", UserItem("ou1", "said there"), AgentItem("oa1", "answered there"))))), record, T0);
         Assert.Equal((Other, "Named thread"), (record.SessionId, record.Title));
 
@@ -603,5 +604,56 @@ public class CodexChatTests
         Assert.Null(HostManager.FindOpenCodeExe(@"C:\Windows", npm.Contains));
         var native = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { @"D:\bin\opencode.exe" };
         Assert.Equal(@"D:\bin\opencode.exe", HostManager.FindOpenCodeExe(@"C:\Windows;D:\bin", native.Contains));
+    }
+
+    [Fact]
+    public void Goal_tracker_loads_on_thread_open_and_resumes_pauses_and_clears_via_codex_rpcs()
+    {
+        var chat = new CodexChat(@"C:\work", "", "", "", CodexChat.Full);
+        var record = new HostRecord();
+        var hello = Sent(chat.Start());
+        var next = Sent(chat.FromCli(J(Response(Id(hello[0]), "{}")), record, T0));
+        var opened = Sent(chat.FromCli(J(Response(Id(next.Single(m => Method(m) == "thread/start")), ThreadResult.Replace("THREAD", Thread))), record, T0));
+
+        // Opening a thread asks Codex for its active goal.
+        var goalGet = opened.Single(m => Method(m) == "thread/goal/get");
+        Assert.Equal(Thread, goalGet.GetProperty("params").GetProperty("threadId").GetString());
+
+        var loaded = chat.FromCli(J(Response(Id(goalGet), """{"goal":{"threadId":"THREAD","objective":"Ship Axe-Fx parity","status":"paused","tokenBudget":50000000,"tokensUsed":48436545,"timeUsedSeconds":366186,"createdAt":100,"updatedAt":200}}""".Replace("THREAD", Thread))), record, T0);
+        var frame = Of(loaded.Single(e => e.Kind == ChatEffectKind.Frame));
+        Assert.Equal("goal", Type(frame));
+        Assert.Equal(("Ship Axe-Fx parity", "paused", 50000000L, 48436545L), (
+            frame.GetProperty("goal").GetProperty("objective").GetString(),
+            frame.GetProperty("goal").GetProperty("status").GetString(),
+            frame.GetProperty("goal").GetProperty("tokenBudget").GetInt64(),
+            frame.GetProperty("goal").GetProperty("tokensUsed").GetInt64()));
+        Assert.Equal(frame.GetRawText(), chat.GoalFrame());
+
+        // Clicking Resume sends thread/goal/set with status=active, preserving objective and tokenBudget.
+        var resumeAsk = chat.FromViewer(J("""{"type":"control_request","request_id":"sd-set-g1","request":{"subtype":"set_goal","status":"active"}}"""), record, T0);
+        var setReq = Sent(resumeAsk).Single();
+        Assert.Equal("thread/goal/set", Method(setReq));
+        var sp = setReq.GetProperty("params");
+        Assert.Equal((Thread, "Ship Axe-Fx parity", "active", 50000000L, "user"), (
+            sp.GetProperty("threadId").GetString(),
+            sp.GetProperty("objective").GetString(),
+            sp.GetProperty("status").GetString(),
+            sp.GetProperty("tokenBudget").GetInt64(),
+            sp.GetProperty("origin").GetString()));
+
+        var setDone = chat.FromCli(J(Response(Id(setReq), """{"goal":{"threadId":"THREAD","objective":"Ship Axe-Fx parity","status":"active","tokenBudget":50000000,"tokensUsed":48436545,"timeUsedSeconds":366186,"createdAt":100,"updatedAt":201}}""".Replace("THREAD", Thread))), record, T0);
+        Assert.Equal("active", Of(setDone.Single(e => e.Kind == ChatEffectKind.Frame)).GetProperty("goal").GetProperty("status").GetString());
+        Assert.Equal("success", Passed(setDone).Single().GetProperty("response").GetProperty("subtype").GetString());
+
+        // Live thread/goal/updated notification updates the frame.
+        var pushed = chat.FromCli(J(Note("thread/goal/updated", """{"threadId":"THREAD","turnId":"t1","goal":{"threadId":"THREAD","objective":"Ship Axe-Fx parity","status":"complete","tokenBudget":null,"tokensUsed":49000000,"timeUsedSeconds":370000,"createdAt":100,"updatedAt":202}}""".Replace("THREAD", Thread))), record, T0);
+        Assert.Equal("complete", Of(pushed.Single(e => e.Kind == ChatEffectKind.Frame)).GetProperty("goal").GetProperty("status").GetString());
+
+        // Clicking Clear sends thread/goal/clear and broadcasts goal: null.
+        var clearAsk = chat.FromViewer(J("""{"type":"control_request","request_id":"sd-set-g2","request":{"subtype":"clear_goal"}}"""), record, T0);
+        var clearReq = Sent(clearAsk).Single();
+        Assert.Equal(("thread/goal/clear", Thread, "user"), (Method(clearReq), clearReq.GetProperty("params").GetProperty("threadId").GetString(), clearReq.GetProperty("params").GetProperty("origin").GetString()));
+        var cleared = chat.FromCli(J(Response(Id(clearReq), """{"cleared":true}""")), record, T0);
+        Assert.Equal(JsonValueKind.Null, Of(cleared.Single(e => e.Kind == ChatEffectKind.Frame)).GetProperty("goal").ValueKind);
     }
 }

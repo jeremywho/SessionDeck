@@ -94,4 +94,6 @@ internal interface IChatAgent
     List<ChatEffect> Rename(string request, string name, string tag, HostRecord record);
     string CatalogFrame();
     string SettingsFrame();
+    /// <summary>The thread's active goal frame when the agent tracks one, or empty when none is tracked.</summary>
+    string GoalFrame() => "";
 }

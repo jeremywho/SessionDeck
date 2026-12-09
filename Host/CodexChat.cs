@@ -25,7 +25,10 @@ internal sealed class CodexChat : IChatAgent
     const string RequestPrefix = "cx-";
     const int SeedTurns = 30, PageTurns = 30;
 
-    sealed record Pending(string What, string Request = "", string Tag = "", string Uuid = "", string Session = "", string Name = "");
+    sealed record Pending(string What, string Request = "", string Tag = "", string Uuid = "", string Session = "", string Name = "", string ViewerId = "");
+    sealed record GoalState(string Objective, string Status, long? TokenBudget, long TokensUsed, long TimeUsedSeconds, long CreatedAt, long UpdatedAt);
+
+    static readonly HashSet<string> GoalStatuses = new(StringComparer.Ordinal) { "active", "paused", "blocked", "usageLimited", "budgetLimited", "complete" };
 
     readonly string _cwd;
     readonly string? _attachmentsDir;
@@ -38,7 +41,8 @@ internal sealed class CodexChat : IChatAgent
     readonly Dictionary<string, string?> _pageBefore = new(StringComparer.Ordinal);
     readonly List<JsonElement> _waiting = new();
     long _next = 1;
-    string _thread = "", _resume, _turn = "", _model, _effort, _mode, _catalog = "";
+    string _thread = "", _resume, _turn = "", _model, _effort, _mode, _catalog = "", _goalFrame = "";
+    GoalState? _goal;
     bool _turnStarting, _titled;
 
     /// <param name="session">The thread to resume, or empty to start one.</param>
@@ -59,6 +63,8 @@ internal sealed class CodexChat : IChatAgent
     public string CatalogFrame() => _catalog;
 
     public string SettingsFrame() => JsonSerializer.Serialize(new { type = "settings", mode = _mode, model = _model, effort = _effort, resume = "" });
+
+    public string GoalFrame() => _goalFrame;
 
     // ---- to the app server ----
 
@@ -148,6 +154,33 @@ internal sealed class CodexChat : IChatAgent
                 string id = Text(line, "request_id");
                 if (!Get(line, "request", out var request)) break;
                 string subtype = Text(request, "subtype");
+                if (subtype == "set_goal")
+                {
+                    string status = Text(request, "status");
+                    string objective = Text(request, "objective") is { Length: > 0 } given ? given : (_goal?.Objective ?? "");
+                    long? budget = Get(request, "tokenBudget", out var tb) && tb.ValueKind == JsonValueKind.Number && tb.TryGetInt64(out long parsedBudget)
+                        ? parsedBudget : _goal?.TokenBudget;
+                    if (_thread.Length == 0 || objective.Length == 0 || !GoalStatuses.Contains(status))
+                    {
+                        effects.Add(Live(new { type = "control_response", response = new { subtype = "error", request_id = id, error = "There is no goal to update." } }));
+                        break;
+                    }
+                    effects.Add(Call("thread/goal/set", Clean(new Dictionary<string, object?>
+                    {
+                        ["threadId"] = _thread, ["objective"] = objective, ["status"] = status, ["tokenBudget"] = budget, ["origin"] = "user",
+                    }), new Pending("goal_set", ViewerId: id)));
+                    break;
+                }
+                if (subtype == "clear_goal")
+                {
+                    if (_thread.Length == 0)
+                    {
+                        effects.Add(Live(new { type = "control_response", response = new { subtype = "error", request_id = id, error = "There is no goal to clear." } }));
+                        break;
+                    }
+                    effects.Add(Call("thread/goal/clear", new { threadId = _thread, origin = "user" }, new Pending("goal_clear", ViewerId: id)));
+                    break;
+                }
                 bool done = true;
                 if (subtype == "interrupt") { if (_turn.Length > 0) effects.Add(Call("turn/interrupt", new { threadId = _thread, turnId = _turn }, new Pending("interrupt"))); }
                 else if (subtype == "set_model" && Text(request, "model") is { Length: > 0 } model) record.Model = _model = model;
@@ -311,6 +344,12 @@ internal sealed class CodexChat : IChatAgent
             case "thread/name/updated":
                 if (Text(p, "threadName") is { Length: > 0 } named) { _titled = true; Title(named, record, effects); }
                 break;
+            case "thread/goal/updated":
+                if (Get(p, "goal", out var updatedGoal)) SetGoal(ParseGoal(updatedGoal), effects);
+                break;
+            case "thread/goal/cleared":
+                SetGoal(null, effects);
+                break;
             case "error":
                 if (Get(p, "error", out var failed)) effects.Add(Durable(new { type = "system", subtype = "api_error", error = new { message = Text(failed, "message") } }));
                 break;
@@ -330,6 +369,42 @@ internal sealed class CodexChat : IChatAgent
         if (title.Length == 0 || record.Title == title) return;
         record.Title = title;
         effects.Add(Frame(JsonSerializer.Serialize(new { type = "title", title })));
+    }
+
+    void SetGoal(GoalState? goal, List<Effect> effects)
+    {
+        _goal = goal;
+        _goalFrame = goal == null
+            ? JsonSerializer.Serialize(new { type = "goal", goal = (object?)null })
+            : JsonSerializer.Serialize(new
+            {
+                type = "goal",
+                goal = new
+                {
+                    objective = goal.Objective,
+                    status = goal.Status,
+                    tokenBudget = goal.TokenBudget,
+                    tokensUsed = goal.TokensUsed,
+                    timeUsedSeconds = goal.TimeUsedSeconds,
+                    createdAt = goal.CreatedAt,
+                    updatedAt = goal.UpdatedAt,
+                },
+            });
+        effects.Add(Frame(_goalFrame));
+    }
+
+    static GoalState? ParseGoal(JsonElement el)
+    {
+        if (el.ValueKind != JsonValueKind.Object) return null;
+        string objective = Text(el, "objective");
+        string status = Text(el, "status");
+        if (objective.Length == 0 && status.Length == 0) return null;
+        long? tokenBudget = Get(el, "tokenBudget", out var tb) && tb.ValueKind == JsonValueKind.Number && tb.TryGetInt64(out long b) ? b : null;
+        long tokensUsed = Get(el, "tokensUsed", out var tu) && tu.ValueKind == JsonValueKind.Number && tu.TryGetInt64(out long u) ? u : 0;
+        long timeUsedSeconds = Get(el, "timeUsedSeconds", out var ts) && ts.ValueKind == JsonValueKind.Number && ts.TryGetInt64(out long s) ? s : 0;
+        long createdAt = Get(el, "createdAt", out var ca) && ca.ValueKind == JsonValueKind.Number && ca.TryGetInt64(out long c) ? c : 0;
+        long updatedAt = Get(el, "updatedAt", out var ua) && ua.ValueKind == JsonValueKind.Number && ua.TryGetInt64(out long up) ? up : 0;
+        return new GoalState(objective, status, tokenBudget, tokensUsed, timeUsedSeconds, createdAt, updatedAt);
     }
 
     /// <summary>Messages typed while there was no turn to add them to: the first starts one, and the rest wait for its id.</summary>
@@ -399,6 +474,7 @@ internal sealed class CodexChat : IChatAgent
                 _turn = "";
                 _toolsShown.Clear();
                 _pageBefore.Clear();
+                if (_goal != null || _goalFrame.Length > 0) SetGoal(null, effects);
                 // A session keeps the model and effort someone picked; otherwise it runs on what the conversation was on.
                 if (_model.Length == 0 || pending.What == "switch") _model = Text(result, "model") is { Length: > 0 } m ? m : _model;
                 if (_effort.Length == 0 || pending.What == "switch") _effort = Text(result, "reasoningEffort") is { Length: > 0 } e ? e : _effort;
@@ -410,6 +486,7 @@ internal sealed class CodexChat : IChatAgent
                 record.Effort = _effort;
                 record.PermissionMode = _mode;
                 effects.Add(Frame(SettingsFrame()));
+                effects.Add(Call("thread/goal/get", new { threadId = _thread }, new Pending("goal")));
                 if (resumed) effects.Add(Turns(null, new Pending("seed", pending.Request, pending.Tag, Session: title + "\n" + Text(thread, "path"))));
                 else
                 {
@@ -480,6 +557,33 @@ internal sealed class CodexChat : IChatAgent
                 // The thread may have been left meanwhile: the name is the one it was given for.
                 if (pending.Session == _thread) { _titled = true; Title(pending.Name, record, effects); }
                 effects.Add(new Effect(Kind.Reply, ChatSessions.RenamedFrame(pending.Request, pending.Name), pending.Tag));
+                break;
+            case "goal":
+                if (ok)
+                {
+                    var parsed = Get(result, "goal", out var g) ? ParseGoal(g) : null;
+                    if (parsed != null || _goal != null) SetGoal(parsed, effects);
+                }
+                break;
+            case "goal_set":
+                if (ok)
+                {
+                    if (Get(result, "goal", out var g) && ParseGoal(g) is { } parsed) SetGoal(parsed, effects);
+                    if (pending.ViewerId.Length > 0)
+                        effects.Add(Live(new { type = "control_response", response = new { subtype = "success", request_id = pending.ViewerId, response = new { } } }));
+                }
+                else if (pending.ViewerId.Length > 0)
+                    effects.Add(Live(new { type = "control_response", response = new { subtype = "error", request_id = pending.ViewerId, error = why.Length > 0 ? why : "Codex did not update the goal." } }));
+                break;
+            case "goal_clear":
+                if (ok)
+                {
+                    SetGoal(null, effects);
+                    if (pending.ViewerId.Length > 0)
+                        effects.Add(Live(new { type = "control_response", response = new { subtype = "success", request_id = pending.ViewerId, response = new { } } }));
+                }
+                else if (pending.ViewerId.Length > 0)
+                    effects.Add(Live(new { type = "control_response", response = new { subtype = "error", request_id = pending.ViewerId, error = why.Length > 0 ? why : "Codex did not clear the goal." } }));
                 break;
             case "turn":
                 if (ok && Get(result, "turn", out var turn)) _turn = Text(turn, "id");

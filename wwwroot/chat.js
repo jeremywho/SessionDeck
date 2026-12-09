@@ -149,6 +149,7 @@
       this.markAt = null;
       this.swarm = null;
       this.posted = new Set();
+      this.goal = null;
     }
 
     // Something was said at `at`. Times that go backwards (a queued message, results of calls made together) are
@@ -265,6 +266,20 @@
     setSettings(frame) {
       this.settings = { mode: frame.mode || '', model: frame.model || '', effort: frame.effort || '', resume: frame.resume || '' };
       if (this.settings.model) this.model = this.settings.model;
+    }
+
+    setGoal(frame) {
+      const g = frame && frame.goal && typeof frame.goal === 'object' ? frame.goal : null;
+      if (!g || (!g.objective && !g.status)) { this.goal = null; return; }
+      this.goal = {
+        objective: String(g.objective || ''),
+        status: String(g.status || ''),
+        tokenBudget: typeof g.tokenBudget === 'number' && g.tokenBudget > 0 ? g.tokenBudget : null,
+        tokensUsed: typeof g.tokensUsed === 'number' && g.tokensUsed >= 0 ? g.tokensUsed : 0,
+        timeUsedSeconds: typeof g.timeUsedSeconds === 'number' && g.timeUsedSeconds >= 0 ? g.timeUsedSeconds : 0,
+        createdAt: typeof g.createdAt === 'number' ? g.createdAt : 0,
+        updatedAt: typeof g.updatedAt === 'number' ? g.updatedAt : 0,
+      };
     }
 
     // A line kept in the host's scrollback: the conversation itself.
@@ -1204,7 +1219,50 @@
     if (input.value) input.value = '';
   }
 
-  const api = { HOST_REPLAYS, emptyBox, briefIsProse, thoughtGist, postFolds, swarmWord, swarmBoardAsked, isBoardShortcut, isOpenBoardHint, filterBoardPosts, sortBoardMembers, boardMemberState, boardOverview, parseShellArgs, mcpAsked, mcpStatusInfo, mcpSummaryNote, workingText, cellKind, mathAt, ChatModel, timeLabel, since, pauseBefore, PAUSE_MS, LineReader, Wire, toolBrief, textOf, commandQuery, matchCommands, modelInForce, shortModel, lineDiff, runOverview, alwaysOffer, planExits, planText, liveStep, taskRunning, asks, offeredCommands, renameAsked, skillsAsked, skillsNote, reloadNote, modelLabel, Recall, filterSessions, ago, startsOver, clampWide, diffKind };
+  function goalStatusInfo(status) {
+    switch (String(status || '')) {
+      case 'active': return { label: 'Active', tone: 'ok', canResume: false, canPause: true };
+      case 'paused': return { label: 'Paused', tone: 'warn', canResume: true, canPause: false };
+      case 'blocked': return { label: 'Blocked', tone: 'bad', canResume: true, canPause: false };
+      case 'usageLimited': return { label: 'Usage limited', tone: 'warn', canResume: true, canPause: false };
+      case 'budgetLimited': return { label: 'Budget limited', tone: 'warn', canResume: true, canPause: false };
+      case 'complete': return { label: 'Complete', tone: 'ok', canResume: false, canPause: false };
+      default: return { label: String(status || 'Goal'), tone: 'muted', canResume: false, canPause: false };
+    }
+  }
+
+  function formatGoalTokens(n) {
+    if (!Number.isFinite(n) || n <= 0) return '';
+    if (n >= 1e9) return `${(n / 1e9).toFixed(1)}B`;
+    if (n >= 1e6) return `${(n / 1e6).toFixed(1)}M`;
+    if (n >= 1e3) return `${Math.round(n / 1e3)}k`;
+    return String(Math.round(n));
+  }
+
+  function formatGoalDuration(seconds) {
+    if (!Number.isFinite(seconds) || seconds <= 0) return '';
+    const totalMin = Math.floor(seconds / 60);
+    if (totalMin < 1) return `${Math.round(seconds)}s`;
+    if (totalMin < 60) return `${totalMin}m`;
+    const hours = Math.floor(totalMin / 60);
+    const mins = totalMin % 60;
+    if (hours >= 24 || mins === 0) return `${hours}h`;
+    return `${hours}h ${mins}m`;
+  }
+
+  function formatGoalMeta(goal) {
+    if (!goal) return '';
+    const parts = [];
+    const used = formatGoalTokens(goal.tokensUsed);
+    const budget = formatGoalTokens(goal.tokenBudget);
+    if (used && budget) parts.push(`${used} / ${budget} tokens`);
+    else if (used) parts.push(`${used} tokens`);
+    const dur = formatGoalDuration(goal.timeUsedSeconds);
+    if (dur) parts.push(dur);
+    return parts.join(' · ');
+  }
+
+  const api = { HOST_REPLAYS, emptyBox, briefIsProse, thoughtGist, postFolds, swarmWord, swarmBoardAsked, isBoardShortcut, isOpenBoardHint, filterBoardPosts, sortBoardMembers, boardMemberState, boardOverview, parseShellArgs, mcpAsked, mcpStatusInfo, mcpSummaryNote, goalStatusInfo, formatGoalMeta, workingText, cellKind, mathAt, ChatModel, timeLabel, since, pauseBefore, PAUSE_MS, LineReader, Wire, toolBrief, textOf, commandQuery, matchCommands, modelInForce, shortModel, lineDiff, runOverview, alwaysOffer, planExits, planText, liveStep, taskRunning, asks, offeredCommands, renameAsked, skillsAsked, skillsNote, reloadNote, modelLabel, Recall, filterSessions, ago, startsOver, clampWide, diffKind };
   if (typeof module !== 'undefined' && module.exports) { module.exports = api; return; }
 
   // ================= the page side =================
@@ -1418,6 +1476,8 @@
 
     // The composer is one card: what is attached, the message, and under it the session's settings and the send button.
     const compose = h('div', 'chat-compose');
+    const goalBar = h('div', 'goal-bar');
+    goalBar.hidden = true;
     const card = h('div', 'composer');
     const menu = h('div', 'slash-menu');
     menu.setAttribute('role', 'listbox');
@@ -1456,12 +1516,12 @@
     toLatest.setAttribute('aria-label', 'Jump to the latest message');
     toLatest.innerHTML = '<svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path d="M8 3v10M3.5 8.5 8 13l4.5-4.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>';
     toLatest.hidden = true;
-    compose.append(toLatest, card);
+    compose.append(toLatest, goalBar, card);
     el.append(scroll, compose);
 
     const ARROW = '<svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path d="M8 13V3.5M3.5 8 8 3.5 12.5 8" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>';
     const SQUARE = '<svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><rect x="4" y="4" width="8" height="8" rx="1.5" fill="currentColor"/></svg>';
-    let shots = [], nextShot = 1, preparing = false, hostTakesImages = false, pickedModel = '', drawnCatalog = null, menuItems = [], menuActive = 0, menuClosedFor = null;
+    let shots = [], nextShot = 1, preparing = false, hostTakesImages = false, pickedModel = '', drawnCatalog = null, menuItems = [], menuActive = 0, menuClosedFor = null, goalExpanded = false, goalBusy = false, goalClearArmed = false, goalClearTimer = 0;
 
     const sendLine = line => { if (ws && ws.readyState === WebSocket.OPEN) { ws.send(JSON.stringify({ type: 'input', data: line + '\n' })); return true; } return false; };
 
@@ -1730,7 +1790,84 @@
       input.disabled = state === 'ended';
       input.placeholder = !choosing ? 'Message ' + model.catalog.agent : opts.touch ? 'Type to filter' : 'Type to filter, Enter to open, Esc to close';
       paintPickers(state);
+      paintGoal();
       if (mcpOpen) syncMcpTurnState();
+    }
+
+    function disarmGoalClear() {
+      if (goalClearTimer) { clearTimeout(goalClearTimer); goalClearTimer = 0; }
+      goalClearArmed = false;
+    }
+
+    function sendGoalAction(subtype, fields) {
+      if (goalBusy || !connected || model.state === 'ended') return;
+      goalBusy = true;
+      disarmGoalClear();
+      paintGoal();
+      if (!sendLine(Wire.set(subtype, fields))) {
+        goalBusy = false;
+        paintGoal();
+      }
+    }
+
+    function paintGoal() {
+      const g = model.goal;
+      goalBar.textContent = '';
+      if (!g) {
+        goalBar.hidden = true;
+        goalExpanded = false;
+        disarmGoalClear();
+        return;
+      }
+      goalBar.hidden = false;
+      goalBar.classList.toggle('expanded', goalExpanded);
+      const info = goalStatusInfo(g.status);
+      const top = h('div', 'goal-row');
+      const status = h('span', 'goal-status ' + info.tone);
+      status.append(h('span', 'goal-dot'), h('span', '', info.label));
+
+      const bodyBtn = h('button', 'goal-text', g.objective || 'Goal');
+      bodyBtn.type = 'button';
+      bodyBtn.title = goalExpanded ? 'Collapse goal' : (g.objective || 'Expand goal');
+      bodyBtn.setAttribute('aria-expanded', String(goalExpanded));
+      bodyBtn.addEventListener('click', () => { goalExpanded = !goalExpanded; paintGoal(); });
+
+      const actions = h('div', 'goal-actions');
+      const disabled = goalBusy || !connected || model.state === 'ended';
+      if (info.canResume) {
+        const resumeBtn = h('button', 'goal-btn primary', goalBusy ? 'Resuming…' : 'Resume');
+        resumeBtn.type = 'button';
+        resumeBtn.disabled = disabled;
+        resumeBtn.addEventListener('click', () => sendGoalAction('set_goal', { status: 'active' }));
+        actions.appendChild(resumeBtn);
+      } else if (info.canPause) {
+        const pauseBtn = h('button', 'goal-btn', goalBusy ? 'Pausing…' : 'Pause');
+        pauseBtn.type = 'button';
+        pauseBtn.disabled = disabled;
+        pauseBtn.addEventListener('click', () => sendGoalAction('set_goal', { status: 'paused' }));
+        actions.appendChild(pauseBtn);
+      }
+      const clearBtn = h('button', 'goal-btn clear' + (goalClearArmed ? ' armed' : ''), goalClearArmed ? 'Clear?' : '×');
+      clearBtn.type = 'button';
+      clearBtn.disabled = disabled;
+      clearBtn.title = goalClearArmed ? 'Click again to clear this goal' : 'Clear goal';
+      clearBtn.setAttribute('aria-label', goalClearArmed ? 'Confirm clear goal' : 'Clear goal');
+      clearBtn.addEventListener('click', () => {
+        if (goalClearArmed) { sendGoalAction('clear_goal', {}); return; }
+        goalClearArmed = true;
+        if (goalClearTimer) clearTimeout(goalClearTimer);
+        goalClearTimer = setTimeout(() => { goalClearTimer = 0; goalClearArmed = false; paintGoal(); }, 4000);
+        paintGoal();
+      });
+      actions.appendChild(clearBtn);
+
+      top.append(status, bodyBtn, actions);
+      goalBar.appendChild(top);
+
+      const meta = formatGoalMeta(g);
+      if (meta && (goalExpanded || !opts.touch)) {
+        goalBar.appendChild(h('div', 'goal-meta', meta));
+      }
     }
 
     function options(select, pairs, value) {
@@ -4242,7 +4379,7 @@
           if (msg.type === 'snapshot') {
             // A host that can move between conversations says whether what follows begins mid-line; before that, a
             // scrollback that did not start at its first byte always might.
-            if (startsOver(seq, epoch, msg)) { recall = new Recall(); recallSeeded = false; model.reset(); reader = new LineReader(msg.cut !== undefined ? !!msg.cut : msg.start > 0); paged = false; }
+            if (startsOver(seq, epoch, msg)) { recall = new Recall(); recallSeeded = false; model.reset(); goalBusy = false; disarmGoalClear(); reader = new LineReader(msg.cut !== undefined ? !!msg.cut : msg.start > 0); paged = false; }
             if ((msg.epoch || 0) !== epoch) resuming = '';
             epoch = msg.epoch || 0;
             hostRevision = msg.chat || 0;
@@ -4256,7 +4393,10 @@
             takeDraft(msg.session);
             if (msg.session) resetBoardForSession(msg.session);
             if (msg.title) post({ type: 'title', id, title: msg.title });
-          } else if (msg.type === 'live') model.live(msg.line);
+          } else if (msg.type === 'live') {
+            if (msg.line && msg.line.type === 'control_response') goalBusy = false;
+            model.live(msg.line);
+          }
           else if (msg.type === 'history') { gotEarlier(msg); return; }
           else if (msg.type === 'sessions') { gotSessions(msg); return; }
           else if (msg.type === 'resumed') notResumed(msg);
@@ -4264,6 +4404,7 @@
           else if (msg.type === 'commands') gotCommands(msg);
           else if (msg.type === 'catalog') { model.setCatalog(msg); paintMenu(); }
           else if (msg.type === 'settings') { hostTakesImages = true; model.setSettings(msg); }
+          else if (msg.type === 'goal') { goalBusy = false; disarmGoalClear(); model.setGoal(msg); }
           else if (msg.type === 'title') post({ type: 'title', id, title: msg.title });
           else if (msg.type === 'exit') { model.exited(msg.code); closed = true; if (boardOpen) renderBoard(); post({ type: 'exit', id, code: msg.code }); }
           schedule();
@@ -4278,6 +4419,8 @@
         if (ws !== sock) return;
         ws = null;
         connected = false;
+        goalBusy = false;
+        disarmGoalClear();
         asked = '';
         resuming = '';
         endReload();
@@ -4340,6 +4483,7 @@
         if (mcpAbort) { try { mcpAbort.abort(); } catch { } mcpAbort = null; }
         if (frame) cancelAnimationFrame(frame);
         if (later) clearTimeout(later);
+        disarmGoalClear();
         if (shownAgain) shownAgain.disconnect();
         resized.disconnect();
         widePanes.delete(applyWide);
