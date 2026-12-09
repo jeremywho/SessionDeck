@@ -1970,6 +1970,9 @@ test('goalStatusInfo, formatGoalMeta, and ChatModel.setGoal handle Codex goal st
   assert.equal(m.goal, null);
   m.setGoal({ type: 'goal', goal: { objective: 'Ship Axe-Fx parity', status: 'paused', tokensUsed: 1000, timeUsedSeconds: 120 } });
   assert.deepEqual([m.goal.objective, m.goal.status, m.goal.tokensUsed], ['Ship Axe-Fx parity', 'paused', 1000]);
+  // A transcript seed snapshot (epoch change -> model.reset()) must not wipe out a goal frame that arrived before turns finished loading.
+  m.reset();
+  assert.deepEqual([m.goal.objective, m.goal.status], ['Ship Axe-Fx parity', 'paused']);
   m.setGoal({ type: 'goal', goal: null });
   assert.equal(m.goal, null);
 });

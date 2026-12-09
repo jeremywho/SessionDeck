@@ -679,7 +679,13 @@ internal static class HostProgram
             _ringFloor = _ring.Clear();
             _chatEpoch++;
             byte[] snapshot = Encoding.UTF8.GetBytes(SnapshotJson(_ringFloor, _ringFloor, seed.Title, 0, 0, ChatStream.Kind, ChatStream.Revision, seed.Session, _chatEarlier, _chatEpoch));
-            foreach (var client in Clients) client.Out.Writer.TryWrite((true, snapshot));
+            string goal = _agent?.GoalFrame() ?? "";
+            byte[]? goalBytes = goal.Length > 0 ? Encoding.UTF8.GetBytes(goal) : null;
+            foreach (var client in Clients)
+            {
+                client.Out.Writer.TryWrite((true, snapshot));
+                if (goalBytes != null) client.Out.Writer.TryWrite((true, goalBytes));
+            }
             foreach (var line in seed.Lines) AppendChatLine(line);
         }
         Log($"serving {seed.Session} epoch={_chatEpoch}");

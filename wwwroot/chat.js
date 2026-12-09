@@ -122,6 +122,7 @@
       this.now = typeof now === 'function' ? now : null;
       this.catalog = { models: [], commands: [], modes: MODES, agent: 'Claude', reload: false };
       this.settings = { mode: '', model: '', effort: '', resume: '' };
+      this.goal = null;
       this.reset();
     }
 
@@ -149,7 +150,6 @@
       this.markAt = null;
       this.swarm = null;
       this.posted = new Set();
-      this.goal = null;
     }
 
     // Something was said at `at`. Times that go backwards (a queued message, results of calls made together) are

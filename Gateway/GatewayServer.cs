@@ -460,7 +460,7 @@ internal sealed class GatewayServer : IAsyncDisposable
             ".css" => "text/css; charset=utf-8",
             _ => "application/octet-stream",
         };
-        await MiniHttp.WriteBody(s, 200, "OK", type, ms.ToArray());
+        await MiniHttp.WriteBody(s, 200, "OK", type, ms.ToArray(), "Cache-Control: no-store\r\n");
     }
 
     async Task Events(NetworkStream s, MiniHttp.Request r, PairedDevice device)
