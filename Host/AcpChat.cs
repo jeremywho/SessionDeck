@@ -16,8 +16,9 @@ namespace SessionDeck.Host;
 /// notifications in between; text arrives in chunks with no end mark, so a message is whole when
 /// something else follows it; a past conversation is reopened with <c>session/load</c>, which
 /// replays all of it as updates before answering, so an earlier page is read from what is kept here; the
-/// model, effort and mode are <c>configOptions</c> the agent lists and the client sets; there is
-/// no adding to a running turn, so a message typed mid-turn waits for the turn to end.</para>
+/// model, effort and mode are <c>configOptions</c> the agent lists and the client sets; Antigravity
+/// accepts a second <c>session/prompt</c> mid-turn to steer a running turn (yielding the earlier
+/// request), while OpenCode waits for the current turn to end.</para>
 /// </summary>
 internal sealed class AcpChat : IChatAgent
 {
@@ -76,7 +77,11 @@ internal sealed class AcpChat : IChatAgent
     string _wantModel, _wantEffort, _wantMode;
     /// <summary>The conversation being reopened: until the agent answers, its updates are the past being replayed and not something happening now.</summary>
     string? _loading;
-    bool _prompting, _canList, _canLoad, _titled;
+    int _prompts;
+    bool _prompting => _prompts > 0;
+    bool _canList, _canLoad, _titled;
+    bool CanSteer => _provider == "Agy";
+    bool CanSendNow => _session.Length > 0 && _loading == null && !_tailing && !_resuming && _open.Count == 0 && (!_prompting || (CanSteer && !_stopping));
     /// <summary>The agent can be attached to a conversation again without replaying it (<c>session/resume</c>).</summary>
     bool _canResume;
     /// <summary>The open conversation is being attached to again and the agent has not answered: no turn is started meanwhile.</summary>
@@ -365,8 +370,7 @@ internal sealed class AcpChat : IChatAgent
                 if (!Get(line, "message", out var message) || !Get(message, "content", out var content)) break;
                 var prompt = Prompt(content);
                 if (prompt.GetArrayLength() == 0) break;
-                // There is no adding to a running turn in this protocol: what is typed meanwhile is the next turn.
-                if (_session.Length == 0 || _prompting || _loading != null || _tailing || _resuming || _open.Count > 0) _waiting.Add(prompt);
+                if (!CanSendNow) _waiting.Add(prompt);
                 else Send(prompt, record, now, effects);
                 // OpenCode's service can fail a session once and open it the next time: a message is reason to ask again.
                 if (_unopened) { _unopened = false; effects.Add(Open()); }
@@ -386,7 +390,11 @@ internal sealed class AcpChat : IChatAgent
                     ? allow ? ElicitAccept(asked.Questions!, answer) : new { action = "decline" }
                     : Chosen(asked.Options!, allow, always)));
                 effects.Add(new Effect(Kind.Durable, Encoding.UTF8.GetBytes(line.GetRawText())));
-                if (_open.Count == 0 && (_prompting || _unasked)) Status(record, "busy", now);
+                if (_open.Count == 0)
+                {
+                    if (_prompting || _unasked) Status(record, "busy", now);
+                    Next(record, now, effects);
+                }
                 break;
             case "control_request":
                 string id = Text(line, "request_id");
@@ -449,7 +457,7 @@ internal sealed class AcpChat : IChatAgent
         // What the agent was saying unasked comes before what is said to it now, as it did for anyone watching.
         Flush(false, effects);
         _unasked = false;
-        _prompting = true;
+        _prompts++;
         // The agent does not have to say back what it was told (Antigravity does, OpenCode does not): the message is shown as sent.
         effects.Add(new Effect(Kind.Durable, UserLine("u-" + ++_made, prompt, history: false)));
         effects.Add(Working());
@@ -1321,7 +1329,11 @@ internal sealed class AcpChat : IChatAgent
                 ? (object)new { action = "cancel" }
                 : Failed(tool) ? new { outcome = new { outcome = "cancelled" } } : Chosen(asked.Options!, true, false)));
             effects.Add(Durable(new { type = "control_cancel_request", request_id = key }));
-            if (_open.Count == 0 && (_prompting || _unasked)) Status(record, "busy", now);
+            if (_open.Count == 0)
+            {
+                if (_prompting || _unasked) Status(record, "busy", now);
+                Next(record, now, effects);
+            }
         }
         Keep(Line(new Dictionary<string, object?>
         {
@@ -1843,7 +1855,12 @@ internal sealed class AcpChat : IChatAgent
             }
             case "prompt":
             {
-                _prompting = false;
+                if (_prompts > 0) _prompts--;
+                if (_prompts > 0)
+                {
+                    if (!ok) effects.Add(Durable(new { type = "host", subtype = "note", text = why.Length > 0 ? why : $"{NameOf(_provider)} did not accept the message" }));
+                    break;
+                }
                 Flush(false, effects);
                 CancelAsked(effects);
                 string stop = ok ? Text(result, "stopReason") : "";
@@ -1966,7 +1983,7 @@ internal sealed class AcpChat : IChatAgent
     /// <summary>What was typed while there was no turn to start: the next one, now that there is.</summary>
     void Next(HostRecord record, DateTime now, List<Effect> effects)
     {
-        if (_session.Length == 0 || _prompting || _loading != null || _tailing || _resuming || _open.Count > 0 || _waiting.Count == 0) return;
+        if (!CanSendNow || _waiting.Count == 0) return;
         var prompt = _waiting[0];
         _waiting.RemoveAt(0);
         Send(prompt, record, now, effects);

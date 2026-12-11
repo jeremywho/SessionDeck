@@ -2879,4 +2879,89 @@ public class AcpChatTests
         Assert.Empty(chat.Outside(Swarmed(AgyId, members, Posted(3, "coordinator", "more")), record, After(13)));
         Assert.Equal(new[] { "swarm_roster", "swarm_post", "swarm_post" }, Kept(chat.Outside(Swarmed(AgyOther, members, Posted(1, "coordinator", "brief"), Posted(2, "parser", "on it")), record, After(14))).Select(Sub));
     }
+
+    [Fact]
+    public void Antigravity_steers_a_running_turn_with_a_second_prompt_and_keeps_the_turn_open_until_it_finishes()
+    {
+        var (chat, record, _) = OpenWith("Agy");
+        var first = Prompt(chat, record, "start swarm");
+        Assert.Equal("busy", record.AgentStatus);
+
+        var steered = chat.FromViewer(J(UserSays("check this right away")), record, T0.AddSeconds(2));
+        var second = Sent(steered).Single();
+        Assert.Equal(("session/prompt", "check this right away"), (Method(second), Str(Params(second).GetProperty("prompt")[0], "text")));
+        Assert.Equal("check this right away", Said(Kept(steered).Single()));
+        Assert.Equal("busy", record.AgentStatus);
+
+        var yielded = chat.FromCli(J(Response(Id(first), Stopped("end_turn"))), record, T0.AddSeconds(3));
+        Assert.Empty(Kept(yielded));
+        Assert.Equal("busy", record.AgentStatus);
+
+        chat.FromCli(J(Update(AgyId, Text("agent_message_chunk", "on it"))), record, T0.AddSeconds(4));
+        var done = chat.FromCli(J(Response(Id(second), Stopped("end_turn"))), record, T0.AddSeconds(5));
+        Assert.Equal(new[] { "assistant", "result" }, Kept(done).Select(Type));
+        Assert.Equal("on it", Said(Kept(done)[0]));
+        Assert.Equal(("idle", "Stop", T0.AddSeconds(5)), (record.AgentStatus, record.LastEvent, record.StatusAt));
+    }
+
+    [Fact]
+    public void Antigravity_holds_a_steer_while_a_permission_card_is_open_and_sends_it_once_answered()
+    {
+        var (chat, record, _) = OpenWith("Agy");
+        var first = Prompt(chat, record, "run command");
+        chat.FromCli(J(Update(AgyId, AgyRun)), record, T0);
+        chat.FromCli(J(AgyAsking("1")), record, T0.AddSeconds(1));
+        Assert.Equal("waiting", record.AgentStatus);
+
+        Assert.Empty(chat.FromViewer(J(UserSays("after that check logs")), record, T0.AddSeconds(2)));
+
+        var answered = chat.FromViewer(J(Answer("acp-1", """{"behavior":"allow","updatedInput":{}}""")), record, T0.AddSeconds(3));
+        var sent = Sent(answered);
+        Assert.Equal(2, sent.Count);
+        Assert.Equal("session/prompt", Method(sent[1]));
+        Assert.Equal("after that check logs", Str(Params(sent[1]).GetProperty("prompt")[0], "text"));
+        Assert.Equal("busy", record.AgentStatus);
+
+        Assert.Empty(Kept(chat.FromCli(J(Response(Id(first), Stopped("end_turn"))), record, T0.AddSeconds(4))));
+        Assert.Equal("busy", record.AgentStatus);
+
+        chat.FromCli(J(Update(AgyId, AgyRunDone)), record, T0.AddSeconds(4));
+        var done = chat.FromCli(J(Response(Id(sent[1]), Stopped("end_turn"))), record, T0.AddSeconds(5));
+        Assert.Equal(new[] { "result" }, Kept(done).Select(Type));
+        Assert.Equal("idle", record.AgentStatus);
+    }
+
+    [Fact]
+    public void Antigravity_waits_for_an_interrupt_before_sending_a_new_prompt()
+    {
+        var (chat, record, _) = OpenWith("Agy");
+        var first = Prompt(chat, record, "long task");
+        chat.FromViewer(J(Interrupt("i1")), record, T0.AddSeconds(1));
+
+        Assert.Empty(chat.FromViewer(J(UserSays("do this instead")), record, T0.AddSeconds(2)));
+
+        var cancelled = chat.FromCli(J(Response(Id(first), Stopped("cancelled"))), record, T0.AddSeconds(3));
+        var next = Sent(cancelled).Single();
+        Assert.Equal(("session/prompt", "do this instead"), (Method(next), Str(Params(next).GetProperty("prompt")[0], "text")));
+        Assert.Contains(Kept(cancelled), l => Type(l) == "user" && Said(l) == "[Request interrupted by user]");
+        Assert.Equal("busy", record.AgentStatus);
+    }
+
+    [Fact]
+    public void Antigravity_surfaces_a_rejected_steer_without_ending_the_running_turn()
+    {
+        var (chat, record, _) = OpenWith("Agy");
+        var first = Prompt(chat, record, "working");
+        var second = Sent(chat.FromViewer(J(UserSays("steer now")), record, T0.AddSeconds(1))).Single();
+
+        var rejected = chat.FromCli(J(Failure(Id(second), "the running prompt is waiting for a permission or question answer")), record, T0.AddSeconds(2));
+        var note = Kept(rejected).Single();
+        Assert.Equal(("host", "note"), (Type(note), Str(note, "subtype")));
+        Assert.Contains("waiting for a permission", Str(note, "text"));
+        Assert.Equal("busy", record.AgentStatus);
+
+        var done = chat.FromCli(J(Response(Id(first), Stopped("end_turn"))), record, T0.AddSeconds(3));
+        Assert.Equal(new[] { "result" }, Kept(done).Select(Type));
+        Assert.Equal("idle", record.AgentStatus);
+    }
 }

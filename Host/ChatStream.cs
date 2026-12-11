@@ -30,8 +30,9 @@ internal sealed class ChatStream
     /// 8: PDF document attachments (<c>type: "document"</c>): stripped from scrollback like images, and saved
     /// to host disk for agents without native PDF blocks (ACP / Codex).
     /// 9: Codex goal tracker (<c>thread/goal/*</c>): goal row above the composer with Resume, Pause, and Clear.
+    /// 10: Antigravity mid-turn steering (<c>session/prompt</c> sent immediately while a turn is running).
     /// </summary>
-    public const int Revision = 9;
+    public const int Revision = 10;
 
     /// <summary>Flags every chat launch carries; the session flags and the hook settings follow them.</summary>
     public const string ProtocolFlags = "-p --input-format stream-json --output-format stream-json --verbose --include-partial-messages --replay-user-messages --permission-prompt-tool stdio";
