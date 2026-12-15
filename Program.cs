@@ -26,6 +26,18 @@ internal static class Program
             return;
         }
 
+        if (args.Length > 0 && args[0] == "--sessions")
+        {
+            Environment.Exit(SessionSendCli.RunList(args[1..]));
+            return;
+        }
+
+        if (args.Length > 0 && args[0] == "--send")
+        {
+            Environment.Exit(SessionSendCli.RunSend(args[1..]));
+            return;
+        }
+
         if (args.Length == 3 && args[0] == "--hook")
         {
             try
