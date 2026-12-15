@@ -133,8 +133,8 @@ public class FreshEnvironmentTests
         Assert.False(SessionRow.IsEnvBehind(new SessionDeck.Host.HostRecord { Id = "h5", Provider = "Agy", HostPid = 0, RoutingEnv = null }, reg, _ => ""));
 
         // Profile/wrapper Claude sessions own their own endpoint and are excluded.
-        var swift = new SessionDeck.Host.HostRecord { Id = "h6", Provider = "Claude", Profile = "swift", RoutingEnv = "" };
-        Assert.False(SessionRow.IsEnvBehind(swift, reg));
+        var heretic = new SessionDeck.Host.HostRecord { Id = "h6", Provider = "Claude", Profile = "heretic", RoutingEnv = "" };
+        Assert.False(SessionRow.IsEnvBehind(heretic, reg));
     }
 
     [Fact]

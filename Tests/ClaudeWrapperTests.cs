@@ -8,7 +8,7 @@ namespace SessionDeck.Tests;
 public class ClaudeWrapperTests : IDisposable
 {
     readonly string _dir = Path.Combine(Path.GetTempPath(), "sd-wrapper-" + Guid.NewGuid().ToString("N"));
-    readonly Func<string?> _locator = ClaudeProfiles.SwiftScriptLocator;
+    readonly Func<string?> _locator = ClaudeProfiles.HereticScriptLocator;
     readonly Func<IReadOnlyList<string>> _others = SessionScanner.OtherConfigDirs;
 
     public ClaudeWrapperTests()
@@ -19,44 +19,44 @@ public class ClaudeWrapperTests : IDisposable
 
     public void Dispose()
     {
-        ClaudeProfiles.SwiftScriptLocator = _locator;
+        ClaudeProfiles.HereticScriptLocator = _locator;
         SessionScanner.OtherConfigDirs = _others;
         ClaudeProfiles.ForgetWrappers();
         try { Directory.Delete(_dir, true); } catch (IOException) { }
     }
 
     static readonly string UserHome = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
-    const string Script = "C:\\Tools\\bin\\claude-swift.cmd";
+    const string Script = "C:\\Tools\\bin\\claude-heretic.cmd";
     const string Id = "0b6f1c1e-5a53-4e0b-9a0a-3f2f8a6f1d11";
 
     const string Wrapper = """
         @echo off
         setlocal
-        set "CLAUDE_CONFIG_DIR=%USERPROFILE%\.claude-swift"
+        set "CLAUDE_CONFIG_DIR=%USERPROFILE%\.claude-heretic"
         set "ANTHROPIC_BASE_URL=http://model.example:11234"
-        set /p ANTHROPIC_AUTH_TOKEN=<"%USERPROFILE%\.claude-swift\key"
-        set "ANTHROPIC_DEFAULT_OPUS_MODEL=swift-1.5"
-        claude --model swift-1.5 %*
+        set /p ANTHROPIC_AUTH_TOKEN=<"%USERPROFILE%\.claude-heretic\key"
+        set "ANTHROPIC_DEFAULT_OPUS_MODEL=heretic"
+        claude --model heretic %*
         """;
 
     [Fact]
     public void The_config_folder_is_the_one_the_script_sets_whatever_its_line_endings()
     {
-        string expected = Path.Combine(UserHome, ".claude-swift");
+        string expected = Path.Combine(UserHome, ".claude-heretic");
         foreach (string text in new[] { Wrapper.Replace("\r\n", "\n"), Wrapper.Replace("\r\n", "\n").Replace("\n", "\r\n") })
         {
-            var w = ClaudeProfiles.Read("swift", Script, text)!;
-            Assert.Equal(("swift", Script, expected), (w.Profile, w.ScriptPath, w.ConfigDir));
+            var w = ClaudeProfiles.Read("heretic", Script, text)!;
+            Assert.Equal(("heretic", Script, expected), (w.Profile, w.ScriptPath, w.ConfigDir));
             Assert.Equal((Path.Combine(expected, "projects"), Path.Combine(expected, "sessions")), (w.ProjectsDir, w.SessionsDir));
         }
-        Assert.Equal(@"D:\cfg dir", ClaudeProfiles.Read("swift", Script, "SET CLAUDE_CONFIG_DIR=D:\\cfg dir\r\nclaude %*\r\n")!.ConfigDir);
-        Assert.Equal(@"D:\cfg", ClaudeProfiles.Read("swift", Script, "  @set \"claude_config_dir=D:\\cfg\"  \nclaude %*")!.ConfigDir);
+        Assert.Equal(@"D:\cfg dir", ClaudeProfiles.Read("heretic", Script, "SET CLAUDE_CONFIG_DIR=D:\\cfg dir\r\nclaude %*\r\n")!.ConfigDir);
+        Assert.Equal(@"D:\cfg", ClaudeProfiles.Read("heretic", Script, "  @set \"claude_config_dir=D:\\cfg\"  \nclaude %*")!.ConfigDir);
     }
 
     [Fact]
     public void A_script_that_sets_no_config_folder_uses_the_clis_own()
     {
-        var w = ClaudeProfiles.Read("swift", Script, "@echo off\r\nset \"ANTHROPIC_BASE_URL=http://model.example\"\r\nclaude %*\r\n")!;
+        var w = ClaudeProfiles.Read("heretic", Script, "@echo off\r\nset \"ANTHROPIC_BASE_URL=http://model.example\"\r\nclaude %*\r\n")!;
         Assert.Equal(ClaudeProfiles.DefaultConfigDir, w.ConfigDir);
         Assert.Equal(Path.Combine(UserHome, ".claude"), ClaudeProfiles.DefaultConfigDir);
     }
@@ -71,87 +71,87 @@ public class ClaudeWrapperTests : IDisposable
     [InlineData("if defined X (set \"CLAUDE_CONFIG_DIR=C:\\a\")\r\nclaude %*")]
     [InlineData("rem CLAUDE_CONFIG_DIR is set elsewhere\r\nclaude %*")]
     public void A_config_folder_named_in_a_way_that_cannot_be_followed_is_no_wrapper_at_all(string script) =>
-        Assert.Null(ClaudeProfiles.Read("swift", Script, script));
+        Assert.Null(ClaudeProfiles.Read("heretic", Script, script));
 
     [Fact]
-    public void The_swift_profile_is_its_script_on_the_path_and_nothing_stands_in_when_it_is_gone()
+    public void The_heretic_profile_is_its_script_on_the_path_and_nothing_stands_in_when_it_is_gone()
     {
-        Assert.True(ClaudeProfiles.IsWrapper("swift") && ClaudeProfiles.IsWrapper("Swift"));
-        Assert.False(ClaudeProfiles.IsWrapper("") || ClaudeProfiles.IsWrapper("gmail"));
+        Assert.True(ClaudeProfiles.IsWrapper("heretic") && ClaudeProfiles.IsWrapper("Heretic"));
+        Assert.False(ClaudeProfiles.IsWrapper("") || ClaudeProfiles.IsWrapper("gmail") || ClaudeProfiles.IsWrapper("swift"));
         Assert.Null(ClaudeProfiles.Wrapper("gmail"));
 
-        string script = Path.Combine(_dir, "claude-swift.cmd"), config = Path.Combine(_dir, "cfg");
-        File.WriteAllText(script, $"@echo off\r\nset \"CLAUDE_CONFIG_DIR={config}\"\r\nclaude --model swift-1.5 %*\r\n");
-        ClaudeProfiles.SwiftScriptLocator = () => script;
+        string script = Path.Combine(_dir, "claude-heretic.cmd"), config = Path.Combine(_dir, "cfg");
+        File.WriteAllText(script, $"@echo off\r\nset \"CLAUDE_CONFIG_DIR={config}\"\r\nclaude --model heretic %*\r\n");
+        ClaudeProfiles.HereticScriptLocator = () => script;
         ClaudeProfiles.ForgetWrappers();
-        var found = ClaudeProfiles.Require("swift");
+        var found = ClaudeProfiles.Require("heretic");
         Assert.Equal((script, config), (found.ScriptPath, found.ConfigDir));
         Assert.Equal(new[] { config }, ClaudeProfiles.WrapperConfigDirs());
-        Assert.Equal((config, ClaudeProfiles.DefaultConfigDir), (ClaudeProfiles.ConfigDirFor("swift"), ClaudeProfiles.ConfigDirFor("")));
+        Assert.Equal((config, ClaudeProfiles.DefaultConfigDir), (ClaudeProfiles.ConfigDirFor("heretic"), ClaudeProfiles.ConfigDirFor("")));
 
-        ClaudeProfiles.SwiftScriptLocator = () => null;
+        ClaudeProfiles.HereticScriptLocator = () => null;
         ClaudeProfiles.ForgetWrappers();
-        Assert.Null(ClaudeProfiles.Wrapper("swift"));
+        Assert.Null(ClaudeProfiles.Wrapper("heretic"));
         Assert.Empty(ClaudeProfiles.WrapperConfigDirs());
-        Assert.Equal(ClaudeProfiles.DefaultConfigDir, ClaudeProfiles.ConfigDirFor("swift"));
-        var refused = Assert.Throws<InvalidOperationException>(() => ClaudeProfiles.Require("swift"));
-        Assert.Contains("claude-swift", refused.Message);
+        Assert.Equal(ClaudeProfiles.DefaultConfigDir, ClaudeProfiles.ConfigDirFor("heretic"));
+        var refused = Assert.Throws<InvalidOperationException>(() => ClaudeProfiles.Require("heretic"));
+        Assert.Contains("claude-heretic", refused.Message);
 
         // A wrapper that shares the CLI's own folder adds no folder to read.
-        File.WriteAllText(script, "@echo off\r\nclaude --model swift-1.5 %*\r\n");
-        ClaudeProfiles.SwiftScriptLocator = () => script;
+        File.WriteAllText(script, "@echo off\r\nclaude --model heretic %*\r\n");
+        ClaudeProfiles.HereticScriptLocator = () => script;
         ClaudeProfiles.ForgetWrappers();
-        Assert.NotNull(ClaudeProfiles.Wrapper("swift"));
+        Assert.NotNull(ClaudeProfiles.Wrapper("heretic"));
         Assert.Empty(ClaudeProfiles.WrapperConfigDirs());
     }
 
     [Fact]
     public void A_session_found_in_the_wrappers_folder_is_brought_in_on_the_wrapper()
     {
-        string script = Path.Combine(_dir, "claude-swift.cmd"), config = Path.Combine(_dir, "cfg");
+        string script = Path.Combine(_dir, "claude-heretic.cmd"), config = Path.Combine(_dir, "cfg");
         File.WriteAllText(script, $"set \"CLAUDE_CONFIG_DIR={config}\"\r\nclaude %*\r\n");
-        ClaudeProfiles.SwiftScriptLocator = () => script;
+        ClaudeProfiles.HereticScriptLocator = () => script;
         ClaudeProfiles.ForgetWrappers();
 
-        Assert.Equal("swift", ClaudeProfiles.ProfileOfConfigDir(config));
-        Assert.Equal("swift", ClaudeProfiles.ProfileOfConfigDir(config.ToUpperInvariant() + Path.DirectorySeparatorChar));
+        Assert.Equal("heretic", ClaudeProfiles.ProfileOfConfigDir(config));
+        Assert.Equal("heretic", ClaudeProfiles.ProfileOfConfigDir(config.ToUpperInvariant() + Path.DirectorySeparatorChar));
         Assert.Equal("", ClaudeProfiles.ProfileOfConfigDir(""));
         Assert.Equal("", ClaudeProfiles.ProfileOfConfigDir(Path.Combine(_dir, "elsewhere")));
 
         var outside = new SessionInfo { SessionId = Id, Cwd = @"C:\Work", Name = "running in a terminal", Provider = SessionProvider.Claude, ConfigDir = config };
         var adopted = SavedSession.Adopting(outside);
-        Assert.Equal((Id, @"C:\Work", "running in a terminal", SessionProvider.Claude, "swift"), (adopted.Id, adopted.Cwd, adopted.Name, adopted.Provider, adopted.Profile));
+        Assert.Equal((Id, @"C:\Work", "running in a terminal", SessionProvider.Claude, "heretic"), (adopted.Id, adopted.Cwd, adopted.Name, adopted.Provider, adopted.Profile));
         Assert.Equal("", SavedSession.Adopting(new SessionInfo { SessionId = Id, Cwd = @"C:\Work", Provider = SessionProvider.Claude }).Profile);
 
-        ClaudeProfiles.SwiftScriptLocator = () => null;
+        ClaudeProfiles.HereticScriptLocator = () => null;
         ClaudeProfiles.ForgetWrappers();
         Assert.Equal("", ClaudeProfiles.ProfileOfConfigDir(config));
     }
 
-    static readonly ClaudeWrapper Swift = new("swift", @"C:\Users\Some One\.local\bin\claude-swift.cmd", @"C:\Users\Some One\.claude-swift");
+    static readonly ClaudeWrapper Heretic = new("heretic", @"C:\Users\Some One\.local\bin\claude-heretic.cmd", @"C:\Users\Some One\.claude-heretic");
 
     [Fact]
     public void A_terminal_session_runs_the_script_in_place_of_claude_with_the_skip_flag_and_the_hooks()
     {
         const string Hooks = " --settings \"{SD_CLAUDE_SETTINGS}\"";
-        Assert.Equal($"& 'C:\\Users\\Some One\\.local\\bin\\claude-swift.cmd' --session-id {Id} --dangerously-skip-permissions" + Hooks, HostManager.WrapperCommand(Swift, Id, resume: false, chat: false));
-        Assert.Equal($"& 'C:\\Users\\Some One\\.local\\bin\\claude-swift.cmd' --resume {Id} --dangerously-skip-permissions" + Hooks, HostManager.WrapperCommand(Swift, Id, resume: true, chat: false));
-        Assert.Equal("& 'C:\\it''s here\\claude-swift.cmd'", new ClaudeWrapper("swift", @"C:\it's here\claude-swift.cmd", @"C:\x").ShellCommand);
+        Assert.Equal($"& 'C:\\Users\\Some One\\.local\\bin\\claude-heretic.cmd' --session-id {Id} --dangerously-skip-permissions" + Hooks, HostManager.WrapperCommand(Heretic, Id, resume: false, chat: false));
+        Assert.Equal($"& 'C:\\Users\\Some One\\.local\\bin\\claude-heretic.cmd' --resume {Id} --dangerously-skip-permissions" + Hooks, HostManager.WrapperCommand(Heretic, Id, resume: true, chat: false));
+        Assert.Equal("& 'C:\\it''s here\\claude-heretic.cmd'", new ClaudeWrapper("heretic", @"C:\it's here\claude-heretic.cmd", @"C:\x").ShellCommand);
     }
 
     [Fact]
     public void A_chat_runs_the_script_through_cmd_on_the_chat_protocol_and_names_no_model()
     {
         string cmd = Path.Combine(Environment.SystemDirectory, "cmd.exe");
-        string fresh = HostManager.WrapperCommand(Swift, Id, resume: false, chat: true);
-        Assert.Equal($"\"{cmd}\" /d /s /c \"\"C:\\Users\\Some One\\.local\\bin\\claude-swift.cmd\" {ChatStream.ProtocolFlags} --session-id {Id} --dangerously-skip-permissions\"", fresh);
-        string back = HostManager.WrapperCommand(Swift, Id, resume: true, chat: true);
+        string fresh = HostManager.WrapperCommand(Heretic, Id, resume: false, chat: true);
+        Assert.Equal($"\"{cmd}\" /d /s /c \"\"C:\\Users\\Some One\\.local\\bin\\claude-heretic.cmd\" {ChatStream.ProtocolFlags} --session-id {Id} --dangerously-skip-permissions\"", fresh);
+        string back = HostManager.WrapperCommand(Heretic, Id, resume: true, chat: true);
         Assert.Contains($" --resume {Id} --dangerously-skip-permissions\"", back);
         Assert.DoesNotContain("--model", fresh + back);
         Assert.DoesNotContain("--settings", fresh + back);
 
         // The command a chat moves to another conversation with has the id filled in later, and nothing after its last quote.
-        string template = HostManager.WrapperCommand(Swift, ChatSessions.SessionPlaceholder, resume: true, chat: true);
+        string template = HostManager.WrapperCommand(Heretic, ChatSessions.SessionPlaceholder, resume: true, chat: true);
         Assert.Equal(back, ChatSessions.Command(template, Id, ""));
     }
 
@@ -174,10 +174,10 @@ public class ClaudeWrapperTests : IDisposable
         Assert.Equal(passed, HostManager.CmdSafe(name));
         foreach (bool chat in new[] { false, true })
         {
-            string started = HostManager.WrapperCommand(Swift, Id, resume: false, chat, name);
+            string started = HostManager.WrapperCommand(Heretic, Id, resume: false, chat, name);
             Assert.Equal(passed, started.Contains($" --name \"{name}\""));
             Assert.Equal(passed, started.Contains("--name"));
-            Assert.DoesNotContain("--name", HostManager.WrapperCommand(Swift, Id, resume: true, chat, name));
+            Assert.DoesNotContain("--name", HostManager.WrapperCommand(Heretic, Id, resume: true, chat, name));
         }
     }
 
@@ -186,7 +186,7 @@ public class ClaudeWrapperTests : IDisposable
     [InlineData("not an id & calc")]
     [InlineData("../elsewhere")]
     public void What_is_not_a_session_id_never_reaches_the_line(string id) =>
-        Assert.Throws<ArgumentException>(() => HostManager.WrapperCommand(Swift, id, resume: true, chat: true));
+        Assert.Throws<ArgumentException>(() => HostManager.WrapperCommand(Heretic, id, resume: true, chat: true));
 
     [Fact]
     public void A_wrappers_session_is_looked_for_in_the_wrappers_folder()
@@ -205,28 +205,28 @@ public class ClaudeWrapperTests : IDisposable
     }
 
     [Fact]
-    public void A_start_request_for_swift_is_a_claude_session_of_the_swift_profile_or_nothing()
+    public void A_start_request_for_heretic_is_a_claude_session_of_the_heretic_profile_or_nothing()
     {
-        string script = Path.Combine(_dir, "claude-swift.cmd"), config = Path.Combine(_dir, "cfg");
+        string script = Path.Combine(_dir, "claude-heretic.cmd"), config = Path.Combine(_dir, "cfg");
         File.WriteAllText(script, $"set \"CLAUDE_CONFIG_DIR={config}\"\r\nclaude %*\r\n");
-        ClaudeProfiles.SwiftScriptLocator = () => script;
+        ClaudeProfiles.HereticScriptLocator = () => script;
         ClaudeProfiles.ForgetWrappers();
         var settings = new Settings { ResumeFlags = "--model opus --dangerously-skip-permissions" };
 
-        var chat = SessionStarter.Plan(new StartRequest("Swift", _dir, Name: "typed & unsafe", Model: "opus", Chat: true), settings)!;
-        Assert.Equal(("Claude", "swift", ChatStream.Kind, _dir), (chat.Provider, chat.Profile, chat.Kind, chat.Cwd));
+        var chat = SessionStarter.Plan(new StartRequest("Heretic", _dir, Name: "typed & unsafe", Model: "opus", Chat: true), settings)!;
+        Assert.Equal(("Claude", "heretic", ChatStream.Kind, _dir), (chat.Provider, chat.Profile, chat.Kind, chat.Cwd));
         Assert.True(Guid.TryParse(chat.SessionId, out _));
-        Assert.Equal(HostManager.WrapperCommand(new ClaudeWrapper("swift", script, config), chat.SessionId, resume: false, chat: true), chat.Command);
+        Assert.Equal(HostManager.WrapperCommand(new ClaudeWrapper("heretic", script, config), chat.SessionId, resume: false, chat: true), chat.Command);
         Assert.DoesNotContain("opus", chat.Command);
         Assert.DoesNotContain("typed", chat.Command);
 
-        var terminal = SessionStarter.Plan(new StartRequest("swift", _dir), settings)!;
-        Assert.Equal(("Claude", "swift", ""), (terminal.Provider, terminal.Profile, terminal.Kind));
+        var terminal = SessionStarter.Plan(new StartRequest("heretic", _dir), settings)!;
+        Assert.Equal(("Claude", "heretic", ""), (terminal.Provider, terminal.Profile, terminal.Kind));
         Assert.StartsWith($"& '{script}' --session-id {terminal.SessionId} --dangerously-skip-permissions", terminal.Command);
-        Assert.Contains("Swift", SessionStarter.Providers);
+        Assert.Contains("Heretic", SessionStarter.Providers);
 
-        ClaudeProfiles.SwiftScriptLocator = () => null;
+        ClaudeProfiles.HereticScriptLocator = () => null;
         ClaudeProfiles.ForgetWrappers();
-        Assert.Throws<InvalidOperationException>(() => SessionStarter.Plan(new StartRequest("Swift", _dir, Chat: true), settings));
+        Assert.Throws<InvalidOperationException>(() => SessionStarter.Plan(new StartRequest("Heretic", _dir, Chat: true), settings));
     }
 }

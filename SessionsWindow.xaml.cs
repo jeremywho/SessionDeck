@@ -151,8 +151,8 @@ internal partial class SessionsWindow : Wpf.Ui.Controls.FluentWindow
                 case "codex-chat": NewCodexChatSession(); break;
                 case "agy-chat": NewTranslatedChat(SessionProvider.Agy); break;
                 case "opencode-chat": NewTranslatedChat(SessionProvider.OpenCode); break;
-                case "swift-chat": NewWrapperSession(ClaudeProfiles.Swift, chat: true); break;
-                case "swift": NewWrapperSession(ClaudeProfiles.Swift, chat: false); break;
+                case "heretic-chat": NewWrapperSession(ClaudeProfiles.Heretic, chat: true); break;
+                case "heretic": NewWrapperSession(ClaudeProfiles.Heretic, chat: false); break;
                 case var p when p.StartsWith("profile:", StringComparison.Ordinal): NewProfileSession(p["profile:".Length..]); break;
                 default: NewSessionButton_Click(this, new RoutedEventArgs()); break;
             }
@@ -640,7 +640,7 @@ internal partial class SessionsWindow : Wpf.Ui.Controls.FluentWindow
         SpawnIntoDeck(sessionId, SessionProvider.Claude, HostManager.NewClaudeCommand(sessionId, null, _app.Settings.ResumeFlags, launcher: launcher), HomeDir, null, profile: profile);
     }
 
-    /// <summary>A new Claude session run through a wrapper script (<c>claude-swift</c>), as a chat or in a terminal, in the home folder.</summary>
+    /// <summary>A new Claude session run through a wrapper script (<c>claude-heretic</c>), as a chat or in a terminal, in the home folder.</summary>
     void NewWrapperSession(string profile, bool chat)
     {
         try

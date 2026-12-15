@@ -11,7 +11,7 @@ internal sealed record StartPlan(string SessionId, string Provider, string Comma
 
 internal static class SessionStarter
 {
-    public static readonly string[] Providers = { "Claude", "Swift", "Codex", "Agy", "OpenCode", "Shell" };
+    public static readonly string[] Providers = { "Claude", "Heretic", "Codex", "Agy", "OpenCode", "Shell" };
 
     public static StartPlan? Plan(StartRequest r, Settings settings)
     {
@@ -27,13 +27,13 @@ internal static class SessionStarter
                     return new StartPlan(id, "Claude", HostManager.NewClaudeChatCommand(id, name.Length > 0 ? name : null, settings.ResumeFlags, r.Model, r.Effort), cwd, name.Length > 0 ? name : null, r.Prompt, ChatStream.Kind);
                 return new StartPlan(id, "Claude", HostManager.NewClaudeCommand(id, name.Length > 0 ? name : null, settings.ResumeFlags, r.Model, r.Effort), cwd, name.Length > 0 ? name : null, r.Prompt);
             }
-            case "swift":
+            case "heretic":
             {
-                // Claude through the claude-swift wrapper: its own model and flags, so the ones asked for do not apply.
+                // Claude through the claude-heretic wrapper: its own model and flags, so the ones asked for do not apply.
                 // Without the wrapper there is nothing to start (the caller is told so), never plain claude instead.
-                var wrapper = ClaudeProfiles.Require(ClaudeProfiles.Swift);
+                var wrapper = ClaudeProfiles.Require(ClaudeProfiles.Heretic);
                 string id = Guid.NewGuid().ToString();
-                return new StartPlan(id, "Claude", HostManager.WrapperCommand(wrapper, id, resume: false, r.Chat), cwd, null, r.Prompt, r.Chat ? ChatStream.Kind : "", Profile: ClaudeProfiles.Swift);
+                return new StartPlan(id, "Claude", HostManager.WrapperCommand(wrapper, id, resume: false, r.Chat), cwd, null, r.Prompt, r.Chat ? ChatStream.Kind : "", Profile: ClaudeProfiles.Heretic);
             }
             case "codex":
                 // A chat has no thread until its app server starts one; the model and effort picked go with the first turn.

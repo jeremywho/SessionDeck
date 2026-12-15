@@ -5,7 +5,7 @@ namespace SessionDeck;
 
 /// <summary>
 /// A wrapper script on the path that points the Claude CLI somewhere else: another endpoint and model, and a
-/// config folder of its own (<c>claude-swift</c>, a local model). The script owns the pointing. The deck runs it
+/// config folder of its own (<c>claude-heretic</c>, a local model). The script owns the pointing. The deck runs it
 /// in place of <c>claude</c>, and reads from it only where that CLI keeps its files, since transcripts and
 /// session records are looked for there.
 /// </summary>
@@ -69,10 +69,10 @@ internal static class ClaudeProfiles
 
     // ---- wrappers ----
 
-    /// <summary>The profile name of a session started through <c>claude-swift</c>.</summary>
-    public const string Swift = "swift";
+    /// <summary>The profile name of a session started through <c>claude-heretic</c>.</summary>
+    public const string Heretic = "heretic";
 
-    public static bool IsWrapper(string profile) => string.Equals(profile, Swift, StringComparison.OrdinalIgnoreCase);
+    public static bool IsWrapper(string profile) => string.Equals(profile, Heretic, StringComparison.OrdinalIgnoreCase);
 
     static string UserHome => Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
 
@@ -80,14 +80,14 @@ internal static class ClaudeProfiles
     public static string DefaultConfigDir => Path.Combine(UserHome, ".claude");
 
     /// <summary>Where the wrapper's script is: on the path, or where the Claude installer puts its own launcher.</summary>
-    internal static Func<string?> SwiftScriptLocator { get; set; } = () =>
-        HostManager.FindOnPath("claude-swift.cmd", Environment.GetEnvironmentVariable("PATH") ?? "", File.Exists, Path.Combine(UserHome, ".local", "bin"));
+    internal static Func<string?> HereticScriptLocator { get; set; } = () =>
+        HostManager.FindOnPath("claude-heretic.cmd", Environment.GetEnvironmentVariable("PATH") ?? "", File.Exists, Path.Combine(UserHome, ".local", "bin"));
 
     static readonly object WrapperGate = new();
-    static (DateTime At, ClaudeWrapper? Found) _swift;
+    static (DateTime At, ClaudeWrapper? Found) _heretic;
     static readonly TimeSpan WrapperKeep = TimeSpan.FromSeconds(15);
 
-    internal static void ForgetWrappers() { lock (WrapperGate) _swift = default; }
+    internal static void ForgetWrappers() { lock (WrapperGate) _heretic = default; }
 
     /// <summary>
     /// The wrapper behind a profile, or null: not a wrapper profile, its script is not there, or the script names
@@ -98,15 +98,15 @@ internal static class ClaudeProfiles
         if (!IsWrapper(profile)) return null;
         lock (WrapperGate)
         {
-            if (DateTime.UtcNow - _swift.At < WrapperKeep) return _swift.Found;
+            if (DateTime.UtcNow - _heretic.At < WrapperKeep) return _heretic.Found;
             ClaudeWrapper? found = null;
             try
             {
-                string? script = SwiftScriptLocator();
-                if (script != null) found = Read(Swift, script, File.ReadAllText(script));
+                string? script = HereticScriptLocator();
+                if (script != null) found = Read(Heretic, script, File.ReadAllText(script));
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
-            _swift = (DateTime.UtcNow, found);
+            _heretic = (DateTime.UtcNow, found);
             return found;
         }
     }
@@ -120,14 +120,14 @@ internal static class ClaudeProfiles
 
     /// <summary>The config folders of the wrappers there are, beside the CLI's own: sessions run through one are recorded there.</summary>
     public static IReadOnlyList<string> WrapperConfigDirs() =>
-        Wrapper(Swift) is { } w && !SameDir(w.ConfigDir, DefaultConfigDir) ? new[] { w.ConfigDir } : Array.Empty<string>();
+        Wrapper(Heretic) is { } w && !SameDir(w.ConfigDir, DefaultConfigDir) ? new[] { w.ConfigDir } : Array.Empty<string>();
 
     /// <summary>
     /// The profile of a session found in a config folder: a wrapper's when the folder is its own, else none. A session
     /// started outside the deck through a wrapper is brought in on that wrapper, never on plain <c>claude</c>.
     /// </summary>
     public static string ProfileOfConfigDir(string configDir) =>
-        configDir.Length > 0 && Wrapper(Swift) is { } w && SameDir(w.ConfigDir, configDir) ? w.Profile : "";
+        configDir.Length > 0 && Wrapper(Heretic) is { } w && SameDir(w.ConfigDir, configDir) ? w.Profile : "";
 
     /// <summary>The CLI's folder for a profile's sessions: the wrapper's, else the CLI's own.</summary>
     public static string ConfigDirFor(string profile) => Wrapper(profile)?.ConfigDir ?? DefaultConfigDir;

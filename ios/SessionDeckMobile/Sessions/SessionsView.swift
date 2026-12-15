@@ -143,14 +143,14 @@ struct SessionsView: View {
                     Menu {
                         Section {
                             Button { start("Claude", chat: true) } label: { Label("New Claude chat", systemImage: "bubble.left") }
-                            Button { start("Swift", chat: true) } label: { Label("New Claude Swift chat", systemImage: "bubble.left") }
+                            Button { start("Heretic", chat: true) } label: { Label("New Claude Heretic chat", systemImage: "bubble.left") }
                             Button { start("Codex", chat: true) } label: { Label("New Codex chat", systemImage: "bubble.left") }
                             Button { start("Agy", chat: true) } label: { Label("New AGY chat", systemImage: "bubble.left") }
                             Button { start("OpenCode", chat: true) } label: { Label("New OpenCode chat", systemImage: "bubble.left") }
                         }
                         Section {
                             Button { start("Claude") } label: { Label("New Claude session", systemImage: "sparkle") }
-                            Button { start("Swift") } label: { Label("New Claude Swift session", systemImage: "sparkle") }
+                            Button { start("Heretic") } label: { Label("New Claude Heretic session", systemImage: "sparkle") }
                             Button { start("Codex") } label: { Label("New Codex session", systemImage: "diamond") }
                             Button { start("Agy") } label: { Label("New AGY session", systemImage: "diamond.inset.filled") }
                             Button { start("Shell") } label: { Label("New terminal", systemImage: "terminal") }

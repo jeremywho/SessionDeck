@@ -165,10 +165,10 @@ A new Claude chat starts on the CLI's **Default** model (not on the model `/mode
 Claude settings), unless you picked one or your deck flags name one; the picker under the message box
 changes it for that chat. When your Claude settings name an advisor model, a chat consults it as a
 terminal session does, and each consult shows as an **Advisor** line in the conversation.
-When a `claude-swift` wrapper script is on the path (Claude Code pointed at another endpoint and
-model, with a config folder of its own), the `+` menu also has **New Claude Swift** as a chat and
+When a `claude-heretic` wrapper script is on the path (Claude Code pointed at another endpoint and
+model, with a config folder of its own), the `+` menu also has **New Claude Heretic** as a chat and
 under **Terminal**. Those sessions always run with `--dangerously-skip-permissions`, keep to the
-wrapper through restarts, reboots and `/resume`, and show as "Claude as swift". In any chat `/rename a name` names
+wrapper through restarts, reboots and `/resume`, and show as "Claude as heretic". In any chat `/rename a name` names
 the session at once without a turn: the name goes to the agent where it keeps names (Claude,
 Codex) and is kept by Session Deck where it does not (AGY, OpenCode). The desktop and the phone show the
 same chat the same way whenever each was opened, mid-reply included; a chat started before the update that
