@@ -38,15 +38,15 @@ internal static class SessionStarter
             case "codex":
                 // A chat has no thread until its app server starts one; the model and effort picked go with the first turn.
                 if (r.Chat)
-                    return new StartPlan("", "Codex", HostManager.CodexChatCommand(), cwd, null, r.Prompt, ChatStream.Kind, new HostManager.ChatRestore(HostManager.CodexChatMode(settings.CodexFlags), r.Effort.Trim(), r.Model.Trim()));
-                return new StartPlan("", "Codex", HostManager.NewCodexCommand(settings.CodexFlags, r.Model, r.Effort), cwd, null, r.Prompt);
+                    return new StartPlan("", "Codex", HostManager.CodexChatCommand(), cwd, name.Length > 0 ? name : null, r.Prompt, ChatStream.Kind, new HostManager.ChatRestore(HostManager.CodexChatMode(settings.CodexFlags), r.Effort.Trim(), r.Model.Trim()));
+                return new StartPlan("", "Codex", HostManager.NewCodexCommand(settings.CodexFlags, r.Model, r.Effort), cwd, name.Length > 0 ? name : null, r.Prompt);
             case "agy":
                 if (r.Chat)
-                    return new StartPlan("", "Agy", HostManager.AgyChatCommand(HostManager.AgyDefaultFlags), cwd, null, r.Prompt, ChatStream.Kind, HostManager.AgyChatDefaults(r.Model, r.Effort));
-                return new StartPlan("", "Agy", HostManager.NewAgyCommand(HostManager.AgyDefaultFlags), cwd, "AGY", r.Prompt);
+                    return new StartPlan("", "Agy", HostManager.AgyChatCommand(HostManager.AgyDefaultFlags), cwd, name.Length > 0 ? name : null, r.Prompt, ChatStream.Kind, HostManager.AgyChatDefaults(r.Model, r.Effort));
+                return new StartPlan("", "Agy", HostManager.NewAgyCommand(HostManager.AgyDefaultFlags), cwd, name.Length > 0 ? name : "AGY", r.Prompt);
             case "opencode":
                 // The deck has OpenCode as a chat only: there is no terminal session of it to start.
-                return new StartPlan("", "OpenCode", HostManager.OpenCodeChatCommand(), cwd, null, r.Prompt, ChatStream.Kind, new HostManager.ChatRestore("", r.Effort.Trim(), r.Model.Trim()));
+                return new StartPlan("", "OpenCode", HostManager.OpenCodeChatCommand(), cwd, name.Length > 0 ? name : null, r.Prompt, ChatStream.Kind, new HostManager.ChatRestore("", r.Effort.Trim(), r.Model.Trim()));
             case "shell":
             case "terminal":
                 return new StartPlan("", "Shell", "", cwd, "Terminal", "");

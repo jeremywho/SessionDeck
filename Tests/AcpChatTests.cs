@@ -2985,4 +2985,25 @@ public class AcpChatTests
         Assert.Empty(Sent(chat.FromCli(J(Response(Id(effortReq), afterEffort)), record, T0)));
         Assert.Equal(("gemini-4-neon", "xhigh"), (record.Model, record.Effort));
     }
+
+    [Fact]
+    public void An_initial_prompt_waits_for_startup_config_options_to_apply_before_sending()
+    {
+        const string initial = """{"sessionId":"2b0cd842-17f7-4199-9be1-89dfd0161b95","configOptions":[{"id":"model","name":"Model","category":"model","type":"select","currentValue":"gemini-4-neon","options":[{"value":"gemini-4-neon","name":"Gemini 4 Neon"}]},{"id":"thought_level","name":"Thinking Level","category":"thought_level","type":"select","currentValue":"high","options":[{"value":"high","name":"High"},{"value":"xhigh","name":"Extra"}]}]}""";
+        const string afterEffort = """{"configOptions":[{"id":"model","name":"Model","category":"model","type":"select","currentValue":"gemini-4-neon","options":[{"value":"gemini-4-neon","name":"Gemini 4 Neon"}]},{"id":"thought_level","name":"Thinking Level","category":"thought_level","type":"select","currentValue":"xhigh","options":[{"value":"high","name":"High"},{"value":"xhigh","name":"Extra"}]}]}""";
+
+        var chat = new AcpChat("Agy", Cwd, "", "gemini-4-neon", "xhigh", "");
+        var record = new HostRecord();
+        var hello = Sent(chat.Start()).Single();
+        Assert.Empty(chat.FromViewer(J(UserSays("continue the build")), record, T0));
+        var create = Sent(chat.FromCli(J(Response(Id(hello), AgyInit)), record, T0)).Single();
+
+        var afterOpen = Sent(chat.FromCli(J(Response(Id(create), initial)), record, T0));
+        var effortReq = Assert.Single(afterOpen);
+        Assert.Equal(("session/set_config_option", "thought_level", "xhigh"), (Method(effortReq), Str(Params(effortReq), "configId"), Str(Params(effortReq), "value")));
+
+        var promptReq = Sent(chat.FromCli(J(Response(Id(effortReq), afterEffort)), record, T0)).Single();
+        Assert.Equal(("session/prompt", "continue the build"), (Method(promptReq), Str(Params(promptReq).GetProperty("prompt")[0], "text")));
+        Assert.Equal(("gemini-4-neon", "xhigh", "busy"), (record.Model, record.Effort, record.AgentStatus));
+    }
 }

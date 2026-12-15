@@ -20,6 +20,12 @@ internal static class Program
             return;
         }
 
+        if (args.Length > 0 && args[0] == "--start")
+        {
+            Environment.Exit(SessionStartCli.Run(args[1..]));
+            return;
+        }
+
         if (args.Length == 3 && args[0] == "--hook")
         {
             try

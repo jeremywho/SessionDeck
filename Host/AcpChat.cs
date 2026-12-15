@@ -77,11 +77,11 @@ internal sealed class AcpChat : IChatAgent
     string _wantModel, _wantEffort, _wantMode;
     /// <summary>The conversation being reopened: until the agent answers, its updates are the past being replayed and not something happening now.</summary>
     string? _loading;
-    int _prompts;
+    int _prompts, _configuring;
     bool _prompting => _prompts > 0;
     bool _canList, _canLoad, _titled;
     bool CanSteer => _provider == "Agy";
-    bool CanSendNow => _session.Length > 0 && _loading == null && !_tailing && !_resuming && _open.Count == 0 && (!_prompting || (CanSteer && !_stopping));
+    bool CanSendNow => _session.Length > 0 && _loading == null && !_tailing && !_resuming && _configuring == 0 && _open.Count == 0 && (!_prompting || (CanSteer && !_stopping));
     /// <summary>The agent can be attached to a conversation again without replaying it (<c>session/resume</c>).</summary>
     bool _canResume;
     /// <summary>The open conversation is being attached to again and the agent has not answered: no turn is started meanwhile.</summary>
@@ -1901,10 +1901,15 @@ internal sealed class AcpChat : IChatAgent
                     Catalog(effects);
                     effects.Add(Frame(SettingsFrame()));
                 }
-                if (pending.ViewerId.Length == 0 && _wantEffort.Length > 0)
+                if (pending.ViewerId.Length == 0)
                 {
-                    if (ok) ApplyWanted(effects);
-                    else _wantEffort = "";
+                    if (_configuring > 0) _configuring--;
+                    if (_wantEffort.Length > 0)
+                    {
+                        if (ok) ApplyWanted(effects);
+                        else _wantEffort = "";
+                    }
+                    Next(record, now, effects);
                 }
                 if (pending.ViewerId.Length > 0)
                     effects.Add(Live(ok
@@ -1960,6 +1965,7 @@ internal sealed class AcpChat : IChatAgent
         {
             if (OptionOf("model") is { } option && option.Current != _wantModel && option.Choices.Any(c => c.Value == _wantModel))
             {
+                _configuring++;
                 effects.Add(Call("session/set_config_option", new { sessionId = _session, configId = option.Id, value = _wantModel }, new Pending("config")));
                 changingModel = true;
             }
@@ -1970,7 +1976,10 @@ internal sealed class AcpChat : IChatAgent
             if (OptionOf("thought_level") is { } option && option.Choices.Any(c => c.Value == _wantEffort))
             {
                 if (option.Current != _wantEffort)
+                {
+                    _configuring++;
                     effects.Add(Call("session/set_config_option", new { sessionId = _session, configId = option.Id, value = _wantEffort }, new Pending("config")));
+                }
                 _wantEffort = "";
             }
             else if (!changingModel) _wantEffort = "";
@@ -1978,7 +1987,10 @@ internal sealed class AcpChat : IChatAgent
         if (_wantMode.Length > 0)
         {
             if (OptionOf("mode") is { } option && option.Current != _wantMode && option.Choices.Any(c => c.Value == _wantMode))
+            {
+                _configuring++;
                 effects.Add(Call("session/set_config_option", new { sessionId = _session, configId = option.Id, value = _wantMode }, new Pending("config")));
+            }
             _wantMode = "";
         }
     }
