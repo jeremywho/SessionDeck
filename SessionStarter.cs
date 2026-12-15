@@ -42,7 +42,7 @@ internal static class SessionStarter
                 return new StartPlan("", "Codex", HostManager.NewCodexCommand(settings.CodexFlags, r.Model, r.Effort), cwd, null, r.Prompt);
             case "agy":
                 if (r.Chat)
-                    return new StartPlan("", "Agy", HostManager.AgyChatCommand(HostManager.AgyDefaultFlags), cwd, null, r.Prompt, ChatStream.Kind, new HostManager.ChatRestore("", r.Effort.Trim(), r.Model.Trim()));
+                    return new StartPlan("", "Agy", HostManager.AgyChatCommand(HostManager.AgyDefaultFlags), cwd, null, r.Prompt, ChatStream.Kind, HostManager.AgyChatDefaults(r.Model, r.Effort));
                 return new StartPlan("", "Agy", HostManager.NewAgyCommand(HostManager.AgyDefaultFlags), cwd, "AGY", r.Prompt);
             case "opencode":
                 // The deck has OpenCode as a chat only: there is no terminal session of it to start.

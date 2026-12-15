@@ -187,6 +187,12 @@ internal static class HostManager
     }
 
     public const string AgyDefaultFlags = "--dangerously-skip-permissions";
+    public const string AgyDefaultModel = "gemini-4-neon";
+    public const string AgyDefaultEffort = "xhigh";
+
+    public static ChatRestore AgyChatDefaults(string model = "", string effort = "") =>
+        new("", string.IsNullOrWhiteSpace(effort) ? AgyDefaultEffort : effort.Trim(),
+            string.IsNullOrWhiteSpace(model) ? AgyDefaultModel : model.Trim());
 
     /// <summary>
     /// An Antigravity chat: its Agent Client Protocol server on plain pipes (<see cref="AcpChat"/>).

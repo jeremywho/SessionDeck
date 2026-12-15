@@ -660,7 +660,11 @@ internal partial class SessionsWindow : Wpf.Ui.Controls.FluentWindow
     /// <summary>A new conversation with an agent the host translates for (Antigravity, OpenCode), in a chat pane in the home folder.</summary>
     void NewTranslatedChat(SessionProvider provider)
     {
-        try { Deck.Open(HostManager.Spawn("", provider, HostManager.TranslatedChatCommand(provider), HomeDir, null, kind: Host.ChatStream.Kind)); }
+        try
+        {
+            var restore = provider == SessionProvider.Agy ? HostManager.AgyChatDefaults() : null;
+            Deck.Open(HostManager.Spawn("", provider, HostManager.TranslatedChatCommand(provider), HomeDir, null, kind: Host.ChatStream.Kind, restore: restore));
+        }
         catch (Exception ex)
         {
             App.LogError(ex);

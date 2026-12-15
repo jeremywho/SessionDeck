@@ -49,6 +49,9 @@ public class SessionStarterTests
             HostManager.OpenCodeExeLocator = () => OpenCode;
             Assert.Contains("OpenCode", SessionStarter.Providers);
 
+            var agyDefault = SessionStarter.Plan(new StartRequest("agy", Home, Chat: true), Settings)!;
+            Assert.Equal(new HostManager.ChatRestore("", HostManager.AgyDefaultEffort, HostManager.AgyDefaultModel), agyDefault.Restore);
+
             var agy = SessionStarter.Plan(new StartRequest("agy", Home, Prompt: "hello", Model: " gemini-4-argon ", Effort: "high ", Chat: true), Settings)!;
             Assert.Equal((ChatStream.Kind, "Agy", "", $"\"{Agy}\" acp --dangerously-skip-permissions", "hello", (string?)null), (agy.Kind, agy.Provider, agy.SessionId, agy.Command, agy.Prompt, agy.Title));
             Assert.Equal(new HostManager.ChatRestore("", "high", "gemini-4-argon"), agy.Restore);

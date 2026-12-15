@@ -1901,6 +1901,11 @@ internal sealed class AcpChat : IChatAgent
                     Catalog(effects);
                     effects.Add(Frame(SettingsFrame()));
                 }
+                if (pending.ViewerId.Length == 0 && _wantEffort.Length > 0)
+                {
+                    if (ok) ApplyWanted(effects);
+                    else _wantEffort = "";
+                }
                 if (pending.ViewerId.Length > 0)
                     effects.Add(Live(ok
                         ? new { type = "control_response", response = (object)new { subtype = "success", request_id = pending.ViewerId, response = new { mode = Current("mode") } } }
@@ -1945,11 +1950,37 @@ internal sealed class AcpChat : IChatAgent
         if (Get(result, "configOptions", out var options)) Configure(options, record);
         Catalog(effects);
         effects.Add(Frame(SettingsFrame()));
-        foreach (var (category, want) in new[] { ("model", _wantModel), ("thought_level", _wantEffort), ("mode", _wantMode) })
-            if (want.Length > 0 && OptionOf(category) is { } option && option.Current != want && option.Choices.Any(c => c.Value == want))
-                effects.Add(Call("session/set_config_option", new { sessionId = _session, configId = option.Id, value = want }, new Pending("config")));
-        // Wanted once, at the start: what a viewer picks later is the session's from then on.
-        _wantModel = _wantEffort = _wantMode = "";
+        ApplyWanted(effects);
+    }
+
+    void ApplyWanted(List<Effect> effects)
+    {
+        bool changingModel = false;
+        if (_wantModel.Length > 0)
+        {
+            if (OptionOf("model") is { } option && option.Current != _wantModel && option.Choices.Any(c => c.Value == _wantModel))
+            {
+                effects.Add(Call("session/set_config_option", new { sessionId = _session, configId = option.Id, value = _wantModel }, new Pending("config")));
+                changingModel = true;
+            }
+            _wantModel = "";
+        }
+        if (_wantEffort.Length > 0)
+        {
+            if (OptionOf("thought_level") is { } option && option.Choices.Any(c => c.Value == _wantEffort))
+            {
+                if (option.Current != _wantEffort)
+                    effects.Add(Call("session/set_config_option", new { sessionId = _session, configId = option.Id, value = _wantEffort }, new Pending("config")));
+                _wantEffort = "";
+            }
+            else if (!changingModel) _wantEffort = "";
+        }
+        if (_wantMode.Length > 0)
+        {
+            if (OptionOf("mode") is { } option && option.Current != _wantMode && option.Choices.Any(c => c.Value == _wantMode))
+                effects.Add(Call("session/set_config_option", new { sessionId = _session, configId = option.Id, value = _wantMode }, new Pending("config")));
+            _wantMode = "";
+        }
     }
 
     void Configure(JsonElement options, HostRecord record)

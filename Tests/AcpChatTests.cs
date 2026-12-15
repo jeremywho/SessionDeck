@@ -2964,4 +2964,25 @@ public class AcpChatTests
         Assert.Equal(new[] { "result" }, Kept(done).Select(Type));
         Assert.Equal("idle", record.AgentStatus);
     }
+
+    [Fact]
+    public void Wanted_effort_waits_for_a_startup_model_switch_when_only_the_target_model_offers_it()
+    {
+        const string initial = """{"sessionId":"2b0cd842-17f7-4199-9be1-89dfd0161b95","configOptions":[{"id":"model","name":"Model","category":"model","type":"select","currentValue":"gemini-4-carbon","options":[{"value":"gemini-4-carbon","name":"Gemini 4 Carbon"},{"value":"gemini-4-neon","name":"Gemini 4 Neon"}]},{"id":"thought_level","name":"Thinking Level","category":"thought_level","type":"select","currentValue":"medium","options":[{"value":"low","name":"Low"},{"value":"medium","name":"Medium"},{"value":"high","name":"High"}]}]}""";
+        const string afterModel = """{"configOptions":[{"id":"model","name":"Model","category":"model","type":"select","currentValue":"gemini-4-neon","options":[{"value":"gemini-4-carbon","name":"Gemini 4 Carbon"},{"value":"gemini-4-neon","name":"Gemini 4 Neon"}]},{"id":"thought_level","name":"Thinking Level","category":"thought_level","type":"select","currentValue":"high","options":[{"value":"low","name":"Low"},{"value":"medium","name":"Medium"},{"value":"high","name":"High"},{"value":"xhigh","name":"Extra"}]}]}""";
+        const string afterEffort = """{"configOptions":[{"id":"model","name":"Model","category":"model","type":"select","currentValue":"gemini-4-neon","options":[{"value":"gemini-4-carbon","name":"Gemini 4 Carbon"},{"value":"gemini-4-neon","name":"Gemini 4 Neon"}]},{"id":"thought_level","name":"Thinking Level","category":"thought_level","type":"select","currentValue":"xhigh","options":[{"value":"low","name":"Low"},{"value":"medium","name":"Medium"},{"value":"high","name":"High"},{"value":"xhigh","name":"Extra"}]}]}""";
+
+        var chat = new AcpChat("Agy", Cwd, "", "gemini-4-neon", "xhigh", "");
+        var record = new HostRecord();
+        var hello = Sent(chat.Start()).Single();
+        var create = Sent(chat.FromCli(J(Response(Id(hello), AgyInit)), record, T0)).Single();
+        var modelReq = Sent(chat.FromCli(J(Response(Id(create), initial)), record, T0)).Single();
+        Assert.Equal(("session/set_config_option", "model", "gemini-4-neon"), (Method(modelReq), Str(Params(modelReq), "configId"), Str(Params(modelReq), "value")));
+
+        var effortReq = Sent(chat.FromCli(J(Response(Id(modelReq), afterModel)), record, T0)).Single();
+        Assert.Equal(("session/set_config_option", "thought_level", "xhigh"), (Method(effortReq), Str(Params(effortReq), "configId"), Str(Params(effortReq), "value")));
+
+        Assert.Empty(Sent(chat.FromCli(J(Response(Id(effortReq), afterEffort)), record, T0)));
+        Assert.Equal(("gemini-4-neon", "xhigh"), (record.Model, record.Effort));
+    }
 }
