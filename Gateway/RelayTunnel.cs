@@ -150,7 +150,7 @@ internal sealed class RelayTunnel : IAsyncDisposable
     /// <summary>The ssh command line, exactly as the design fixes it; nothing of the user's own ssh configuration or agent takes part.</summary>
     public static IReadOnlyList<string> Arguments(RelaySettings s, int gatewayPort, string dataDir) => new[]
     {
-        "-F", "none", "-N", "-T",
+        "-F", "none", "-N", "-T", "-C",
         "-o", "BatchMode=yes",
         "-o", "IdentitiesOnly=yes",
         "-o", "ExitOnForwardFailure=yes",

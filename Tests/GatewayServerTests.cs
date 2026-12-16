@@ -215,7 +215,37 @@ public class GatewayServerTests : IAsyncDisposable
         var js = await c.GetAsync("/mobile/xterm.js");
         Assert.Equal(HttpStatusCode.OK, js.StatusCode);
         Assert.Equal("text/javascript", js.Content.Headers.ContentType!.MediaType);
-        Assert.True((await js.Content.ReadAsByteArrayAsync()).Length > 1000);
+        byte[] raw = await js.Content.ReadAsByteArrayAsync();
+        Assert.True(raw.Length > 1000);
+        Assert.NotNull(js.Headers.ETag);
+        Assert.True(js.Headers.CacheControl?.NoCache);
+
+        using var reval = new HttpRequestMessage(HttpMethod.Get, "/mobile/xterm.js");
+        reval.Headers.TryAddWithoutValidation("If-None-Match", js.Headers.ETag!.Tag);
+        var notModified = await c.SendAsync(reval);
+        Assert.Equal(HttpStatusCode.NotModified, notModified.StatusCode);
+        Assert.Equal(js.Headers.ETag.Tag, notModified.Headers.ETag?.Tag);
+        Assert.Empty(await notModified.Content.ReadAsByteArrayAsync());
+
+        using var stale = new HttpRequestMessage(HttpMethod.Get, "/mobile/xterm.js");
+        stale.Headers.TryAddWithoutValidation("If-None-Match", "\"0000000000000000\"");
+        var fresh = await c.SendAsync(stale);
+        Assert.Equal(HttpStatusCode.OK, fresh.StatusCode);
+        Assert.Equal(raw, await fresh.Content.ReadAsByteArrayAsync());
+
+        using var gzReq = new HttpRequestMessage(HttpMethod.Get, "/mobile/chat.js");
+        gzReq.Headers.TryAddWithoutValidation("Accept-Encoding", "gzip, deflate");
+        var gzRes = await c.SendAsync(gzReq);
+        Assert.Equal(HttpStatusCode.OK, gzRes.StatusCode);
+        Assert.Contains("gzip", gzRes.Content.Headers.ContentEncoding);
+        byte[] gzBytes = await gzRes.Content.ReadAsByteArrayAsync();
+        byte[] rawChat = await c.GetByteArrayAsync("/mobile/chat.js");
+        Assert.True(gzBytes.Length < rawChat.Length / 2);
+        using var decomp = new System.IO.Compression.GZipStream(new MemoryStream(gzBytes), System.IO.Compression.CompressionMode.Decompress);
+        using var outMs = new MemoryStream();
+        await decomp.CopyToAsync(outMs);
+        Assert.Equal(rawChat, outMs.ToArray());
+
         Assert.Equal(HttpStatusCode.NotFound, (await c.GetAsync("/mobile/missing.html")).StatusCode);
         Assert.Equal(HttpStatusCode.NotFound, (await c.GetAsync("/mobile/..%2Fdeck.html")).StatusCode);
         Assert.Equal(HttpStatusCode.NotFound, (await c.GetAsync("/mobile/a%5Cb.js")).StatusCode);

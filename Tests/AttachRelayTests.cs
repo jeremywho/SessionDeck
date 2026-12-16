@@ -137,4 +137,102 @@ public class AttachRelayTests
     [InlineData("nope", false)]
     public void The_filter_lets_through_only_what_is_typed_and_a_request_to_read_earlier_conversation(string message, bool allowed) =>
         Assert.Equal(allowed, AttachRelay.AllowedTowardHost(Encoding.UTF8.GetBytes(message), WebSocketMessageType.Text));
+
+    [Fact]
+    public void Large_chat_snapshot_trims_to_clean_line_boundary_with_history_anchor_and_exact_seq()
+    {
+        var sb = new StringBuilder();
+        for (int i = 0; i < 20; i++)
+            sb.Append($"{{\"type\":\"assistant\",\"uuid\":\"msg-{i}\",\"message\":{{\"role\":\"assistant\",\"content\":[{{\"type\":\"text\",\"text\":\"{new string('x', 80)}\"}}]}}}}\n");
+        byte[] full = Encoding.UTF8.GetBytes(sb.ToString());
+        long origStart = 1000, origEnd = origStart + full.Length;
+        byte[] header = Encoding.UTF8.GetBytes($"{{\"type\":\"snapshot\",\"start\":{origStart},\"end\":{origEnd},\"kind\":\"chat\",\"chat\":10,\"earlier\":false,\"epoch\":1,\"cut\":false}}");
+
+        var (outHeader, outBody) = AttachRelay.TrimChatSnapshot(header, origStart, origEnd, full, maxBytes: 400);
+        using var doc = System.Text.Json.JsonDocument.Parse(outHeader);
+        long newStart = doc.RootElement.GetProperty("start").GetInt64();
+        long newEnd = doc.RootElement.GetProperty("end").GetInt64();
+        Assert.Equal(origEnd, newEnd);
+        Assert.Equal(origEnd - outBody.Length, newStart);
+        Assert.True(outBody.Length <= 400 && outBody.Length > 0);
+        Assert.True(doc.RootElement.GetProperty("earlier").GetBoolean());
+        Assert.False(doc.RootElement.GetProperty("cut").GetBoolean());
+        string trimmedText = Encoding.UTF8.GetString(outBody.Span);
+        Assert.StartsWith("{\"type\":\"assistant\",\"uuid\":\"msg-", trimmedText);
+        Assert.EndsWith("msg-19", trimmedText.Split("\"uuid\":\"")[^1].Split('"')[0]);
+    }
+
+    [Fact]
+    public void Trimming_expands_past_subagent_tail_to_include_a_top_level_anchor()
+    {
+        var sb = new StringBuilder();
+        sb.Append("{\"type\":\"user\",\"uuid\":\"top-1\",\"message\":{\"role\":\"user\",\"content\":\"old\"}}\n");
+        sb.Append("{\"type\":\"assistant\",\"uuid\":\"top-2\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"tool_use\",\"id\":\"call-1\",\"name\":\"Agent\"}]}}\n");
+        for (int i = 0; i < 6; i++)
+            sb.Append($"{{\"type\":\"assistant\",\"uuid\":\"sub-{i}\",\"parent_tool_use_id\":\"call-1\",\"message\":{{\"role\":\"assistant\",\"content\":[{{\"type\":\"text\",\"text\":\"{new string('y', 60)}\"}}]}}}}\n");
+        byte[] full = Encoding.UTF8.GetBytes(sb.ToString());
+        long origStart = 0, origEnd = full.Length;
+        byte[] header = Encoding.UTF8.GetBytes($"{{\"type\":\"snapshot\",\"start\":0,\"end\":{origEnd},\"kind\":\"chat\",\"chat\":10,\"earlier\":false,\"epoch\":1,\"cut\":false}}");
+
+        var (outHeader, outBody) = AttachRelay.TrimChatSnapshot(header, origStart, origEnd, full, maxBytes: 250);
+        string text = Encoding.UTF8.GetString(outBody.Span);
+        Assert.StartsWith("{\"type\":\"assistant\",\"uuid\":\"top-2\"", text);
+        Assert.DoesNotContain("\"top-1\"", text);
+        using var doc = System.Text.Json.JsonDocument.Parse(outHeader);
+        Assert.Equal(origEnd - outBody.Length, doc.RootElement.GetProperty("start").GetInt64());
+        Assert.True(doc.RootElement.GetProperty("earlier").GetBoolean());
+    }
+
+    [Fact]
+    public async Task Large_initial_chat_snapshot_is_trimmed_over_relay_but_incremental_reconnect_is_not()
+    {
+        var sb = new StringBuilder();
+        for (int i = 0; i < 12; i++)
+            sb.Append($"{{\"type\":\"assistant\",\"uuid\":\"m-{i}\",\"message\":{{\"role\":\"assistant\",\"content\":[{{\"type\":\"text\",\"text\":\"{new string('z', 80)}\"}}]}}}}\n");
+        byte[] full = Encoding.UTF8.GetBytes(sb.ToString());
+
+        // Initial attach (after=0): trimmed to maxChatSnapshotBytes=350
+        await using (var host = new FakeHost())
+        {
+            host.Record.Kind = SessionDeck.Host.ChatStream.Kind;
+            host.Script[0] = (true, Encoding.UTF8.GetBytes($"{{\"type\":\"snapshot\",\"start\":500,\"end\":{500 + full.Length},\"kind\":\"chat\",\"chat\":10,\"earlier\":false,\"epoch\":1,\"cut\":false}}"));
+            host.Script.Add((false, full));
+            var (server, phone, listener) = await PhonePair();
+            using var cts = new CancellationTokenSource();
+            var relay = AttachRelay.RunAsync(server, host.Record, 0, cts.Token, maxChatSnapshotBytes: 350);
+
+            var f1 = await Receive(phone);
+            var f2 = await Receive(phone);
+            using var doc = System.Text.Json.JsonDocument.Parse(f1.Data);
+            Assert.True(f2.Data.Length <= 350 && f2.Data.Length > 0);
+            Assert.Equal(500 + full.Length - f2.Data.Length, doc.RootElement.GetProperty("start").GetInt64());
+            Assert.True(doc.RootElement.GetProperty("earlier").GetBoolean());
+
+            cts.Cancel();
+            await relay.WaitAsync(TimeSpan.FromSeconds(10));
+            listener.Stop();
+        }
+
+        // Incremental reconnect (after=500, start==after): NOT trimmed
+        await using (var host = new FakeHost())
+        {
+            host.Record.Kind = SessionDeck.Host.ChatStream.Kind;
+            host.Script[0] = (true, Encoding.UTF8.GetBytes($"{{\"type\":\"snapshot\",\"start\":500,\"end\":{500 + full.Length},\"kind\":\"chat\",\"chat\":10,\"earlier\":false,\"epoch\":1,\"cut\":false}}"));
+            host.Script.Add((false, full));
+            var (server, phone, listener) = await PhonePair();
+            using var cts = new CancellationTokenSource();
+            var relay = AttachRelay.RunAsync(server, host.Record, 500, cts.Token, maxChatSnapshotBytes: 350);
+
+            var f1 = await Receive(phone);
+            var f2 = await Receive(phone);
+            using var doc = System.Text.Json.JsonDocument.Parse(f1.Data);
+            Assert.Equal(full.Length, f2.Data.Length);
+            Assert.Equal(500, doc.RootElement.GetProperty("start").GetInt64());
+            Assert.False(doc.RootElement.GetProperty("earlier").GetBoolean());
+
+            cts.Cancel();
+            await relay.WaitAsync(TimeSpan.FromSeconds(10));
+            listener.Stop();
+        }
+    }
 }

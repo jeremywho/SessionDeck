@@ -1,8 +1,10 @@
 using System.Collections.Concurrent;
 using System.IO;
+using System.IO.Compression;
 using System.Net;
 using System.Net.Sockets;
 using System.Net.WebSockets;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
@@ -30,8 +32,10 @@ internal sealed class GatewayServer : IAsyncDisposable
 
     sealed record StagedShareFile(string Name, string MediaType, string Data);
     sealed record StagedShare(string Id, DateTime CreatedUtc, string Text, List<StagedShareFile> Files);
+    sealed record StaticAsset(string ContentType, string ETag, byte[] Raw, byte[] Gzip);
     readonly object _sharesLock = new();
     readonly List<StagedShare> _shares = new();
+    readonly ConcurrentDictionary<string, StaticAsset> _staticCache = new(StringComparer.Ordinal);
 
     readonly IPAddress _bind;
     readonly int _requestedPort;
@@ -178,7 +182,7 @@ internal sealed class GatewayServer : IAsyncDisposable
                 return;
         }
 
-        if (r.Method == "GET" && r.Path.StartsWith("/mobile/")) { await Static(s, r.Path["/mobile/".Length..]); return; }
+        if (r.Method == "GET" && r.Path.StartsWith("/mobile/")) { await Static(s, r, r.Path["/mobile/".Length..]); return; }
 
         string? presented = BearerToken(r);
         var device = KeyMatches(presented ?? "", _relayKey) ? RelayDevice : _devices.Authenticate(presented, now);
@@ -446,13 +450,39 @@ internal sealed class GatewayServer : IAsyncDisposable
         await MiniHttp.WriteJson(s, 200, "OK", JsonSerializer.Serialize(new { token = paired.Value.Token, deviceId = paired.Value.Device.Id }, Json));
     }
 
-    async Task Static(NetworkStream s, string file)
+    async Task Static(NetworkStream s, MiniHttp.Request r, string file)
     {
         if (!SafeFile.IsMatch(file)) { await MiniHttp.WriteStatus(s, 404, "Not Found"); return; }
+        var asset = await GetStaticAsset(file);
+        if (asset == null) { await MiniHttp.WriteStatus(s, 404, "Not Found"); return; }
+        string common = $"ETag: {asset.ETag}\r\nCache-Control: no-cache\r\nVary: Accept-Encoding\r\n";
+        if (ETagMatches(r.Header("If-None-Match"), asset.ETag))
+        {
+            await MiniHttp.WriteStatus(s, 304, "Not Modified", common);
+            return;
+        }
+        bool gzip = AcceptsGzip(r.Header("Accept-Encoding")) && asset.Gzip.Length < asset.Raw.Length;
+        byte[] payload = gzip ? asset.Gzip : asset.Raw;
+        string extra = gzip ? common + "Content-Encoding: gzip\r\n" : common;
+        await MiniHttp.WriteBody(s, 200, "OK", asset.ContentType, payload, extra);
+    }
+
+    async Task<StaticAsset?> GetStaticAsset(string file)
+    {
+        if (_staticCache.TryGetValue(file, out var cached)) return cached;
         using var stream = _embedded(file);
-        if (stream == null) { await MiniHttp.WriteStatus(s, 404, "Not Found"); return; }
+        if (stream == null) return null;
         var ms = new MemoryStream();
         await stream.CopyToAsync(ms);
+        byte[] raw = ms.ToArray();
+        string etag = "\"" + Convert.ToHexString(SHA256.HashData(raw))[..16].ToLowerInvariant() + "\"";
+        byte[] gz;
+        using (var gzMs = new MemoryStream())
+        {
+            using (var gzs = new GZipStream(gzMs, CompressionLevel.Optimal, leaveOpen: true))
+                gzs.Write(raw, 0, raw.Length);
+            gz = gzMs.ToArray();
+        }
         string type = Path.GetExtension(file).ToLowerInvariant() switch
         {
             ".html" => "text/html; charset=utf-8",
@@ -460,7 +490,41 @@ internal sealed class GatewayServer : IAsyncDisposable
             ".css" => "text/css; charset=utf-8",
             _ => "application/octet-stream",
         };
-        await MiniHttp.WriteBody(s, 200, "OK", type, ms.ToArray(), "Cache-Control: no-store\r\n");
+        var built = new StaticAsset(type, etag, raw, gz);
+        return _staticCache.GetOrAdd(file, built);
+    }
+
+    internal static bool ETagMatches(string header, string etag)
+    {
+        if (header.Length == 0) return false;
+        foreach (var raw in header.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            if (raw == "*") return true;
+            string token = raw.StartsWith("W/", StringComparison.Ordinal) ? raw[2..].Trim() : raw;
+            if (string.Equals(token, etag, StringComparison.Ordinal)) return true;
+        }
+        return false;
+    }
+
+    internal static bool AcceptsGzip(string header)
+    {
+        if (header.Length == 0) return false;
+        foreach (var part in header.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            int semi = part.IndexOf(';');
+            string encoding = (semi < 0 ? part : part[..semi]).Trim();
+            if (!string.Equals(encoding, "gzip", StringComparison.OrdinalIgnoreCase)) continue;
+            if (semi < 0) return true;
+            foreach (var param in part[(semi + 1)..].Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+            {
+                if (param.StartsWith("q=", StringComparison.OrdinalIgnoreCase) &&
+                    double.TryParse(param[2..], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var q) &&
+                    q <= 0)
+                    return false;
+            }
+            return true;
+        }
+        return false;
     }
 
     async Task Events(NetworkStream s, MiniHttp.Request r, PairedDevice device)

@@ -52,7 +52,7 @@ public class RelayTunnelTests : IDisposable
         var args = RelayTunnel.Arguments(new RelaySettings(), 7420, @"C:\d");
         Assert.Equal(new[]
         {
-            "-F", "none", "-N", "-T", "-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes", "-o", "ExitOnForwardFailure=yes",
+            "-F", "none", "-N", "-T", "-C", "-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes", "-o", "ExitOnForwardFailure=yes",
             "-o", "ServerAliveInterval=20", "-o", "ServerAliveCountMax=3", "-o", "StrictHostKeyChecking=accept-new",
             "-o", @"UserKnownHostsFile=C:\d\relay_known_hosts", "-i", @"C:\d\relay_ed25519", "-p", "2222",
             "-R", "127.0.0.1:8103:127.0.0.1:7420", "sdtunnel@0a.gg",

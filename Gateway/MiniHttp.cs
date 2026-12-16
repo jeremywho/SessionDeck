@@ -94,8 +94,10 @@ internal static class MiniHttp
 
     public static Task WriteAscii(NetworkStream s, string text) => s.WriteAsync(Encoding.ASCII.GetBytes(text)).AsTask();
 
-    public static Task WriteStatus(NetworkStream s, int status, string reason) =>
-        WriteAscii(s, $"HTTP/1.1 {status} {reason}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+    public static Task WriteStatus(NetworkStream s, int status, string reason, string extraHeaders = "") =>
+        WriteAscii(s, status == 304
+            ? $"HTTP/1.1 {status} {reason}\r\n{extraHeaders}Connection: close\r\n\r\n"
+            : $"HTTP/1.1 {status} {reason}\r\n{extraHeaders}Content-Length: 0\r\nConnection: close\r\n\r\n");
 
     public static async Task WriteBody(NetworkStream s, int status, string reason, string contentType, byte[] body, string extraHeaders = "")
     {
