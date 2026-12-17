@@ -264,9 +264,9 @@ internal static class GatewayProcess
         Log($"listening on port {server.Port}");
 
         using var cts = new CancellationTokenSource();
-        var running = loop.RunAsync(cts.Token);
         var relay = StartRelay(settings, server.Port, Settings.DataDir);
-        var relayRunning = relay?.RunAsync(cts.Token);
+        var relayRunning = relay != null ? Task.Run(() => relay.RunAsync(cts.Token)) : null;
+        var running = Task.Run(() => loop.RunAsync(cts.Token));
         quit.Task.GetAwaiter().GetResult();
         Log("quit requested");
         cts.Cancel();
