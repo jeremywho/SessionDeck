@@ -45,6 +45,14 @@ public class GatewayProcessTests : IDisposable
         Assert.Equal(GatewayProcess.Outcome.Replaced, GatewayProcess.EnsureRunning(r, @"C:\new\SessionDeck.exe", _ => alive, q => { quitAsked.Add(q.Pid); alive = false; }, spawned.Add, TimeSpan.FromSeconds(2)));
         Assert.Equal(new[] { 42 }, quitAsked);
         Assert.Equal(3, spawned.Count);
+
+        // A gateway that is still starting up holds the mutex before writing gateway.json: never double-spawn.
+        Assert.Equal(GatewayProcess.Outcome.Kept, GatewayProcess.EnsureRunning(null, @"C:\new\SessionDeck.exe", _ => false, () => true, q => quitAsked.Add(q.Pid), spawned.Add, TimeSpan.Zero));
+        Assert.Equal(3, spawned.Count);
+
+        // Once the crashed gateway releases the mutex, the watchdog revives it even with a stale record on disk.
+        Assert.Equal(GatewayProcess.Outcome.Started, GatewayProcess.EnsureRunning(r, @"C:\new\SessionDeck.exe", _ => false, () => false, q => quitAsked.Add(q.Pid), spawned.Add, TimeSpan.Zero));
+        Assert.Equal(4, spawned.Count);
     }
 
     [Fact]

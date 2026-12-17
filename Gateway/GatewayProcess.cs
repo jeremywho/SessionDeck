@@ -54,16 +54,55 @@ internal static class GatewayProcess
 
     public static string Spawnable() => HostManager.HostExe();
 
-    public enum Outcome { Kept, Started, Replaced }
+    static readonly object _ensureGate = new();
 
-    /// <summary>Called by the deck at startup: start a gateway when none runs; replace one from an older exe.</summary>
-    public static void EnsureRunning()
+    public static bool IsMutexHeld()
     {
-        try { EnsureRunning(ReadRecord(), Spawnable(), IsAlive, AskToQuit, exe => { Spawn(exe); }, TimeSpan.FromSeconds(5)); }
-        catch (Exception ex) { App.LogError(ex); }
+        if (!Mutex.TryOpenExisting(MutexName, out var existing)) return false;
+        using (existing) return true;
     }
 
-    internal static Outcome EnsureRunning(GatewayRecord? record, string exe, Func<GatewayRecord, bool> isAlive, Action<GatewayRecord> askToQuit, Action<string> spawn, TimeSpan quitWait)
+    public enum Outcome { Kept, Started, Replaced }
+
+    /// <summary>Called by the deck at startup and by the periodic watchdog: start a gateway when none runs; replace one from an older exe.</summary>
+    public static Outcome EnsureRunning(string? logOnStart = null)
+    {
+        lock (_ensureGate)
+        {
+            try
+            {
+                var outcome = EnsureRunning(ReadRecord(), Spawnable(), IsAlive, IsMutexHeld, AskToQuit, exe => { Spawn(exe); }, TimeSpan.FromSeconds(5));
+                if (outcome == Outcome.Started && !string.IsNullOrEmpty(logOnStart)) Log(logOnStart);
+                return outcome;
+            }
+            catch (Exception ex) { App.LogError(ex); return Outcome.Kept; }
+        }
+    }
+
+    /// <summary>Called when gateway settings change: stops any live gateway and, when enabled, starts a fresh one under the same gate as the watchdog.</summary>
+    public static void Restart(bool enabled)
+    {
+        lock (_ensureGate)
+        {
+            var record = ReadRecord();
+            if (record != null && IsAlive(record))
+            {
+                AskToQuit(record);
+                var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(5);
+                while (DateTime.UtcNow < deadline && IsAlive(record)) Thread.Sleep(100);
+            }
+            if (enabled)
+            {
+                try { EnsureRunning(ReadRecord(), Spawnable(), IsAlive, IsMutexHeld, AskToQuit, exe => { Spawn(exe); }, TimeSpan.FromSeconds(5)); }
+                catch (Exception ex) { App.LogError(ex); }
+            }
+        }
+    }
+
+    internal static Outcome EnsureRunning(GatewayRecord? record, string exe, Func<GatewayRecord, bool> isAlive, Action<GatewayRecord> askToQuit, Action<string> spawn, TimeSpan quitWait) =>
+        EnsureRunning(record, exe, isAlive, () => false, askToQuit, spawn, quitWait);
+
+    internal static Outcome EnsureRunning(GatewayRecord? record, string exe, Func<GatewayRecord, bool> isAlive, Func<bool> isMutexHeld, Action<GatewayRecord> askToQuit, Action<string> spawn, TimeSpan quitWait)
     {
         if (record != null && isAlive(record))
         {
@@ -74,6 +113,7 @@ internal static class GatewayProcess
             spawn(exe);
             return Outcome.Replaced;
         }
+        if (isMutexHeld()) return Outcome.Kept;
         spawn(exe);
         return Outcome.Started;
     }
@@ -139,23 +179,25 @@ internal static class GatewayProcess
             return settledAt;
         }
 
+        List<CatalogEntry> BuildCatalog(bool probeCodex)
+        {
+            if (probeCodex) CodexScanner.Probe();
+            var pairs = SessionPipeline.Pair(SessionPipeline.Scan(prune: false));
+            var built = catalog.Build(pairs, Settings.Peek(), DateTime.UtcNow, phoneRead.Snapshot(), SettledSnapshot());
+            lock (gate)
+            {
+                hosts.Clear();
+                foreach (var (h, _) in pairs) hosts[h.Id] = h;
+                current = built;
+            }
+            return built;
+        }
+
         GatewayServer? server = null;
         var quit = new TaskCompletionSource();
         var machine = new MachineLoadMonitor();
         var loop = new CatalogLoop(
-            () =>
-            {
-                CodexScanner.Probe();
-                var pairs = SessionPipeline.Pair(SessionPipeline.Scan(prune: false));
-                var built = catalog.Build(pairs, Settings.Peek(), DateTime.UtcNow, phoneRead.Snapshot(), SettledSnapshot());
-                lock (gate)
-                {
-                    hosts.Clear();
-                    foreach (var (h, _) in pairs) hosts[h.Id] = h;
-                    current = built;
-                }
-                return built;
-            },
+            () => BuildCatalog(probeCodex: true),
             _ => server?.CatalogChanged(),
             () => server?.Subscribers ?? 0,
             alsoWatch: () => machine.Signature);
@@ -204,16 +246,10 @@ internal static class GatewayProcess
         };
         Console.CancelKeyPress += (_, e) => { e.Cancel = true; quit.TrySetResult(); };
 
-        // Listen only once there is a list to serve: a phone that connects during the Codex warm-up
-        // would otherwise be shown an empty deck for ten seconds.
-        SessionPipeline.WarmUp();
-        bool built = false;
-        for (int attempt = 0; attempt < 3 && !built; attempt++)
-        {
-            try { loop.Tick(); built = true; }
-            catch (Exception ex) { App.LogError(ex); Log($"first catalog build failed: {ex.Message}"); Thread.Sleep(2000); }
-        }
-        if (!built) { Log("no catalog could be built; not listening"); return 1; }
+        // Seed immediately from host records without blocking on the slow Codex handle probe so
+        // port 7420 and the relay come up right away; CatalogLoop enriches with CodexProbe in the background.
+        try { BuildCatalog(probeCodex: false); }
+        catch (Exception ex) { App.LogError(ex); Log($"initial fast catalog build failed: {ex.Message}"); }
         try
         {
             server.StartAsync().GetAwaiter().GetResult();

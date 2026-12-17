@@ -15,6 +15,8 @@ internal sealed class App : Application
     NotifyIcon _tray = null!;
     WpfContextMenu _trayMenu = null!;
     SessionsWindow? _window;
+    System.Threading.Timer? _gatewayWatchdog;
+    int _gatewayChecking;
 
     public Settings Settings { get; private set; } = new();
 
@@ -30,7 +32,13 @@ internal sealed class App : Application
         FreshEnvironment.RefreshProcess();
         Settings = Settings.Load();
         ApplyRunOnLogin();   // also refreshes the registered path if the install dir ever moves
-        if (Settings.Gateway.Enabled) System.Threading.Tasks.Task.Run(Gateway.GatewayProcess.EnsureRunning);
+        if (Settings.Gateway.Enabled) System.Threading.Tasks.Task.Run(() => Gateway.GatewayProcess.EnsureRunning());
+        _gatewayWatchdog = new System.Threading.Timer(_ =>
+        {
+            if (!Settings.Gateway.Enabled || System.Threading.Interlocked.Exchange(ref _gatewayChecking, 1) != 0) return;
+            try { Gateway.GatewayProcess.EnsureRunning("gateway watchdog revived gateway"); }
+            finally { System.Threading.Volatile.Write(ref _gatewayChecking, 0); }
+        }, null, TimeSpan.FromSeconds(15), TimeSpan.FromSeconds(15));
 
         // Opt-in DWM investigation only. Normal launches never create the timer or telemetry file.
         DwmDiagnostics.Start(() => Dispatcher.BeginInvoke(() =>
@@ -216,17 +224,8 @@ internal sealed class App : Application
     /// <summary>The gateway was turned on, off, or moved to another port: the running one is asked to quit and, when wanted, a new one starts.</summary>
     public void ApplyGatewaySettings()
     {
-        System.Threading.Tasks.Task.Run(() =>
-        {
-            var record = Gateway.GatewayProcess.ReadRecord();
-            if (record != null && Gateway.GatewayProcess.IsAlive(record))
-            {
-                Gateway.GatewayProcess.AskToQuit(record);
-                var deadline = DateTime.UtcNow.AddSeconds(5);
-                while (DateTime.UtcNow < deadline && Gateway.GatewayProcess.IsAlive(record)) System.Threading.Thread.Sleep(100);
-            }
-            if (Settings.Gateway.Enabled) Gateway.GatewayProcess.EnsureRunning();
-        });
+        bool enabled = Settings.Gateway.Enabled;
+        System.Threading.Tasks.Task.Run(() => Gateway.GatewayProcess.Restart(enabled));
     }
 
     public void ApplyRunOnLogin()
@@ -342,6 +341,7 @@ internal sealed class App : Application
     void ExitApp()
     {
         // Hard-exit rather than Shutdown() — the latter trips a WPF telemetry crash in single-file builds.
+        _gatewayWatchdog?.Dispose();
         _listHotKeys?.Dispose();
         _tray?.Dispose();
         DwmDiagnostics.Stop("tray exit");
@@ -382,6 +382,7 @@ internal sealed class App : Application
 
     protected override void OnExit(ExitEventArgs e)
     {
+        _gatewayWatchdog?.Dispose();
         _tray?.Dispose();
         DwmDiagnostics.Stop("application exit");
         base.OnExit(e);
