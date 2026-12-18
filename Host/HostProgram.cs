@@ -785,7 +785,7 @@ internal static class HostProgram
         }
         bool durable, ownAnswer;
         ChatStream.Change change;
-        string? renamed, decline, catalog = null, settings = null;
+        string? renamed, decline, catalog = null, settings = null, tasks = null;
         try
         {
             using var doc = JsonDocument.Parse(line);
@@ -805,6 +805,8 @@ internal static class HostProgram
             if (ChatStream.ReloadAnswer(root, out string reloadId, out string reloadError, out var reloadAnswer)) { Reloaded(reloadId, reloadError, reloadAnswer); return; }
             if (ChatStream.McpAnswer(root, out string mcpId, out string mcpError, out var mcpAnswer)) { McpAnswered(mcpId, mcpError, mcpAnswer); return; }
             if (ChatStream.RewindAnswer(root, out string rewindId, out string rewindError, out var rewindAnswer)) { Rewound(rewindId, rewindError, rewindAnswer); return; }
+            if (ChatStream.TaskControlAnswer(root, out string taskId, out string taskError, out var taskAnswer)) { TaskControlAnswered(taskId, taskError, taskAnswer); return; }
+            if (ChatStream.CwdAnswer(root, out string cwdId, out string cwdError, out var cwdAnswer)) { CwdAnswered(cwdId, cwdError, cwdAnswer); return; }
             lock (_record)
             {
                 string title = _record.Title;
@@ -813,6 +815,7 @@ internal static class HostProgram
                 renamed = _record.Title != title ? _record.Title : null;
                 if (change.Catalog) catalog = _chat.CatalogFrame();
                 if (change.Settings) settings = _chat.SettingsFrame();
+                if (change.Tasks) tasks = _chat.TasksFrame();
             }
             decline = ChatStream.Decline(root);
             ownAnswer = ChatStream.AnswersTheHost(root);
@@ -828,6 +831,7 @@ internal static class HostProgram
         if (renamed != null) Broadcast(true, Encoding.UTF8.GetBytes(JsonSerializer.Serialize(new { type = "title", title = renamed })));
         if (catalog != null) Broadcast(true, Encoding.UTF8.GetBytes(catalog));
         if (settings != null) Broadcast(true, Encoding.UTF8.GetBytes(settings));
+        if (tasks != null) Broadcast(true, Encoding.UTF8.GetBytes(tasks));
         if (durable) AppendChatLine(ChatStream.ForRing(line));
         else if (!ownAnswer) SayLive(line);
         if (decline != null) WriteChatInput(decline);
@@ -973,12 +977,13 @@ internal static class HostProgram
                 if (data.Length > 0) client.Out.Writer.TryWrite((false, data));
                 if (_pipe != null)
                 {
-                    string catalog, settings, goal;
+                    string catalog, settings, goal, tasks;
                     IReadOnlyList<string> states;
-                    lock (_record) { catalog = _agent?.CatalogFrame() ?? _chat.CatalogFrame(); settings = _agent?.SettingsFrame() ?? _chat.SettingsFrame(); goal = _agent?.GoalFrame() ?? ""; states = _agent?.StateFrames() ?? Array.Empty<string>(); }
+                    lock (_record) { catalog = _agent?.CatalogFrame() ?? _chat.CatalogFrame(); settings = _agent?.SettingsFrame() ?? _chat.SettingsFrame(); goal = _agent?.GoalFrame() ?? ""; tasks = _agent == null ? _chat.TasksFrame() : ""; states = _agent?.StateFrames() ?? Array.Empty<string>(); }
                     if (catalog.Length > 0) client.Out.Writer.TryWrite((true, Encoding.UTF8.GetBytes(catalog)));
                     client.Out.Writer.TryWrite((true, Encoding.UTF8.GetBytes(settings)));
                     if (goal.Length > 0) client.Out.Writer.TryWrite((true, Encoding.UTF8.GetBytes(goal)));
+                    if (tasks.Length > 0) client.Out.Writer.TryWrite((true, Encoding.UTF8.GetBytes(tasks)));
                     foreach (var state in states) if (state.Length > 0) client.Out.Writer.TryWrite((true, Encoding.UTF8.GetBytes(state)));
                     // After the scrollback, what is being said right now: this viewer then shows what the others do.
                     foreach (var said in _live?.Now() ?? new List<byte[]>()) client.Out.Writer.TryWrite((true, ChatStream.LiveFrame(said)));
@@ -1092,6 +1097,24 @@ internal static class HostProgram
                     if (_exited) client.Out.Writer.TryWrite((true, Encoding.UTF8.GetBytes(JsonSerializer.Serialize(new { type = "rewound", request, ok = false, dryRun, error = "The session has ended." }))));
                     else if (_agent != null) Agent(c => c.Rewind(request, messageId, turnId, dryRun, client.Tag));
                     else ClaudeRewind(client, request, messageId, dryRun);
+                    break;
+                }
+                case "task_action":
+                {
+                    if (_pipe == null) return;
+                    string request = Text(root, "request"), action = Text(root, "action"), taskId = Text(root, "taskId"), toolUseId = Text(root, "toolUseId");
+                    if (_exited) client.Out.Writer.TryWrite((true, Encoding.UTF8.GetBytes(JsonSerializer.Serialize(new { type = "task_result", request, ok = false, action, taskId, error = "The session has ended." }))));
+                    else if (_agent != null) client.Out.Writer.TryWrite((true, Encoding.UTF8.GetBytes(JsonSerializer.Serialize(new { type = "task_result", request, ok = false, action, taskId, error = "Task controls are supported on Claude chats." }))));
+                    else ClaudeTaskAction(client, request, action, taskId, toolUseId);
+                    break;
+                }
+                case "set_cwd":
+                {
+                    if (_pipe == null) return;
+                    string request = Text(root, "request"), path = Text(root, "path");
+                    if (_exited) client.Out.Writer.TryWrite((true, Encoding.UTF8.GetBytes(JsonSerializer.Serialize(new { type = "cwd_changed", request, ok = false, error = "The session has ended." }))));
+                    else if (_agent != null) client.Out.Writer.TryWrite((true, Encoding.UTF8.GetBytes(JsonSerializer.Serialize(new { type = "cwd_changed", request, ok = false, error = "/cd is supported on Claude chats." }))));
+                    else ClaudeSetCwd(client, request, path);
                     break;
                 }
                 case "input":
@@ -1227,6 +1250,10 @@ internal static class HostProgram
     static int _mcpCount;
     static readonly Dictionary<string, (Client Client, string Request, bool DryRun)> Rewinds = new(StringComparer.Ordinal);
     static int _rewindCount;
+    static readonly Dictionary<string, (Client Client, string Request, string Action, string TaskId)> TaskControls = new(StringComparer.Ordinal);
+    static int _taskControlCount;
+    static readonly Dictionary<string, (Client Client, string Request, string Path)> CwdChanges = new(StringComparer.Ordinal);
+    static int _cwdChangeCount;
 
     /// <summary>
     /// <c>{"type":"rename","request":"…","name":"…"}</c>: name the session, answered to the asking
@@ -1392,6 +1419,72 @@ internal static class HostProgram
             deletions = del,
             error = err.Length > 0 ? err : (canRewind ? "" : "No file changes to rewind to this turn."),
         }))));
+    }
+
+    static void ClaudeTaskAction(Client client, string request, string action, string taskId, string toolUseId)
+    {
+        string id, line;
+        if (action == "stop" && taskId.Length > 0)
+        {
+            lock (TaskControls) { id = ChatStream.TaskControlPrefix + ++_taskControlCount; TaskControls[id] = (client, request, action, taskId); }
+            line = ChatStream.StopTaskLine(id, taskId);
+        }
+        else if (action == "background")
+        {
+            lock (TaskControls) { id = ChatStream.TaskControlPrefix + ++_taskControlCount; TaskControls[id] = (client, request, action, toolUseId); }
+            line = ChatStream.BackgroundTasksLine(id, toolUseId);
+        }
+        else if (action == "output" && taskId.Length > 0)
+        {
+            lock (TaskControls) { id = ChatStream.TaskControlPrefix + ++_taskControlCount; TaskControls[id] = (client, request, action, taskId); }
+            line = ChatStream.GetTaskOutputLine(id, taskId);
+        }
+        else
+        {
+            client.Out.Writer.TryWrite((true, Encoding.UTF8.GetBytes(JsonSerializer.Serialize(new { type = "task_result", request, ok = false, action, taskId, error = "Invalid task action." }))));
+            return;
+        }
+        WriteChatInput(line);
+    }
+
+    static void TaskControlAnswered(string id, string error, JsonElement answer)
+    {
+        (Client Client, string Request, string Action, string TaskId) asked;
+        lock (TaskControls) if (!TaskControls.Remove(id, out asked)) return;
+        if (error.Length > 0)
+        {
+            asked.Client.Out.Writer.TryWrite((true, Encoding.UTF8.GetBytes(JsonSerializer.Serialize(new { type = "task_result", request = asked.Request, ok = false, action = asked.Action, taskId = asked.TaskId, error }))));
+            return;
+        }
+        string output = answer.ValueKind == JsonValueKind.Object ? (Text(answer, "output") is { Length: > 0 } o ? o : Text(answer, "content")) : "";
+        asked.Client.Out.Writer.TryWrite((true, Encoding.UTF8.GetBytes(JsonSerializer.Serialize(new { type = "task_result", request = asked.Request, ok = true, action = asked.Action, taskId = asked.TaskId, output }))));
+    }
+
+    static void ClaudeSetCwd(Client client, string request, string path)
+    {
+        if (path.Length == 0)
+        {
+            client.Out.Writer.TryWrite((true, Encoding.UTF8.GetBytes(JsonSerializer.Serialize(new { type = "cwd_changed", request, ok = false, error = "Usage: /cd <directory>" }))));
+            return;
+        }
+        string id;
+        lock (CwdChanges) { id = ChatStream.CwdPrefix + ++_cwdChangeCount; CwdChanges[id] = (client, request, path); }
+        WriteChatInput(ChatStream.SetCwdLine(id, path));
+    }
+
+    static void CwdAnswered(string id, string error, JsonElement answer)
+    {
+        (Client Client, string Request, string Path) asked;
+        lock (CwdChanges) if (!CwdChanges.Remove(id, out asked)) return;
+        if (error.Length > 0)
+        {
+            asked.Client.Out.Writer.TryWrite((true, Encoding.UTF8.GetBytes(JsonSerializer.Serialize(new { type = "cwd_changed", request = asked.Request, ok = false, error }))));
+            return;
+        }
+        string resolved = answer.ValueKind == JsonValueKind.Object && Text(answer, "cwd") is { Length: > 0 } c ? c : asked.Path;
+        lock (_record) _record.Cwd = resolved;
+        WriteRecord();
+        asked.Client.Out.Writer.TryWrite((true, Encoding.UTF8.GetBytes(JsonSerializer.Serialize(new { type = "cwd_changed", request = asked.Request, ok = true, cwd = resolved }))));
     }
 
     /// <summary>

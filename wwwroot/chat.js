@@ -120,13 +120,14 @@
     // Without one, times come from the session's lines alone.
     constructor(now) {
       this.now = typeof now === 'function' ? now : null;
-      this.catalog = { models: [], commands: [], modes: MODES, agent: 'Claude', reload: false, audio: false, mcp: false, fork: false, rewind: false };
+      this.catalog = { models: [], commands: [], modes: MODES, agent: 'Claude', reload: false, audio: false, mcp: false, fork: false, rewind: false, bgTasks: false, cd: false };
       this.settings = { mode: '', model: '', effort: '', resume: '' };
       this.goal = null;
       this.usage = null;
       this.rateLimits = null;
       this.turnDiff = '';
       this.queueCount = 0;
+      this.bgTasks = [];
       this.reset();
     }
 
@@ -161,6 +162,7 @@
       this.usage = null;
       this.turnDiff = '';
       this.queueCount = 0;
+      this.bgTasks = [];
     }
 
     // Something was said at `at`. Times that go backwards (a queued message, results of calls made together) are
@@ -275,6 +277,8 @@
         mcp: frame.mcp === true,
         fork: frame.fork === true,
         rewind: frame.rewind === true,
+        bgTasks: frame.bgTasks === true,
+        cd: frame.cd === true,
       };
     }
 
@@ -331,6 +335,17 @@
 
     setQueue(frame) {
       this.queueCount = frame && typeof frame.count === 'number' && frame.count > 0 ? Math.floor(frame.count) : 0;
+    }
+
+    setBgTasks(frame) {
+      const list = frame && Array.isArray(frame.tasks) ? frame.tasks : [];
+      this.bgTasks = list.filter(t => t && typeof t.id === 'string' && t.id).map(t => ({
+        id: t.id,
+        type: String(t.type || ''),
+        subagent: String(t.subagent || ''),
+        description: String(t.description || ''),
+        canOutput: t.canOutput === true,
+      }));
     }
 
     // A line kept in the host's scrollback: the conversation itself.
@@ -764,6 +779,10 @@
         return;
       }
       if (line.subtype === 'compact_boundary') this.add({ kind: 'note', tone: 'plain', text: 'Conversation compacted' });
+      else if (line.subtype === 'scheduled_task_fire') {
+        const text = String(line.content || '').trim();
+        this.add({ kind: 'note', tone: 'plain', text: text ? `Scheduled task: ${text.length > 240 ? text.slice(0, 239) + '…' : text}` : 'Scheduled task fired' });
+      }
       else if (line.subtype === 'api_error' || line.subtype === 'api_retry') {
         const why = (line.error && (line.error.message || line.error.type)) || line.message || 'API error';
         this.add({ kind: 'note', tone: 'error', text: String(why) });
@@ -944,8 +963,9 @@
   // Antigravity's CLI opens a terminal-only MCP manager for `/mcp`; here the pane opens its own MCP manager overlay.
   const MCP = { name: 'mcp', description: 'Manage MCP servers', hint: '[list|enable|disable|add|remove]', bare: true };
   const FORK = { name: 'fork', description: 'Fork this conversation into a new branch', hint: '', bare: true };
-  function offeredCommands(commands, hostRevision, reload, swarmBoard = false, mcp = false, fork = false) {
-    const extras = (swarmBoard ? [SWARM_BOARD] : []).concat(mcp ? [MCP] : []).concat(fork ? [FORK] : []);
+  const CD = { name: 'cd', description: 'Change working directory', hint: '<path>', bare: true };
+  function offeredCommands(commands, hostRevision, reload, swarmBoard = false, mcp = false, fork = false, cd = false) {
+    const extras = (swarmBoard ? [SWARM_BOARD] : []).concat(mcp ? [MCP] : []).concat(fork ? [FORK] : []).concat(cd ? [CD] : []);
     if (hostRevision < 4) return extras.length ? extras.concat(commands.filter(c => !extras.some(o => o.name === c.name))) : commands;
     const own = (hostRevision >= 5 ? [RESUME, RENAME] : [RESUME]).concat(reload ? [SKILLS] : []).concat(extras);
     return own.concat(commands.filter(c => !own.some(o => o.name === c.name)));
@@ -1819,6 +1839,8 @@
 
     // The composer is one card: what is attached, the message, and under it the session's settings and the send button.
     const compose = h('div', 'chat-compose');
+    const tasksBar = h('div', 'tasks-bar');
+    tasksBar.hidden = true;
     const diffBar = h('div', 'diff-bar');
     diffBar.hidden = true;
     const stepsBar = h('div', 'steps-bar');
@@ -1848,6 +1870,11 @@
     diffPill.hidden = true;
     const queuePill = h('span', 'meta-pill warn');
     queuePill.hidden = true;
+    const bgBtn = h('button', 'meta-pill');
+    bgBtn.type = 'button';
+    bgBtn.textContent = 'Background';
+    bgBtn.title = 'Send running foreground command/agent to the background';
+    bgBtn.hidden = true;
     const stateText = h('span', 'composer-state');
     const action = h('button', 'chat-send');
     action.type = 'button';
@@ -1863,7 +1890,7 @@
     addImage.title = 'Attach image or PDF';
     addImage.innerHTML = '<svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path d="M8 3v10M3 8h10" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>';
     addImage.hidden = true;
-    row.append(addImage, picker, modelPick, effortPick, modePick, diffPill, queuePill, ctxPill, ratePill, stateText, action);
+    row.append(addImage, picker, modelPick, effortPick, modePick, diffPill, queuePill, bgBtn, ctxPill, ratePill, stateText, action);
     card.append(menu, shelf, input, row);
     // Back to the latest message, for a reader who has scrolled up; it carries a dot once something new has come below.
     const toLatest = h('button', 'chat-to-latest');
@@ -1872,7 +1899,7 @@
     toLatest.setAttribute('aria-label', 'Jump to the latest message');
     toLatest.innerHTML = '<svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path d="M8 3v10M3.5 8.5 8 13l4.5-4.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>';
     toLatest.hidden = true;
-    compose.append(toLatest, diffBar, stepsBar, goalBar, card);
+    compose.append(toLatest, tasksBar, diffBar, stepsBar, goalBar, card);
     el.append(scroll, compose);
 
     const ARROW = '<svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path d="M8 13V3.5M3.5 8 8 3.5 12.5 8" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>';
@@ -1880,6 +1907,38 @@
     let shots = [], nextShot = 1, preparing = false, hostTakesImages = false, pickedModel = '', drawnCatalog = null, menuItems = [], menuActive = 0, menuClosedFor = null, goalExpanded = false, goalBusy = false, goalClearArmed = false, goalClearTimer = 0, stepsExpanded = !opts.touch, stepsDismissedRev = -1, diffExpanded = false, armedRewind = null, armedRewindTimer = 0;
     const rewindWaiters = new Map();
     diffPill.addEventListener('click', () => { diffExpanded = !diffExpanded; paintMeta(); });
+    bgBtn.addEventListener('click', () => sendTaskAction('background', ''));
+
+    function sendTaskAction(actionName, taskId) {
+      if (!ws || ws.readyState !== WebSocket.OPEN) return;
+      ws.send(JSON.stringify({ type: 'task_action', request: 'ta' + nextAsk++, action: actionName, taskId: taskId || '' }));
+    }
+
+    function sendSetCwd(path) {
+      if (!ws || ws.readyState !== WebSocket.OPEN) return;
+      ws.send(JSON.stringify({ type: 'set_cwd', request: 'cd' + nextAsk++, path }));
+    }
+
+    function gotTaskResult(msg) {
+      if (!msg.ok) {
+        model.add({ kind: 'note', tone: 'error', text: String(msg.error || 'Task action failed.') });
+        return;
+      }
+      if (msg.action === 'output') {
+        const text = String(msg.output || '').trim();
+        model.add({ kind: 'note', tone: 'plain', text: text ? `Task ${msg.taskId} output:\n${clip(text, 2000)}` : `Task ${msg.taskId} has no output yet.` });
+      } else if (msg.action === 'stop') {
+        model.add({ kind: 'note', tone: 'plain', text: `Stopped task ${msg.taskId}` });
+      } else if (msg.action === 'background') {
+        model.add({ kind: 'note', tone: 'plain', text: 'Sent running task to the background' });
+      }
+    }
+
+    function gotCwdChanged(msg) {
+      model.add(msg.ok
+        ? { kind: 'note', tone: 'plain', text: `Working directory: ${msg.cwd}` }
+        : { kind: 'note', tone: 'error', text: String(msg.error || 'Could not change directory.') });
+    }
 
     function clearArmedRewind() {
       if (armedRewindTimer) { clearTimeout(armedRewindTimer); armedRewindTimer = 0; }
@@ -2199,9 +2258,39 @@
       input.placeholder = !choosing ? 'Message ' + model.catalog.agent : opts.touch ? 'Type to filter' : 'Type to filter, Enter to open, Esc to close';
       paintPickers(state);
       paintMeta();
+      paintTasks();
       paintSteps();
       paintGoal();
       if (mcpOpen) syncMcpTurnState();
+    }
+
+    function paintTasks() {
+      const tasks = Array.isArray(model.bgTasks) ? model.bgTasks : [];
+      bgBtn.hidden = !(model.catalog.bgTasks && connected && model.state === 'busy');
+      tasksBar.textContent = '';
+      if (!tasks.length) {
+        tasksBar.hidden = true;
+        return;
+      }
+      tasksBar.hidden = false;
+      for (const t of tasks) {
+        const itemRow = h('div', 'tasks-row');
+        const badge = h('span', 'steps-badge active', t.subagent || t.type.replace(/^local_/, '') || 'task');
+        const desc = h('span', 'tasks-desc', t.description || t.id);
+        desc.title = `${t.type} (${t.id})`;
+        itemRow.append(badge, desc);
+        if (t.canOutput) {
+          const outBtn = h('button', 'goal-btn', 'Output');
+          outBtn.type = 'button';
+          outBtn.addEventListener('click', () => sendTaskAction('output', t.id));
+          itemRow.appendChild(outBtn);
+        }
+        const stopBtn = h('button', 'goal-btn', 'Stop');
+        stopBtn.type = 'button';
+        stopBtn.addEventListener('click', () => { stopBtn.disabled = true; sendTaskAction('stop', t.id); });
+        itemRow.appendChild(stopBtn);
+        tasksBar.appendChild(itemRow);
+      }
     }
 
     function paintMeta() {
@@ -3122,6 +3211,17 @@
         sendFork(null);
         return;
       }
+      const cdMatch = !taken.length && model.catalog.cd ? /^\/cd(?:\s+([\s\S]*))?$/.exec(text) : null;
+      if (cdMatch) {
+        const dir = (cdMatch[1] || '').trim();
+        setBox('');
+        keepDraft();
+        paintMenu();
+        grow();
+        if (!dir) { model.add({ kind: 'note', tone: 'plain', text: 'Usage: /cd <directory>' }); schedule(); return; }
+        sendSetCwd(dir);
+        return;
+      }
       const naming = taken.length || hostRevision < 5 ? null : renameAsked(text);
       if (naming !== null) { rename(naming); return; }
       // Only where the host can do it: anywhere else the words go to the agent, which may have a /skills of its own.
@@ -3574,7 +3674,7 @@
       if (choosing) { paintPicker(); return; }
       menu.classList.remove('resume');
       const query = commandQuery(input.value);
-      menuItems = query === null || menuClosedFor === input.value ? [] : matchCommands(offeredCommands(model.catalog.commands, hostRevision, model.catalog.reload, canSwarmBoard(), canMcp(), model.catalog.fork), query);
+      menuItems = query === null || menuClosedFor === input.value ? [] : matchCommands(offeredCommands(model.catalog.commands, hostRevision, model.catalog.reload, canSwarmBoard(), canMcp(), model.catalog.fork, model.catalog.cd), query);
       if (menuClosedFor !== null && menuClosedFor !== input.value) menuClosedFor = null;
       if (menuActive >= menuItems.length) menuActive = 0;
       menu.hidden = menuItems.length === 0;
@@ -5120,6 +5220,9 @@
           else if (msg.type === 'mcp') { gotMcp(msg); return; }
           else if (msg.type === 'forked') gotForked(msg);
           else if (msg.type === 'rewound') gotRewound(msg);
+          else if (msg.type === 'bg_tasks') model.setBgTasks(msg);
+          else if (msg.type === 'task_result') gotTaskResult(msg);
+          else if (msg.type === 'cwd_changed') gotCwdChanged(msg);
           else if (msg.type === 'catalog') {
             model.setCatalog(msg);
             picker.accept = model.catalog.audio

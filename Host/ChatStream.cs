@@ -56,6 +56,48 @@ internal sealed class ChatStream
     /// <summary>The host's file rewind requests carry this prefix: each is answered to the viewer that asked.</summary>
     public const string RewindPrefix = "sd-rewind-";
 
+    /// <summary>The host's background task controls (stop_task, background_tasks, get_task_output) carry this prefix.</summary>
+    public const string TaskControlPrefix = "sd-task-";
+
+    /// <summary>The host's working-directory change requests (set_cwd) carry this prefix.</summary>
+    public const string CwdPrefix = "sd-cwd-";
+
+    public static string StopTaskLine(string id, string taskId) =>
+        JsonSerializer.Serialize(new { type = "control_request", request_id = id, request = new { subtype = "stop_task", task_id = taskId } });
+
+    public static string BackgroundTasksLine(string id, string toolUseId = "")
+    {
+        var req = new Dictionary<string, object> { ["subtype"] = "background_tasks" };
+        if (toolUseId.Length > 0) req["tool_use_id"] = toolUseId;
+        return JsonSerializer.Serialize(new { type = "control_request", request_id = id, request = req });
+    }
+
+    public static string GetTaskOutputLine(string id, string taskId) =>
+        JsonSerializer.Serialize(new { type = "control_request", request_id = id, request = new { subtype = "get_task_output", task_id = taskId } });
+
+    public static string SetCwdLine(string id, string path) =>
+        JsonSerializer.Serialize(new { type = "control_request", request_id = id, request = new { subtype = "set_cwd", path, trust_accepted = true } });
+
+    public static bool TaskControlAnswer(JsonElement line, out string id, out string error, out JsonElement answer) =>
+        PrefixAnswer(line, TaskControlPrefix, "Task request failed.", out id, out error, out answer);
+
+    public static bool CwdAnswer(JsonElement line, out string id, out string error, out JsonElement answer) =>
+        PrefixAnswer(line, CwdPrefix, "Could not change directory.", out id, out error, out answer);
+
+    static bool PrefixAnswer(JsonElement line, string prefix, string fallbackError, out string id, out string error, out JsonElement answer)
+    {
+        id = error = "";
+        answer = default;
+        if (Text(line, "type") != "control_response" || !line.TryGetProperty("response", out var response)) return false;
+        id = Text(response, "request_id");
+        if (!id.StartsWith(prefix, StringComparison.Ordinal)) return false;
+        if (Text(response, "subtype") != "success")
+            error = Text(response, "error") is { Length: > 0 } why ? why : fallbackError;
+        else
+            response.TryGetProperty("response", out answer);
+        return true;
+    }
+
     public static string RewindFilesLine(string id, string userMessageId, bool dryRun) =>
         JsonSerializer.Serialize(new { type = "control_request", request_id = id, request = new { subtype = "rewind_files", user_message_id = userMessageId, dry_run = dryRun } });
 
@@ -215,14 +257,15 @@ internal sealed class ChatStream
     readonly List<(string Name, string Description, string Hint)> _commands = new();
     bool _introduced;
     string _catalog = "";
+    string _tasksFrame = "";
     string _mode = "", _model = "", _effort = "";
     string _modeOutsidePlan = "";
 
     /// <summary>The CLI was started again on another conversation: nothing it was asked before is still open. The settings stay, since the host puts them back.</summary>
-    public void NewConversation() => _openRequests.Clear();
+    public void NewConversation() { _openRequests.Clear(); _tasksFrame = ""; }
 
     /// <summary>What <see cref="Apply"/> changed: the host record, the lists the CLI offers, the settings in force; and whether to ask the CLI for its settings again.</summary>
-    public readonly record struct Change(bool Record, bool Catalog, bool Settings, bool Refresh);
+    public readonly record struct Change(bool Record, bool Catalog, bool Settings, bool Refresh, bool Tasks = false);
 
     /// <summary>
     /// Kept for a viewer that attaches later, or only passed to the viewers attached now. Token deltas
@@ -239,7 +282,7 @@ internal sealed class ChatStream
             case "keep_alive":
                 return false;
             case "system":
-                return Text(line, "subtype") is not ("init" or "status" or "thinking_tokens" or "hook_started" or "hook_progress" or "hook_response" or "session_title_changed" or "commands_changed");
+                return Text(line, "subtype") is not ("init" or "status" or "thinking_tokens" or "hook_started" or "hook_progress" or "hook_response" or "session_title_changed" or "commands_changed" or "background_tasks_changed" or "per_turn_effort_changed");
             case "control_response":
                 return line.TryGetProperty("response", out var response) && _openRequests.Contains(Text(response, "request_id"));
             default:
@@ -250,7 +293,7 @@ internal sealed class ChatStream
     /// <summary>Fold one outbound line into the record and into what this knows of the session's lists and settings.</summary>
     public Change Apply(JsonElement line, HostRecord record, DateTime now)
     {
-        string before = Signature(record), catalog = _catalog, settings = SettingsFrame();
+        string before = Signature(record), catalog = _catalog, settings = SettingsFrame(), tasksBefore = _tasksFrame;
         bool refresh = false;
         switch (Text(line, "type"))
         {
@@ -269,10 +312,27 @@ internal sealed class ChatStream
                 {
                     // The whole set each time, not a change to it: what it lists is what runs.
                     _agentsRunning = 0;
+                    var visible = new List<object>();
                     if (line.TryGetProperty("tasks", out var tasks) && tasks.ValueKind == JsonValueKind.Array)
                         foreach (var task in tasks.EnumerateArray())
-                            if (AgentTasks.Contains(Text(task, "task_type")) && !(task.TryGetProperty("ambient", out var ambient) && ambient.ValueKind == JsonValueKind.True))
-                                _agentsRunning++;
+                        {
+                            if (task.TryGetProperty("ambient", out var ambient) && ambient.ValueKind == JsonValueKind.True) continue;
+                            string taskType = Text(task, "task_type");
+                            if (AgentTasks.Contains(taskType)) _agentsRunning++;
+                            string tid = Text(task, "task_id");
+                            if (tid.Length == 0) continue;
+                            long startTime = task.TryGetProperty("start_time", out var st) && st.TryGetInt64(out long ms) ? ms : 0;
+                            visible.Add(new
+                            {
+                                id = tid,
+                                type = taskType,
+                                subagent = Text(task, "subagent_type"),
+                                description = Text(task, "description"),
+                                startTime,
+                                canOutput = taskType is "local_bash" or "monitor" or "shell",
+                            });
+                        }
+                    _tasksFrame = JsonSerializer.Serialize(new { type = "bg_tasks", tasks = visible });
                     if (record.AgentStatus is "idle" or "scheduled") Status(record, TurnOver, now);
                 }
                 break;
@@ -336,7 +396,7 @@ internal sealed class ChatStream
         // The record carries what a restart has to put back: a session the person set to plan mode comes back planning.
         record.PermissionMode = _mode;
         record.Effort = _effort;
-        return new Change(Signature(record) != before, _catalog != catalog, SettingsFrame() != settings, refresh);
+        return new Change(Signature(record) != before, _catalog != catalog, SettingsFrame() != settings, refresh, _tasksFrame != tasksBefore);
     }
 
     /// <summary>The CLI's answer to <c>initialize</c>: the models and commands it offers, cut to what a picker and a menu show.</summary>
@@ -347,6 +407,7 @@ internal sealed class ChatStream
     {
         // A CLI that has just come up runs no background agents, and does not say so until something starts.
         _agentsRunning = 0;
+        _tasksFrame = "";
         if (answer.ValueKind != JsonValueKind.Object) return;
         _introduced = true;
         if (Text(answer, "current_permission_mode") is { Length: > 0 } mode) Mode(mode);
@@ -406,6 +467,8 @@ internal sealed class ChatStream
             w.WriteBoolean("reload", true);
             w.WriteBoolean("mcp", true);
             w.WriteBoolean("rewind", true);
+            w.WriteBoolean("bgTasks", true);
+            w.WriteBoolean("cd", true);
             w.WriteStartArray("models");
             foreach (var m in _models)
             {
@@ -445,6 +508,9 @@ internal sealed class ChatStream
 
     /// <summary>The frame that tells a viewer what the CLI offers; empty until the CLI has said.</summary>
     public string CatalogFrame() => _catalog;
+
+    /// <summary>The frame listing active Claude background tasks; empty until reported.</summary>
+    public string TasksFrame() => _tasksFrame;
 
     /// <summary>The frame that tells a viewer the permission mode, model and effort in force.</summary>
     /// <summary><c>resume</c> is the mode the session was in before it went into plan mode: what approving a plan goes back to by default.</summary>

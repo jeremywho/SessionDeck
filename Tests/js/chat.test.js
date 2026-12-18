@@ -2145,3 +2145,17 @@ test('ChatModel preserves user uuid and turnId and offeredCommands exposes /fork
   const cmds = offeredCommands([], 10, false, false, false, true);
   assert.ok(cmds.some(c => c.name === 'fork'));
 });
+
+test('ChatModel tracks Claude background tasks, scheduled_task_fire notes, and /cd command', () => {
+  const m = new ChatModel();
+  m.setCatalog({ agent: 'Claude', models: [], commands: [], modes: [], bgTasks: true, cd: true });
+  assert.equal(m.catalog.bgTasks, true);
+  assert.equal(m.catalog.cd, true);
+  m.setBgTasks({ tasks: [{ id: 't1', type: 'local_bash', description: 'npm test', canOutput: true }] });
+  assert.equal(m.bgTasks.length, 1);
+  assert.equal(m.bgTasks[0].canOutput, true);
+  m.durable({ type: 'system', subtype: 'scheduled_task_fire', content: 'Check PRs' });
+  assert.equal(m.items[0].kind, 'note');
+  assert.match(m.items[0].text, /Scheduled task: Check PRs/);
+  assert.ok(offeredCommands([], 10, false, false, false, false, true).some(c => c.name === 'cd'));
+});

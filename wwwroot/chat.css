@@ -203,6 +203,10 @@
 .chat .steps-item.failed .steps-mark { color: var(--pr-red); }
 .chat .steps-label { flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; }
 .chat .steps-more { font-size: 0.78em; color: var(--fg3); padding-left: 1.6em; }
+.chat .tasks-bar { margin-bottom: 8px; padding: 7px 12px; background: var(--chat-raised); border: 1px solid var(--pr-line-strong); border-radius: 12px; display: flex; flex-direction: column; gap: 5px; }
+.chat .tasks-bar[hidden] { display: none; }
+.chat .tasks-row { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.chat .tasks-desc { flex: 1 1 auto; min-width: 0; font-size: 0.84em; color: var(--fg2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .chat .diff-bar { margin-bottom: 8px; padding: 7px 12px; background: var(--chat-raised); border: 1px solid var(--pr-line-strong); border-radius: 12px; display: flex; flex-direction: column; gap: 6px; }
 .chat .diff-bar[hidden] { display: none; }
 .chat .diff-bar-head { display: flex; align-items: center; gap: 8px; min-width: 0; }

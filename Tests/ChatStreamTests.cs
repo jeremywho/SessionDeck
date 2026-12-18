@@ -677,4 +677,31 @@ public class ChatStreamTests : IDisposable
         Assert.True(ChatStream.RewindAnswer(Line("""{"type":"control_response","response":{"subtype":"success","request_id":"sd-rewind-1","response":{"canRewind":true,"filesChanged":["a.cs"],"insertions":1,"deletions":4}}}"""), out string id, out string err, out var ans));
         Assert.Equal(("sd-rewind-1", "", true), (id, err, ans.GetProperty("canRewind").GetBoolean()));
     }
+
+    [Fact]
+    public void Background_tasks_frame_task_controls_set_cwd_and_per_turn_effort_work_cleanly()
+    {
+        var chat = new ChatStream();
+        var record = new HostRecord();
+
+        // background_tasks_changed & per_turn_effort_changed are non-durable; bg_tasks frame excludes ambient tasks
+        var bg = Line("""{"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"t1","task_type":"local_bash","description":"pytest"},{"task_id":"t2","task_type":"local_agent","ambient":true,"description":"memory"}]}""");
+        Assert.False(chat.Durable(bg));
+        var ch = chat.Apply(bg, record, T0);
+        Assert.True(ch.Tasks);
+        var tf = Line(chat.TasksFrame());
+        Assert.Equal("bg_tasks", tf.GetProperty("type").GetString());
+        Assert.Equal(1, tf.GetProperty("tasks").GetArrayLength());
+        Assert.Equal(("t1", true), (tf.GetProperty("tasks")[0].GetProperty("id").GetString(), tf.GetProperty("tasks")[0].GetProperty("canOutput").GetBoolean()));
+
+        Assert.False(chat.Durable(Line("""{"type":"system","subtype":"per_turn_effort_changed","per_turn_effort_active":false}""")));
+        Assert.True(chat.Durable(Line("""{"type":"system","subtype":"scheduled_task_fire","content":"Check deploy"}""")));
+
+        // Control request builders
+        Assert.Equal("stop_task", Line(ChatStream.StopTaskLine("sd-task-1", "t1")).GetProperty("request").GetProperty("subtype").GetString());
+        Assert.Equal("background_tasks", Line(ChatStream.BackgroundTasksLine("sd-task-2")).GetProperty("request").GetProperty("subtype").GetString());
+        Assert.Equal("get_task_output", Line(ChatStream.GetTaskOutputLine("sd-task-3", "t1")).GetProperty("request").GetProperty("subtype").GetString());
+        var cd = Line(ChatStream.SetCwdLine("sd-cwd-1", @"C:\work"));
+        Assert.Equal(("set_cwd", @"C:\work", true), (cd.GetProperty("request").GetProperty("subtype").GetString(), cd.GetProperty("request").GetProperty("path").GetString(), cd.GetProperty("request").GetProperty("trust_accepted").GetBoolean()));
+    }
 }
