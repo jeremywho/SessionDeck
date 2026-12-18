@@ -341,7 +341,7 @@ internal partial class SessionsWindow : Wpf.Ui.Controls.FluentWindow
                     IsolationTelemetry.CodexProbe(timer.ElapsedMilliseconds, stats);
                     string detail =
                         $"elapsedMs={timer.ElapsedMilliseconds};files={stats.Files};" +
-                        $"checks={stats.CandidateChecks + stats.VerificationChecks};" +
+                        $"rm={stats.RmCalls};checks={stats.CandidateChecks + stats.VerificationChecks};" +
                         $"owned={stats.Owned};unowned={stats.Unowned};indeterminate={stats.Indeterminate};" +
                         $"forgotten={stats.Forgotten};known={stats.KnownBefore}->{stats.KnownAfter};" +
                         $"errors={stats.ErrorSummary}";
@@ -349,7 +349,7 @@ internal partial class SessionsWindow : Wpf.Ui.Controls.FluentWindow
                         stats.Indeterminate > 0 || stats.Forgotten > 0)
                         PerformanceLog.Write(
                             $"codex-probe {timer.ElapsedMilliseconds}ms files={stats.Files} " +
-                            $"checks={stats.CandidateChecks + stats.VerificationChecks} " +
+                            $"rm={stats.RmCalls} checks={stats.CandidateChecks + stats.VerificationChecks} " +
                             $"owned={stats.Owned} unowned={stats.Unowned} indeterminate={stats.Indeterminate} " +
                             $"forgotten={stats.Forgotten} known={stats.KnownBefore}->{stats.KnownAfter} " +
                             $"errors={stats.ErrorSummary}");
@@ -359,7 +359,7 @@ internal partial class SessionsWindow : Wpf.Ui.Controls.FluentWindow
                 {
                     DwmDiagnostics.Mark("codex-probe-error", ex.GetType().Name + ": " + ex.Message);
                 }
-                System.Threading.Thread.Sleep(3000);
+                System.Threading.Thread.Sleep(5000);
             }
         }) { IsBackground = true, Name = "codex-probe" };
         t.Start();

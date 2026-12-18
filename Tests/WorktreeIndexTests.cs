@@ -74,15 +74,16 @@ public class WorktreeIndexTests
         string? Git(string dir, IReadOnlyList<string> args)
         {
             calls.Add(string.Join(' ', args));
-            return args[0] switch { "status" => " M file.cs\n", "cat-file" => "", "rev-list" => "2\n", _ => null };
+            return args[0] switch { "status" => " M file.cs\n", "rev-list" => "2\n", _ => null };
         }
         Assert.Equal(new LocalState(true, 2), WorktreeIndex.ReadLocalState(@"C:\wt", "abc", Git));
         Assert.Contains("rev-list --count abc..HEAD", calls);
+        Assert.DoesNotContain(calls, c => c.StartsWith("cat-file", StringComparison.Ordinal));
     }
 
     [Fact]
     public void Unpushed_is_unknown_when_the_pr_head_is_not_in_the_local_repository() =>
-        Assert.Equal(new LocalState(false, null), WorktreeIndex.ReadLocalState(@"C:\wt", "abc", (_, a) => a[0] switch { "status" => "", "cat-file" => null, _ => "5" }));
+        Assert.Equal(new LocalState(false, null), WorktreeIndex.ReadLocalState(@"C:\wt", "abc", (_, a) => a[0] switch { "status" => "", "rev-list" => null, _ => "5" }));
 
     [Fact]
     public void A_fork_pull_request_matches_the_worktree_in_the_fork_clone()

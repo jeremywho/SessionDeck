@@ -72,13 +72,29 @@ internal static class FileHolders
         [In, Out] RM_PROCESS_INFO[] rgAffectedApps, ref uint lpdwRebootReasons);
 
     const int MaxProcs = 12;
+    const int ErrorMoreData = 234;
 
     /// <summary>
     /// Whether a process named <paramref name="processName"/>* holds <paramref name="path"/> open.
     /// A successful query with no matching process is <see cref="FileOwnerState.Unowned"/>; an API
     /// or interop failure is <see cref="FileOwnerState.Indeterminate"/>. Never throws.
     /// </summary>
-    public static FileOwnerResult QueryOwner(string path, string processName)
+    public static FileOwnerResult QueryOwner(string path, string processName) =>
+        QueryPaths(new[] { path }, processName);
+
+    /// <summary>
+    /// Whether any process named <paramref name="processName"/>* holds at least one of
+    /// <paramref name="paths"/> open. Used to eliminate batches of unowned rollout files in one
+    /// Restart Manager session before bisecting to locate specific owners.
+    /// </summary>
+    public static FileOwnerResult QueryAnyOwned(IReadOnlyList<string> paths, string processName)
+    {
+        if (paths.Count == 0) return FileOwnerResult.Unowned();
+        var array = paths as string[] ?? paths.ToArray();
+        return QueryPaths(array, processName);
+    }
+
+    static FileOwnerResult QueryPaths(string[] paths, string processName)
     {
         uint handle = 0;
         try
@@ -86,12 +102,19 @@ internal static class FileHolders
             int error = RmStartSession(out handle, 0, Guid.NewGuid().ToString());
             if (error != 0) return FileOwnerResult.Indeterminate("start", error);
 
-            error = RmRegisterResources(handle, 1, new[] { path }, 0, IntPtr.Zero, 0, null);
+            error = RmRegisterResources(handle, (uint)paths.Length, paths, 0, IntPtr.Zero, 0, null);
             if (error != 0) return FileOwnerResult.Indeterminate("register", error);
 
             uint count = MaxProcs, reasons = 0;
             var procs = new RM_PROCESS_INFO[MaxProcs];
-            error = RmGetList(handle, out _, ref count, procs, ref reasons);
+            error = RmGetList(handle, out uint needed, ref count, procs, ref reasons);
+            for (int attempt = 0; attempt < 2 && error == ErrorMoreData && needed > 0 && needed < 4096; attempt++)
+            {
+                procs = new RM_PROCESS_INFO[needed + 8];
+                count = (uint)procs.Length;
+                reasons = 0;
+                error = RmGetList(handle, out needed, ref count, procs, ref reasons);
+            }
             if (error != 0) return FileOwnerResult.Indeterminate("list", error);
 
             for (int i = 0; i < count && i < procs.Length; i++)

@@ -15,6 +15,7 @@ internal sealed class CodexProbeStats
     public int KnownAfter { get; set; }
     public int CandidateChecks { get; private set; }
     public int VerificationChecks { get; private set; }
+    public int RmCalls { get; set; }
     public int Owned { get; private set; }
     public int Unowned { get; private set; }
     public int Indeterminate { get; private set; }
@@ -85,8 +86,9 @@ internal static class CodexScanner
     static DateTime _catalogAt = DateTime.MinValue;   // probe thread only
 
     /// <summary>Restart Manager calls allowed per probe pass (first pass gets more — see Probe).</summary>
-    const int ProbeBudget = 40;
-    const int FirstProbeBudget = 150;
+    const int ProbeBudget = 24;
+    const int FirstProbeBudget = 48;
+    const int CandidateBatchSize = 32;
 
     const double SubagentActiveSeconds = 30;
 
@@ -126,7 +128,7 @@ internal static class CodexScanner
     static readonly Dictionary<string, DateTime> _retryAfter = new(StringComparer.OrdinalIgnoreCase); // inconclusive new-candidate backoff
     static bool _firstPass = true;
 
-    static readonly TimeSpan VerifyInterval = TimeSpan.FromSeconds(30);
+    internal static readonly TimeSpan VerifyInterval = TimeSpan.FromSeconds(120);
     const int VerifyPerPass = 8;
 
     /// <summary>
@@ -330,55 +332,72 @@ internal static class CodexScanner
 
         int budget = _firstPass ? FirstProbeBudget : ProbeBudget;
 
-        // Reserve a small part of the pass for rotating known-owner verification. The old code
-        // verified every known rollout in one burst before checking the budget, so a large live set
-        // could issue an unbounded run of Restart Manager calls and starve new-session discovery.
+        // Reserve a small part of the pass for rotating known-owner verification. Files that grew
+        // since their last verification are actively being written and do not need an OS handle query.
         var now = DateTime.UtcNow;
         List<string> due;
+        var candidates = new List<(string Path, long Size)>();
         lock (_gate)
-            due = DueForVerification(owned.Keys, _verified, now);
-        int verifyReserved = Math.Min(budget, due.Count);
-
-        // Then probe candidates newest-first: anything never probed, or written since we last looked.
-        foreach (var f in files)
         {
-            if (budget <= verifyReserved) break;
-            if (owned.ContainsKey(f.Path)) continue;
-            lock (_gate)
+            foreach (var path in owned.Keys)
             {
+                if (WasWrittenSinceVerified(path, _verified, _grewAt))
+                {
+                    _verified[path] = now;
+                    _misses.Remove(path);
+                }
+            }
+            due = DueForVerification(owned.Keys, _verified, now);
+
+            foreach (var f in files)
+            {
+                if (owned.ContainsKey(f.Path)) continue;
                 if (_probed.TryGetValue(f.Path, out var seen) && seen == f.Size) continue;
                 if (_retryAfter.TryGetValue(f.Path, out var retry) && now < retry) continue;
-            }
-            budget--;
-
-            var result = FileHolders.QueryOwner(f.Path, "codex");
-            stats.Record(result, verification: false);
-            lock (_gate)
-            {
-                if (!ShouldCacheCandidateResult(result.State))
-                {
-                    // Do not mark the file as probed: a quiet rollout may never change size again.
-                    // Back off before retrying so a sick Restart Manager cannot create a probe storm.
-                    _retryAfter[f.Path] = now + VerifyInterval;
-                    continue;
-                }
-
-                _probed[f.Path] = f.Size;
-                _retryAfter.Remove(f.Path);
-                if (result.State == FileOwnerState.Owned)
-                {
-                    _owner[f.Path] = result.Pid; _misses.Remove(f.Path); _verified[f.Path] = now;
-                }
+                candidates.Add((f.Path, f.Size));
             }
         }
 
+        int verifyReserved = Math.Min(budget, due.Count);
+        int candidateBudget = budget - verifyReserved;
+
+        // Probe candidates newest-first in batches: an unowned batch clears up to 32 historical
+        // rollouts in a single Restart Manager call, bisecting only when a live codex process is present.
+        ProbeCandidates(
+            candidates,
+            ref candidateBudget,
+            paths => { stats.RmCalls++; return FileHolders.QueryAnyOwned(paths, "codex"); },
+            path => { stats.RmCalls++; return FileHolders.QueryOwner(path, "codex"); },
+            (path, size, result) =>
+            {
+                stats.Record(result, verification: false);
+                lock (_gate)
+                {
+                    if (!ShouldCacheCandidateResult(result.State))
+                    {
+                        _retryAfter[path] = now + VerifyInterval;
+                        return;
+                    }
+
+                    _probed[path] = size;
+                    _retryAfter.Remove(path);
+                    if (result.State == FileOwnerState.Owned)
+                    {
+                        _owner[path] = result.Pid; _misses.Remove(path); _verified[path] = now;
+                    }
+                }
+            });
+
+        budget = candidateBudget + verifyReserved;
+
         // Rechecking ownership is what notices a closed rollout when its codex process remains alive.
         // At most eight are checked per pass, rotating naturally because successful and failed checks
-        // are timestamped. A miss still needs two checks 30s apart before the session is forgotten.
+        // are timestamped. A miss still needs two checks before the session is forgotten.
         foreach (var path in due)
         {
             if (budget <= 0) break;
             budget--;
+            stats.RmCalls++;
             var result = FileHolders.QueryOwner(path, "codex");
             stats.Record(result, verification: true);
             lock (_gate)
@@ -426,6 +445,102 @@ internal static class CodexScanner
     /// <summary>An inconclusive first probe must remain retryable even if the rollout never grows.</summary>
     internal static bool ShouldCacheCandidateResult(FileOwnerState state) =>
         state != FileOwnerState.Indeterminate;
+
+    internal static bool WasWrittenSinceVerified(
+        string path,
+        IReadOnlyDictionary<string, DateTime> verified,
+        IReadOnlyDictionary<string, DateTime> grewAt) =>
+        verified.TryGetValue(path, out var lastVerified) &&
+        grewAt.TryGetValue(path, out var lastGrew) &&
+        lastGrew > lastVerified;
+
+    internal static void ProbeCandidates(
+        IReadOnlyList<(string Path, long Size)> candidates,
+        ref int budget,
+        Func<IReadOnlyList<string>, FileOwnerResult> queryBatch,
+        Func<string, FileOwnerResult> querySingle,
+        Action<string, long, FileOwnerResult> onResult,
+        int batchSize = CandidateBatchSize)
+    {
+        int step = Math.Max(1, batchSize);
+        for (int i = 0; i < candidates.Count && budget > 0; i += step)
+        {
+            int count = Math.Min(step, candidates.Count - i);
+            if (!ProbeCandidateSlice(candidates, i, count, ref budget, queryBatch, querySingle, onResult))
+                break;
+        }
+    }
+
+    static bool ProbeCandidateSlice(
+        IReadOnlyList<(string Path, long Size)> candidates,
+        int start,
+        int count,
+        ref int budget,
+        Func<IReadOnlyList<string>, FileOwnerResult> queryBatch,
+        Func<string, FileOwnerResult> querySingle,
+        Action<string, long, FileOwnerResult> onResult)
+    {
+        if (count <= 0 || budget <= 0) return true;
+
+        // Batching two paths can cost three calls if either is owned; probe 1-2 directly.
+        if (count <= 2)
+        {
+            for (int i = 0; i < count && budget > 0; i++)
+            {
+                budget--;
+                var item = candidates[start + i];
+                var single = querySingle(item.Path);
+                onResult(item.Path, item.Size, single);
+                if (single.State == FileOwnerState.Indeterminate && single.ErrorStage == "start")
+                    return false;
+            }
+            return true;
+        }
+
+        budget--;
+        var paths = new string[count];
+        for (int i = 0; i < count; i++) paths[i] = candidates[start + i].Path;
+
+        var batchResult = queryBatch(paths);
+        if (batchResult.State == FileOwnerState.Unowned)
+        {
+            for (int i = 0; i < count; i++)
+            {
+                var item = candidates[start + i];
+                onResult(item.Path, item.Size, batchResult);
+            }
+            return true;
+        }
+
+        if (batchResult.State == FileOwnerState.Owned)
+        {
+            int left = count / 2;
+            if (!ProbeCandidateSlice(candidates, start, left, ref budget, queryBatch, querySingle, onResult))
+                return false;
+            return ProbeCandidateSlice(candidates, start + left, count - left, ref budget, queryBatch, querySingle, onResult);
+        }
+
+        if (batchResult.ErrorStage == "start")
+        {
+            for (int i = 0; i < count; i++)
+            {
+                var item = candidates[start + i];
+                onResult(item.Path, item.Size, batchResult);
+            }
+            return false;
+        }
+
+        for (int i = 0; i < count && budget > 0; i++)
+        {
+            budget--;
+            var item = candidates[start + i];
+            var single = querySingle(item.Path);
+            onResult(item.Path, item.Size, single);
+            if (single.State == FileOwnerState.Indeterminate && single.ErrorStage == "start")
+                return false;
+        }
+        return true;
+    }
 
     internal static List<string> DueForVerification(IEnumerable<string> owned,
         IReadOnlyDictionary<string, DateTime> verified, DateTime nowUtc) =>

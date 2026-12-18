@@ -30,7 +30,10 @@ public class BackgroundAgentTests
     public void Recently_verified_owner_is_not_due_again()
     {
         var now = DateTime.UtcNow;
-        var verified = new Dictionary<string, DateTime> { ["rollout"] = now - TimeSpan.FromSeconds(29) };
+        var verified = new Dictionary<string, DateTime>
+        {
+            ["rollout"] = now - CodexScanner.VerifyInterval + TimeSpan.FromSeconds(1),
+        };
 
         Assert.Empty(CodexScanner.DueForVerification(new[] { "rollout" }, verified, now));
         Assert.Single(CodexScanner.DueForVerification(new[] { "rollout" }, verified,

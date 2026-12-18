@@ -1,7 +1,15 @@
+using System.Windows.Interop;
+using System.Windows.Media;
+
 namespace SessionDeck;
 
 internal static class Program
 {
+    internal const string WpfHardwareVariable = "SD_WPF_HARDWARE";
+
+    internal static RenderMode ResolveWpfRenderMode(string? hardwareEnv) =>
+        DwmDiagnosticOptions.IsEnabled(hardwareEnv) ? RenderMode.Default : RenderMode.SoftwareOnly;
+
     [STAThread]
     static void Main(string[] args)
     {
@@ -130,6 +138,9 @@ internal static class Program
         if (mutex == null) return;
         using (mutex)
         {
+            // Keep the WPF chrome off D3D9 Copy-with-GPU-GDI (which stalls DWM ~70 ms/present);
+            // WebView2 runs in its own DXGI Flip GPU process and stays hardware-accelerated.
+            RenderOptions.ProcessRenderMode = ResolveWpfRenderMode(Environment.GetEnvironmentVariable(WpfHardwareVariable));
             var app = new App();
             app.Run();
         }

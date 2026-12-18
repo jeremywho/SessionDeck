@@ -51,4 +51,16 @@ public class PrPaneControllerTests
         var v = PrPaneController.DescribeUnowned(new SessionInfo { Provider = SessionProvider.Codex, SessionId = "01a0e8d7-7a54", Kind = "exec" });
         Assert.Equal(("Codex exec 01a0e8d7", "Codex", "working", false), (v.Name, v.Provider, v.State, v.Clickable));
     }
+
+    [Fact]
+    public void Background_polling_slows_down_when_the_window_is_hidden()
+    {
+        var visible = PrPaneController.IntervalsFor(visible: true);
+        var hidden = PrPaneController.IntervalsFor(visible: false);
+
+        Assert.True(hidden.Github > visible.Github);
+        Assert.True(hidden.Attribution > visible.Attribution);
+        Assert.True(hidden.Worktree > visible.Worktree);
+        Assert.True(visible.Worktree >= TimeSpan.FromMinutes(5));
+    }
 }

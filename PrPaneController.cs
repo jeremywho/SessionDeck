@@ -6,16 +6,19 @@ namespace SessionDeck;
 
 /// <summary>
 /// Keeps the pull requests column current: GitHub every minute while the window is visible (five
-/// while hidden), worktrees every two minutes, attribution every 15 s, each single-flight and off the
-/// dispatcher. All state lives on the dispatcher; only the passes' work runs on the thread pool.
+/// while hidden), worktrees every five minutes (fifteen while hidden), attribution every 15 s (60 s
+/// while hidden), each single-flight and off the dispatcher. All state lives on the dispatcher; only
+/// the passes' work runs on the thread pool.
 /// </summary>
 internal sealed class PrPaneController
 {
     static readonly TimeSpan VisibleInterval = TimeSpan.FromSeconds(60);
     static readonly TimeSpan HiddenInterval = TimeSpan.FromMinutes(5);
     static readonly TimeSpan MinGap = TimeSpan.FromSeconds(15);
-    static readonly TimeSpan AttributionInterval = TimeSpan.FromSeconds(15);
-    static readonly TimeSpan WorktreeInterval = TimeSpan.FromMinutes(2);
+    static readonly TimeSpan VisibleAttributionInterval = TimeSpan.FromSeconds(15);
+    static readonly TimeSpan HiddenAttributionInterval = TimeSpan.FromSeconds(60);
+    static readonly TimeSpan VisibleWorktreeInterval = TimeSpan.FromMinutes(5);
+    static readonly TimeSpan HiddenWorktreeInterval = TimeSpan.FromMinutes(15);
     static readonly TimeSpan GhTimeout = TimeSpan.FromSeconds(60);
     static readonly TimeSpan MergeabilityRetry = TimeSpan.FromSeconds(3);
     internal static readonly JsonSerializerOptions BoardJson = new() { PropertyNamingPolicy = JsonNamingPolicy.CamelCase };
@@ -26,8 +29,8 @@ internal sealed class PrPaneController
     readonly Func<string, AgentView?> _describe;
     readonly Action<string> _focus;
     readonly DispatcherTimer _githubTimer = new() { Interval = VisibleInterval };
-    readonly DispatcherTimer _attributionTimer = new() { Interval = AttributionInterval };
-    readonly DispatcherTimer _worktreeTimer = new() { Interval = WorktreeInterval };
+    readonly DispatcherTimer _attributionTimer = new() { Interval = VisibleAttributionInterval };
+    readonly DispatcherTimer _worktreeTimer = new() { Interval = VisibleWorktreeInterval };
     readonly SingleFlight _github;
     readonly SingleFlight _worktreePass;
     readonly SingleFlight _attributionPass;
@@ -68,9 +71,17 @@ internal sealed class PrPaneController
         RequestGithub(force: false);
     }
 
+    internal static (TimeSpan Github, TimeSpan Attribution, TimeSpan Worktree) IntervalsFor(bool visible) =>
+        visible
+            ? (VisibleInterval, VisibleAttributionInterval, VisibleWorktreeInterval)
+            : (HiddenInterval, HiddenAttributionInterval, HiddenWorktreeInterval);
+
     public void OnVisibilityChanged(bool visible)
     {
-        _githubTimer.Interval = visible ? VisibleInterval : HiddenInterval;
+        var (github, attribution, worktree) = IntervalsFor(visible);
+        _githubTimer.Interval = github;
+        _attributionTimer.Interval = attribution;
+        _worktreeTimer.Interval = worktree;
         if (visible) RequestGithub(force: false);
     }
 

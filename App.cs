@@ -47,7 +47,7 @@ internal sealed class App : Application
             DwmDiagnostics.Stop("guarded exit");
             Environment.Exit(86);
         }));
-        DwmDiagnostics.Mark("app-startup", $"theme={Settings.Theme}; transparency={ReadTransparencySetting()}");
+        DwmDiagnostics.Mark("app-startup", $"theme={Settings.Theme}; transparency={ReadTransparencySetting()}; wpfRender={System.Windows.Media.RenderOptions.ProcessRenderMode}");
 
         var theme = ThemeFrom(Settings.Theme);
         Resources.MergedDictionaries.Add(new ControlsDictionary());

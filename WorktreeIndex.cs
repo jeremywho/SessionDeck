@@ -113,7 +113,7 @@ internal static class WorktreeIndex
     {
         bool dirty = git(worktree, new[] { "status", "--porcelain" }) is { } status && status.Trim().Length > 0;
         int? unpushed = null;
-        if (headOid.Length > 0 && git(worktree, new[] { "cat-file", "-e", headOid + "^{commit}" }) != null
+        if (headOid.Length > 0
             && int.TryParse(git(worktree, new[] { "rev-list", "--count", headOid + "..HEAD" })?.Trim(), out int n))
             unpushed = n;
         return new LocalState(dirty, unpushed);

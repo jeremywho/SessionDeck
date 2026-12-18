@@ -63,4 +63,119 @@ public class CodexProbeTests
     {
         Assert.Equal(expected, CodexScanner.ShouldCacheCandidateResult((FileOwnerState)state));
     }
+
+    [Fact]
+    public void Unowned_candidate_batch_eliminates_all_files_in_one_call_per_batch()
+    {
+        var candidates = Enumerable.Range(0, 40).Select(i => ($"rollout-{i}.jsonl", (long)(100 + i))).ToList();
+        int budget = 10;
+        int batchCalls = 0, singleCalls = 0;
+        var results = new Dictionary<string, FileOwnerResult>();
+
+        CodexScanner.ProbeCandidates(
+            candidates,
+            ref budget,
+            _ => { batchCalls++; return FileOwnerResult.Unowned(); },
+            _ => { singleCalls++; return FileOwnerResult.Unowned(); },
+            (path, _, result) => results[path] = result,
+            batchSize: 32);
+
+        Assert.Equal(2, batchCalls);
+        Assert.Equal(0, singleCalls);
+        Assert.Equal(8, budget);
+        Assert.Equal(40, results.Count);
+        Assert.All(results.Values, r => Assert.Equal(FileOwnerState.Unowned, r.State));
+    }
+
+    [Fact]
+    public void Owned_candidate_batch_bisects_to_find_the_exact_owner_in_logarithmic_calls()
+    {
+        var candidates = Enumerable.Range(0, 32).Select(i => ($"rollout-{i}.jsonl", (long)(100 + i))).ToList();
+        const string ownedPath = "rollout-19.jsonl";
+        int budget = 24;
+        int batchCalls = 0, singleCalls = 0;
+        var results = new Dictionary<string, FileOwnerResult>();
+
+        CodexScanner.ProbeCandidates(
+            candidates,
+            ref budget,
+            paths =>
+            {
+                batchCalls++;
+                return paths.Contains(ownedPath) ? FileOwnerResult.Owned(4242) : FileOwnerResult.Unowned();
+            },
+            path =>
+            {
+                singleCalls++;
+                return path == ownedPath ? FileOwnerResult.Owned(4242) : FileOwnerResult.Unowned();
+            },
+            (path, _, result) => results[path] = result,
+            batchSize: 32);
+
+        Assert.True(batchCalls + singleCalls <= 12, $"Expected <= 12 total calls, got {batchCalls} batch + {singleCalls} single");
+        Assert.Equal(32, results.Count);
+        Assert.Equal(FileOwnerState.Owned, results[ownedPath].State);
+        Assert.Equal(4242, results[ownedPath].Pid);
+        Assert.Equal(31, results.Values.Count(r => r.State == FileOwnerState.Unowned));
+    }
+
+    [Fact]
+    public void Batch_register_error_falls_back_to_single_file_probing()
+    {
+        var candidates = Enumerable.Range(0, 4).Select(i => ($"rollout-{i}.jsonl", (long)i)).ToList();
+        int budget = 10;
+        int singleCalls = 0;
+        var results = new Dictionary<string, FileOwnerResult>();
+
+        CodexScanner.ProbeCandidates(
+            candidates,
+            ref budget,
+            _ => FileOwnerResult.Indeterminate("register", 5),
+            path =>
+            {
+                singleCalls++;
+                return path == "rollout-2.jsonl" ? FileOwnerResult.Owned(9001) : FileOwnerResult.Unowned();
+            },
+            (path, _, result) => results[path] = result,
+            batchSize: 32);
+
+        Assert.Equal(4, singleCalls);
+        Assert.Equal(FileOwnerState.Owned, results["rollout-2.jsonl"].State);
+        Assert.Equal(9001, results["rollout-2.jsonl"].Pid);
+    }
+
+    [Fact]
+    public void Restart_manager_start_failure_aborts_the_pass_without_single_file_retries()
+    {
+        var candidates = Enumerable.Range(0, 64).Select(i => ($"rollout-{i}.jsonl", (long)i)).ToList();
+        int budget = 10;
+        int batchCalls = 0, singleCalls = 0;
+        var results = new Dictionary<string, FileOwnerResult>();
+
+        CodexScanner.ProbeCandidates(
+            candidates,
+            ref budget,
+            _ => { batchCalls++; return FileOwnerResult.Indeterminate("start", 353); },
+            _ => { singleCalls++; return FileOwnerResult.Unowned(); },
+            (path, _, result) => results[path] = result,
+            batchSize: 32);
+
+        Assert.Equal(1, batchCalls);
+        Assert.Equal(0, singleCalls);
+        Assert.Equal(32, results.Count);
+        Assert.All(results.Values, r => Assert.Equal(FileOwnerState.Indeterminate, r.State));
+    }
+
+    [Fact]
+    public void Growth_since_last_verification_skips_restart_manager_recheck()
+    {
+        var verifiedAt = new DateTime(2026, 12, 18, 12, 0, 0, DateTimeKind.Utc);
+        var verified = new Dictionary<string, DateTime> { ["a"] = verifiedAt };
+        var grewAfter = new Dictionary<string, DateTime> { ["a"] = verifiedAt.AddSeconds(10) };
+        var grewBefore = new Dictionary<string, DateTime> { ["a"] = verifiedAt.AddSeconds(-10) };
+
+        Assert.True(CodexScanner.WasWrittenSinceVerified("a", verified, grewAfter));
+        Assert.False(CodexScanner.WasWrittenSinceVerified("a", verified, grewBefore));
+        Assert.False(CodexScanner.WasWrittenSinceVerified("missing", verified, grewAfter));
+    }
 }
