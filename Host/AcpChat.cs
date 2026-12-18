@@ -79,7 +79,8 @@ internal sealed class AcpChat : IChatAgent
     string? _loading;
     int _prompts, _configuring;
     bool _prompting => _prompts > 0;
-    bool _canList, _canLoad, _titled;
+    bool _canList, _canLoad, _canAudio, _canEmbedded, _titled;
+    bool NativePdf => _provider == "Agy" && _canAudio && _canEmbedded;
     bool CanSteer => _provider == "Agy";
     bool CanSendNow => _session.Length > 0 && _loading == null && !_tailing && !_resuming && _configuring == 0 && _open.Count == 0 && (!_prompting || (CanSteer && !_stopping));
     /// <summary>The agent can be attached to a conversation again without replaying it (<c>session/resume</c>).</summary>
@@ -467,7 +468,7 @@ internal sealed class AcpChat : IChatAgent
         if (!_titled && FirstText(prompt) is { Length: > 0 } first) { _titled = true; Title(Short(first), record, effects); }
     }
 
-    /// <summary>A viewer's message as ACP content blocks: text, images with their bytes, and PDFs saved to disk.</summary>
+    /// <summary>A viewer's message as ACP content blocks: text, images, inline audio, and native embedded PDFs (or disk-saved fallback).</summary>
     JsonElement Prompt(JsonElement content)
     {
         var blocks = new List<object>();
@@ -479,9 +480,22 @@ internal sealed class AcpChat : IChatAgent
                 if (type == "text" && Text(block, "text") is { Length: > 0 } said) blocks.Add(new { type = "text", text = said });
                 else if (type == "image" && Get(block, "source", out var source) && Text(source, "data") is { Length: > 0 } data)
                     blocks.Add(new { type = "image", mimeType = Text(source, "media_type"), data });
+                else if (type == "audio" && _canAudio && Get(block, "source", out var audioSource) && Text(audioSource, "data") is { Length: > 0 } audioData)
+                {
+                    string mime = Text(audioSource, "media_type");
+                    blocks.Add(new { type = "audio", mimeType = mime.Length > 0 ? mime : "audio/mpeg", data = audioData });
+                }
                 else if (type == "document" && Get(block, "source", out var docSource) && Text(docSource, "data") is { Length: > 0 } docData)
                 {
-                    if (ChatAttachments.SavePdf(Text(block, "title"), docData, _attachmentsDir) is { } saved)
+                    string mime = Text(docSource, "media_type");
+                    if (mime.Length == 0) mime = "application/pdf";
+                    if (NativePdf)
+                    {
+                        string title = System.IO.Path.GetFileName(Text(block, "title").Replace('\\', '/'));
+                        if (string.IsNullOrWhiteSpace(title)) title = "document.pdf";
+                        blocks.Add(new { type = "resource", resource = new { uri = "file:///" + Uri.EscapeDataString(title), mimeType = mime, blob = docData } });
+                    }
+                    else if (ChatAttachments.SavePdf(Text(block, "title"), docData, _attachmentsDir) is { } saved)
                         blocks.Add(new { type = "text", text = ChatAttachments.FormatReference(saved.Name, saved.Path) });
                 }
             }
@@ -1781,6 +1795,11 @@ internal sealed class AcpChat : IChatAgent
                     _canLoad = Get(can, "loadSession", out var load) && load.ValueKind == JsonValueKind.True;
                     _canList = Get(can, "sessionCapabilities", out var sessions) && Get(sessions, "list", out _);
                     _canResume = Get(can, "sessionCapabilities", out var again) && Get(again, "resume", out _);
+                    if (Get(can, "promptCapabilities", out var pc))
+                    {
+                        _canAudio = Get(pc, "audio", out var audio) && audio.ValueKind == JsonValueKind.True;
+                        _canEmbedded = Get(pc, "embeddedContext", out var emb) && emb.ValueKind == JsonValueKind.True;
+                    }
                 }
                 effects.Add(Open());
                 break;
@@ -2044,7 +2063,7 @@ internal sealed class AcpChat : IChatAgent
         var models = OptionOf("model")?.Choices.Select(c => (object)new { value = c.Value, resolved = c.Value, name = c.Name, description = "", efforts }).ToList() ?? new List<object>();
         var modes = OptionOf("mode")?.Choices.Select(c => new[] { c.Value, c.Name, c.Name }).ToList() ?? new List<string[]>();
         using var commands = JsonDocument.Parse(_commands);
-        _catalog = JsonSerializer.Serialize(new { type = "catalog", agent = NameOf(_provider), models, commands = commands.RootElement, modes, reload = CanReload });
+        _catalog = JsonSerializer.Serialize(new { type = "catalog", agent = NameOf(_provider), models, commands = commands.RootElement, modes, reload = CanReload, audio = _canAudio });
         effects.Add(Frame(_catalog));
     }
 
@@ -2074,12 +2093,20 @@ internal sealed class AcpChat : IChatAgent
     {
         string? docFallback = null;
         foreach (var block in prompt.EnumerateArray())
-            if (Text(block, "type") == "text" && Text(block, "text") is { Length: > 0 } text)
+        {
+            string kind = Text(block, "type");
+            if (kind == "text" && Text(block, "text") is { Length: > 0 } text)
             {
                 var (clean, docs) = ChatAttachments.ExtractReferences(text);
                 if (clean.Length > 0) return clean;
                 if (docFallback == null && docs.Count > 0) docFallback = docs[0];
             }
+            else if (kind == "resource" && docFallback == null && Get(block, "resource", out var res))
+            {
+                string name = ResourceName(Text(res, "uri"));
+                if (name.Length > 0) docFallback = name;
+            }
+        }
         return docFallback ?? "";
     }
 
@@ -2100,21 +2127,38 @@ internal sealed class AcpChat : IChatAgent
 
     // ---- lines ----
 
-    /// <summary>What was said to the agent, as a viewer reads it: the words, and pictures or documents without their bytes.</summary>
+    static string ResourceName(string uri)
+    {
+        if (string.IsNullOrWhiteSpace(uri)) return "";
+        int slash = uri.LastIndexOf('/');
+        string tail = slash >= 0 ? uri[(slash + 1)..] : uri;
+        try { return Uri.UnescapeDataString(tail); }
+        catch { return tail; }
+    }
+
+    /// <summary>What was said to the agent, as a viewer reads it: the words, and pictures, documents, or audio without their bytes.</summary>
     static byte[] UserLine(string id, JsonElement prompt, bool history)
     {
         var blocks = new List<object>();
         string text = "";
         foreach (var block in prompt.EnumerateArray())
         {
-            if (Text(block, "type") == "text")
+            string kind = Text(block, "type");
+            if (kind == "text")
             {
                 var (clean, docs) = ChatAttachments.ExtractReferences(Text(block, "text"));
                 if (clean.Length > 0) text += (text.Length > 0 ? "\n" : "") + clean;
                 foreach (var name in docs)
                     blocks.Add(new { type = "document", title = name, source = new { type = "base64", media_type = "application/pdf", data = "", omitted = 1 } });
             }
-            else if (Text(block, "type") == "image") blocks.Add(new { type = "image", source = new { type = "base64", media_type = Text(block, "mimeType"), data = "", omitted = Text(block, "data").Length } });
+            else if (kind == "image") blocks.Add(new { type = "image", source = new { type = "base64", media_type = Text(block, "mimeType"), data = "", omitted = Text(block, "data").Length } });
+            else if (kind == "audio") blocks.Add(new { type = "audio", source = new { type = "base64", media_type = Text(block, "mimeType"), data = "", omitted = Text(block, "data").Length } });
+            else if (kind == "resource" && Get(block, "resource", out var res))
+            {
+                string name = ResourceName(Text(res, "uri"));
+                string mime = Text(res, "mimeType");
+                blocks.Add(new { type = "document", title = name.Length > 0 ? name : "document.pdf", source = new { type = "base64", media_type = mime.Length > 0 ? mime : "application/pdf", data = "", omitted = Text(res, "blob").Length } });
+            }
         }
         object content = text;
         if (blocks.Count > 0)

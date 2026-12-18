@@ -2034,3 +2034,24 @@ test('ChatModel tracks live step checklists from AGY update_steps, Codex plan_st
   assert.equal(win.after, 1);
   assert.equal(stepsSummary(m2.steps, true).headline, 'Doing Task 5');
 });
+
+test('Wire.content and ChatModel handle audio attachments alongside images and PDFs', () => {
+  const blocks = Wire.content('listen to this', [{ kind: 'audio', mediaType: 'audio/wav', data: 'UklGRg==', name: 'note.wav' }]);
+  assert.deepEqual(blocks, [
+    { type: 'text', text: 'listen to this' },
+    { type: 'audio', title: 'note.wav', source: { type: 'base64', media_type: 'audio/wav', data: 'UklGRg==' } },
+  ]);
+
+  const m = new ChatModel();
+  m.setCatalog({ agent: 'Antigravity', models: [], commands: [], modes: [], audio: true });
+  assert.equal(m.catalog.audio, true);
+  m.sent('listen to this', [], [], ['note.wav']);
+  m.durable({
+    type: 'user',
+    isReplay: true,
+    message: { role: 'user', content: [{ type: 'text', text: 'listen to this' }, { type: 'audio', source: { type: 'base64', media_type: 'audio/wav', data: '', omitted: 8 } }] },
+  });
+  assert.equal(m.items.filter(i => i.kind === 'user').length, 1);
+  assert.equal(m.items[0].pending, false);
+  assert.deepEqual(m.items[0].audios, ['note.wav']);
+});

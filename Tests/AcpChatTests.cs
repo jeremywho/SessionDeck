@@ -3020,4 +3020,34 @@ public class AcpChatTests
         Assert.Equal(("Read files", "done"), (Str(steps[0], "title"), Str(steps[0], "status")));
         Assert.Equal(("Edit code", "in_progress"), (Str(steps[1], "title"), Str(steps[1], "status")));
     }
+
+    [Fact]
+    public void Antigravity_with_multimodal_prompt_capabilities_sends_pdfs_and_audio_inline_and_strips_bytes_from_scrollback()
+    {
+        const string agyMultimodalInit = """{"protocolVersion":1,"agentCapabilities":{"loadSession":true,"promptCapabilities":{"image":true,"audio":true,"embeddedContext":true},"sessionCapabilities":{"resume":{},"close":{},"load":{},"list":{},"fork":{}}},"agentInfo":{"name":"Antigravity ACP Server","version":"1.6.0"}}""";
+        var chat = new AcpChat("Agy", Cwd, "", "", "", "");
+        var record = new HostRecord();
+        var hello = Sent(chat.Start()).Single();
+        var create = Sent(chat.FromCli(J(Response(Id(hello), agyMultimodalInit)), record, T0)).Single();
+        var opened = chat.FromCli(J(Response(Id(create), AgyNew)), record, T0);
+        Assert.True(Frames(opened).Single(f => Type(f) == "catalog").GetProperty("audio").GetBoolean());
+
+        string pdfB64 = Convert.ToBase64String(Encoding.UTF8.GetBytes("%PDF-1.4\nnative"));
+        string wavB64 = Convert.ToBase64String(Encoding.UTF8.GetBytes("RIFFxxxxWAVE"));
+        var line = J("""{"type":"user","message":{"role":"user","content":[{"type":"text","text":"inspect both"},{"type":"document","title":"specs/q4 report.pdf","source":{"type":"base64","media_type":"application/pdf","data":"PDF"}},{"type":"audio","title":"clip.wav","source":{"type":"base64","media_type":"audio/wav","data":"WAV"}}]}}""".Replace("PDF", pdfB64).Replace("WAV", wavB64));
+        var sent = chat.FromViewer(line, record, T0);
+
+        var blocks = Params(Sent(sent).Single()).GetProperty("prompt");
+        Assert.Equal(3, blocks.GetArrayLength());
+        Assert.Equal(("text", "inspect both"), (Str(blocks[0], "type"), Str(blocks[0], "text")));
+        Assert.Equal("resource", Str(blocks[1], "type"));
+        var res = blocks[1].GetProperty("resource");
+        Assert.Equal(("file:///q4%20report.pdf", "application/pdf", pdfB64), (Str(res, "uri"), Str(res, "mimeType"), Str(res, "blob")));
+        Assert.Equal(("audio", "audio/wav", wavB64), (Str(blocks[2], "type"), Str(blocks[2], "mimeType"), Str(blocks[2], "data")));
+
+        var shown = Kept(sent).Single().GetProperty("message").GetProperty("content");
+        Assert.Equal(("text", "inspect both"), (Str(shown[0], "type"), Str(shown[0], "text")));
+        Assert.Equal(("document", "q4 report.pdf", "application/pdf", ""), (Str(shown[1], "type"), Str(shown[1], "title"), Str(shown[1].GetProperty("source"), "media_type"), Str(shown[1].GetProperty("source"), "data")));
+        Assert.Equal(("audio", "audio/wav", ""), (Str(shown[2], "type"), Str(shown[2].GetProperty("source"), "media_type"), Str(shown[2].GetProperty("source"), "data")));
+    }
 }

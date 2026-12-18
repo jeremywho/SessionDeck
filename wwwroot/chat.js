@@ -120,7 +120,7 @@
     // Without one, times come from the session's lines alone.
     constructor(now) {
       this.now = typeof now === 'function' ? now : null;
-      this.catalog = { models: [], commands: [], modes: MODES, agent: 'Claude', reload: false };
+      this.catalog = { models: [], commands: [], modes: MODES, agent: 'Claude', reload: false, audio: false };
       this.settings = { mode: '', model: '', effort: '', resume: '' };
       this.goal = null;
       this.reset();
@@ -246,10 +246,10 @@
 
     // A message typed here, shown at once and matched with the session's own copy when that arrives.
     // `images` are this viewer's own previews of what was attached; `docs` are attached PDF filenames.
-    sent(text, images, docs) {
+    sent(text, images, docs, audios) {
       const at = this.now ? this.now() : null;
       this.clock(at);
-      const item = this.add({ kind: 'user', text, images: images || [], docs: docs || [], pending: true, at });
+      const item = this.add({ kind: 'user', text, images: images || [], docs: docs || [], audios: audios || [], pending: true, at });
       this.pending.push(item);
       return item;
     }
@@ -263,6 +263,7 @@
         agent: typeof frame.agent === 'string' && frame.agent ? frame.agent : 'Claude',
         // Whether this host can have the agent read its commands and skills from disk again (`/skills reload`).
         reload: frame.reload === true,
+        audio: frame.audio === true,
       };
     }
 
@@ -361,7 +362,10 @@
       const docBlocks = Array.isArray(content) ? content.filter(b => b && b.type === 'document') : [];
       const docCount = docBlocks.length;
       const docs = docBlocks.map(b => typeof b.title === 'string' && b.title.trim() ? b.title.trim() : '').filter(Boolean);
-      if (!text && !imageCount && !docCount) return;
+      const audioBlocks = Array.isArray(content) ? content.filter(b => b && b.type === 'audio') : [];
+      const audioCount = audioBlocks.length;
+      const audios = audioBlocks.map(b => typeof b.title === 'string' && b.title.trim() ? b.title.trim() : '').filter(Boolean);
+      if (!text && !imageCount && !docCount && !audioCount) return;
       const lead = text.trim();
       if (lead.startsWith(INTERRUPTED)) { this.settleDrafts(); this.add({ kind: 'note', tone: 'plain', text: 'Interrupted' }); return; }
       if (line.compactSummary) { this.add({ kind: 'note', tone: 'plain', text: 'Earlier conversation was summarized', detail: text }); return; }
@@ -375,7 +379,7 @@
         return;
       }
       if (!line.history) this.busy = true;
-      const i = this.pending.findIndex(p => p.text === text && (p.images || []).length === imageCount && (p.docs || []).length === docCount);
+      const i = this.pending.findIndex(p => p.text === text && (p.images || []).length === imageCount && (p.docs || []).length === docCount && (p.audios || []).length === audioCount);
       if (i >= 0) {
         const item = this.pending.splice(i, 1)[0];
         item.pending = false;
@@ -384,7 +388,7 @@
         this.touch(item);
         return;
       }
-      this.add({ kind: 'user', text, imageCount, docCount, docs, history: !!line.history, at: stampOf(line) });
+      this.add({ kind: 'user', text, imageCount, docCount, docs, audioCount, audios, history: !!line.history, at: stampOf(line) });
     }
 
     // What a subagent does while it runs, kept under the call that started it.
@@ -647,7 +651,9 @@
       : (text ? [{ type: 'text', text }] : []).concat(attachments.map(a =>
         a.kind === 'document' || a.mediaType === 'application/pdf'
           ? Object.assign({ type: 'document', source: { type: 'base64', media_type: a.mediaType || 'application/pdf', data: a.data } }, a.name ? { title: a.name } : {})
-          : { type: 'image', source: { type: 'base64', media_type: a.mediaType, data: a.data } })),
+          : a.kind === 'audio' || (typeof a.mediaType === 'string' && a.mediaType.startsWith('audio/'))
+            ? Object.assign({ type: 'audio', source: { type: 'base64', media_type: a.mediaType || 'audio/mpeg', data: a.data } }, a.name ? { title: a.name } : {})
+            : { type: 'image', source: { type: 'base64', media_type: a.mediaType, data: a.data } })),
     // A change to the running session: set_model {model}, set_permission_mode {mode}, apply_flag_settings {settings:{effortLevel}}.
     set: (subtype, fields) => JSON.stringify({ type: 'control_request', request_id: SET_PREFIX + Date.now().toString(36) + Math.random().toString(36).slice(2, 8), request: Object.assign({ subtype }, fields) }),
     interrupt: () => JSON.stringify({ type: 'control_request', request_id: 'interrupt-' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8), request: { subtype: 'interrupt' } }),
@@ -2146,6 +2152,17 @@
           } else if (item.docCount) {
             node.appendChild(h('div', 'user-attached', item.docCount === 1 ? '1 PDF attached' : `${item.docCount} PDFs attached`));
           }
+          if (item.audios && item.audios.length) {
+            const strip = h('div', 'user-docs');
+            for (const name of item.audios) {
+              const pill = h('span', 'user-doc');
+              pill.append(h('span', 'doc-badge', 'AUDIO'), h('span', 'doc-name', name));
+              strip.appendChild(pill);
+            }
+            node.appendChild(strip);
+          } else if (item.audioCount) {
+            node.appendChild(h('div', 'user-attached', item.audioCount === 1 ? '1 audio attached' : `${item.audioCount} audio files attached`));
+          }
           return node;
         }
         case 'assistant': {
@@ -2758,7 +2775,12 @@
         preparing = false;
       }
       if (!sendLine(Wire.user(Wire.content(text, payloads)))) { paintStatus(); return; }
-      model.sent(text, taken.filter(s => s.kind !== 'document').map(s => s.url), taken.filter(s => s.kind === 'document').map(s => s.name || 'document.pdf'));
+      model.sent(
+        text,
+        taken.filter(s => s.kind === 'image').map(s => s.url),
+        taken.filter(s => s.kind === 'document').map(s => s.name || 'document.pdf'),
+        taken.filter(s => s.kind === 'audio').map(s => s.name || 'audio'),
+      );
       shots = [];
       setBox('');
       keepDraft();
@@ -2774,8 +2796,15 @@
     // ---- attached images and PDFs ----
 
     const MAX_PDF_BYTES = 20 * 1024 * 1024;
+    const MAX_AUDIO_BYTES = 20 * 1024 * 1024;
     const isPdfFile = f => !!f && (f.type === 'application/pdf' || /\.pdf$/i.test(String(f.name || '')));
+    const isAudioFile = f => !!f && ((typeof f.type === 'string' && f.type.startsWith('audio/')) || /\.(mp3|wav|m4a|ogg|flac|aac|webm)$/i.test(String(f.name || '')));
     const isImageFile = f => !!f && typeof f.type === 'string' && f.type.startsWith('image/');
+    function audioMime(file) {
+      if (file && typeof file.type === 'string' && file.type.startsWith('audio/')) return file.type;
+      const ext = (String(file && file.name || '').toLowerCase().match(/\.([a-z0-9]+)$/) || [])[1] || '';
+      return ({ mp3: 'audio/mpeg', wav: 'audio/wav', m4a: 'audio/mp4', ogg: 'audio/ogg', flac: 'audio/flac', aac: 'audio/aac', webm: 'audio/webm' })[ext] || 'audio/mpeg';
+    }
     function formatFileSize(bytes) {
       if (!Number.isFinite(bytes) || bytes <= 0) return '';
       if (bytes < 1024) return `${bytes} B`;
@@ -2822,6 +2851,19 @@
       return { kind: 'document', mediaType: 'application/pdf', data, name: file.name || 'document.pdf', size: file.size };
     }
 
+    async function prepareAudio(file) {
+      if (!file || file.size === 0) throw new Error('This audio file is empty');
+      if (file.size > MAX_AUDIO_BYTES) throw new Error('Audio is too large (max 20 MB)');
+      const data = await new Promise((done, fail) => {
+        const r = new FileReader();
+        r.onload = () => done(String(r.result).split(',')[1] || '');
+        r.onerror = () => fail(r.error);
+        r.readAsDataURL(file);
+      });
+      if (!data) throw new Error('This audio file could not be read');
+      return { kind: 'audio', mediaType: audioMime(file), data, name: file.name || 'audio', size: file.size };
+    }
+
     function attach(files) {
       let warnedOldPdf = false;
       for (const file of files) {
@@ -2838,6 +2880,14 @@
           const shot = { id: nextShot++, kind: 'document', name, size: file.size || 0, url: '', error: '' };
           shot.ready = preparePdf(file);
           shot.ready.catch(err => { shot.error = err && err.message ? err.message : 'This PDF could not be read'; paintShelf(); paintStatus(); });
+          shots.push(shot);
+          continue;
+        }
+        if (isAudioFile(file) && model.catalog.audio) {
+          const name = file.name || 'audio';
+          const shot = { id: nextShot++, kind: 'audio', name, size: file.size || 0, url: '', error: '' };
+          shot.ready = prepareAudio(file);
+          shot.ready.catch(err => { shot.error = err && err.message ? err.message : 'This audio could not be read'; paintShelf(); paintStatus(); });
           shots.push(shot);
           continue;
         }
@@ -2903,12 +2953,13 @@
       shelf.textContent = '';
       shelf.hidden = shots.length === 0;
       for (const shot of shots) {
-        const chip = h('div', 'shot' + (shot.kind === 'document' ? ' doc' : '') + (shot.error ? ' failed' : ''));
-        if (shot.kind === 'document') {
+        const isFileCard = shot.kind === 'document' || shot.kind === 'audio';
+        const chip = h('div', 'shot' + (isFileCard ? ' doc' : '') + (shot.error ? ' failed' : ''));
+        if (isFileCard) {
           const card = h('div', 'doc-card');
-          card.appendChild(h('span', 'doc-badge', 'PDF'));
+          card.appendChild(h('span', 'doc-badge', shot.kind === 'audio' ? 'AUDIO' : 'PDF'));
           const meta = h('div', 'doc-meta');
-          meta.appendChild(h('span', 'doc-name', shot.name || 'document.pdf'));
+          meta.appendChild(h('span', 'doc-name', shot.name || (shot.kind === 'audio' ? 'audio' : 'document.pdf')));
           const sizeLabel = formatFileSize(shot.size);
           if (sizeLabel) meta.appendChild(h('span', 'doc-size', sizeLabel));
           card.appendChild(meta);
@@ -2921,8 +2972,9 @@
         }
         const remove = h('button', 'shot-remove', '×');
         remove.type = 'button';
-        remove.setAttribute('aria-label', shot.kind === 'document' ? 'Remove PDF' : 'Remove image');
-        remove.title = shot.kind === 'document' ? 'Remove PDF' : 'Remove image';
+        const rmLabel = shot.kind === 'document' ? 'Remove PDF' : shot.kind === 'audio' ? 'Remove audio' : 'Remove image';
+        remove.setAttribute('aria-label', rmLabel);
+        remove.title = rmLabel;
         remove.addEventListener('click', () => { shots = shots.filter(s => s !== shot); if (shot.url) URL.revokeObjectURL(shot.url); paintShelf(); paintStatus(); input.focus(); });
         chip.appendChild(remove);
         if (shot.error) chip.appendChild(h('span', 'shot-error', shot.error));
@@ -2934,7 +2986,7 @@
     // Pasted PDF files are always attached even when the OS also puts the filename in text/plain.
     addImage.addEventListener('click', () => picker.click());
     picker.addEventListener('change', () => {
-      const files = Array.from(picker.files || []).filter(f => isImageFile(f) || isPdfFile(f));
+      const files = Array.from(picker.files || []).filter(f => isImageFile(f) || isPdfFile(f) || (model.catalog.audio && isAudioFile(f)));
       picker.value = '';
       if (files.length) attach(files);
       if (!opts.touch) input.focus();
@@ -4558,7 +4610,15 @@
           else if (msg.type === 'resumed') notResumed(msg);
           else if (msg.type === 'renamed') gotRenamed(msg);
           else if (msg.type === 'commands') gotCommands(msg);
-          else if (msg.type === 'catalog') { model.setCatalog(msg); paintMenu(); }
+          else if (msg.type === 'catalog') {
+            model.setCatalog(msg);
+            picker.accept = model.catalog.audio
+              ? 'image/png,image/jpeg,image/gif,image/webp,application/pdf,.pdf,audio/*,.mp3,.wav,.m4a,.ogg,.flac'
+              : 'image/png,image/jpeg,image/gif,image/webp,application/pdf,.pdf';
+            addImage.title = model.catalog.audio ? 'Attach image, PDF, or audio' : 'Attach image or PDF';
+            addImage.setAttribute('aria-label', addImage.title);
+            paintMenu();
+          }
           else if (msg.type === 'settings') { hostTakesImages = true; model.setSettings(msg); }
           else if (msg.type === 'goal') { goalBusy = false; disarmGoalClear(); model.setGoal(msg); }
           else if (msg.type === 'title') post({ type: 'title', id, title: msg.title });
