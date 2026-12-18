@@ -126,6 +126,7 @@
       this.usage = null;
       this.rateLimits = null;
       this.turnDiff = '';
+      this.queueCount = 0;
       this.reset();
     }
 
@@ -134,6 +135,7 @@
       this.dirty = new Set();
       this.tools = new Map();
       this.requests = new Map();
+      this.guardianReviews = new Map();
       this.pending = [];
       this.drafts = [];
       this.current = null;
@@ -158,6 +160,7 @@
       this._taskSeq = 0;
       this.usage = null;
       this.turnDiff = '';
+      this.queueCount = 0;
     }
 
     // Something was said at `at`. Times that go backwards (a queued message, results of calls made together) are
@@ -321,6 +324,10 @@
 
     setTurnDiff(frame) {
       this.turnDiff = frame && typeof frame.diff === 'string' ? frame.diff : '';
+    }
+
+    setQueue(frame) {
+      this.queueCount = frame && typeof frame.count === 'number' && frame.count > 0 ? Math.floor(frame.count) : 0;
     }
 
     // A line kept in the host's scrollback: the conversation itself.
@@ -654,6 +661,28 @@
         const msg = String(line.message || '').trim();
         if (!msg) return;
         tool.liveProgress = msg;
+        this.touch(tool);
+        return;
+      }
+      if (line.subtype === 'guardian_denied') {
+        const tool = this.tools.get(line.tool_use_id);
+        if (!tool) return;
+        const reviewId = String(line.review_id || '');
+        tool.guardian = {
+          reviewId,
+          status: String(line.status || 'denied'),
+          riskLevel: String(line.risk_level || ''),
+          rationale: String(line.rationale || ''),
+          approved: false,
+        };
+        if (reviewId) this.guardianReviews.set(reviewId, tool);
+        this.touch(tool);
+        return;
+      }
+      if (line.subtype === 'guardian_approved') {
+        const tool = this.guardianReviews.get(String(line.review_id || ''));
+        if (!tool || !tool.guardian) return;
+        tool.guardian.approved = true;
         this.touch(tool);
         return;
       }
@@ -1743,6 +1772,8 @@
     const diffPill = h('button', 'meta-pill diff-pill');
     diffPill.type = 'button';
     diffPill.hidden = true;
+    const queuePill = h('span', 'meta-pill warn');
+    queuePill.hidden = true;
     const stateText = h('span', 'composer-state');
     const action = h('button', 'chat-send');
     action.type = 'button';
@@ -1758,7 +1789,7 @@
     addImage.title = 'Attach image or PDF';
     addImage.innerHTML = '<svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path d="M8 3v10M3 8h10" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>';
     addImage.hidden = true;
-    row.append(addImage, picker, modelPick, effortPick, modePick, diffPill, ctxPill, ratePill, stateText, action);
+    row.append(addImage, picker, modelPick, effortPick, modePick, diffPill, queuePill, ctxPill, ratePill, stateText, action);
     card.append(menu, shelf, input, row);
     // Back to the latest message, for a reader who has scrolled up; it carries a dot once something new has come below.
     const toLatest = h('button', 'chat-to-latest');
@@ -2066,6 +2097,13 @@
         ratePill.className = 'meta-pill ' + rl.tone;
       } else {
         ratePill.hidden = true;
+      }
+      if (model.queueCount > 0) {
+        queuePill.hidden = false;
+        queuePill.textContent = `${model.queueCount} queued`;
+        queuePill.title = `${model.queueCount} follow-up ${model.queueCount === 1 ? 'message' : 'messages'} queued on Codex`;
+      } else {
+        queuePill.hidden = true;
       }
       const ds = diffSummary(model.turnDiff);
       if (ds) {
@@ -2548,6 +2586,7 @@
         const detail = toolDetail(item);
         if (detail) body.appendChild(detail);
         if (asking) body.appendChild(permissionCard(req));
+        if (item.guardian) body.appendChild(guardianCard(item.guardian));
       }
       if (item.children && item.children.length) body.appendChild(subActivity(item.children, open));
       if (item.result) {
@@ -2681,6 +2720,24 @@
         card.appendChild(rule);
       }
       card.appendChild(row);
+      return card;
+    }
+
+    function guardianCard(g) {
+      const card = h('div', 'ask guardian-card');
+      const head = g.approved ? 'Guardian override approved' : `Guardian ${g.status || 'denied'}${g.riskLevel ? ' (' + g.riskLevel + ' risk)' : ''}`;
+      card.appendChild(h('div', 'ask-title', head));
+      if (g.rationale) card.appendChild(h('div', 'ask-text', g.rationale));
+      if (!g.approved && g.reviewId) {
+        const row = h('div', 'ask-row');
+        const override = h('button', 'primary', 'Approve anyway');
+        override.type = 'button';
+        override.addEventListener('click', () => {
+          if (sendLine(Wire.set('approve_guardian', { reviewId: g.reviewId }))) override.disabled = true;
+        });
+        row.appendChild(override);
+        card.appendChild(row);
+      }
       return card;
     }
 
@@ -4812,6 +4869,7 @@
           else if (msg.type === 'usage') { model.setUsage(msg); }
           else if (msg.type === 'rate_limits') { model.setRateLimits(msg); }
           else if (msg.type === 'turn_diff') { model.setTurnDiff(msg); }
+          else if (msg.type === 'queue') { model.setQueue(msg); }
           else if (msg.type === 'title') post({ type: 'title', id, title: msg.title });
           else if (msg.type === 'exit') { model.exited(msg.code); closed = true; if (boardOpen) renderBoard(); post({ type: 'exit', id, code: msg.code }); }
           schedule();

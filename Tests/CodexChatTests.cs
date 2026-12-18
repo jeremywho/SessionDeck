@@ -87,7 +87,7 @@ public class CodexChatTests
         Assert.Equal(("catalog", "Codex"), (Type(catalog), catalog.GetProperty("agent").GetString()));
         var only = catalog.GetProperty("models").EnumerateArray().Single();
         Assert.Equal(("gpt-6-astra", "GPT-6-Astra", "low,ultra"), (only.GetProperty("value").GetString(), only.GetProperty("name").GetString(), string.Join(",", only.GetProperty("efforts").EnumerateArray().Select(e => e.GetString()))));
-        Assert.Equal(new[] { "default", "bypassPermissions" }, catalog.GetProperty("modes").EnumerateArray().Select(m => m[0].GetString()));
+        Assert.Equal(new[] { "default", "bypassPermissions", "plan" }, catalog.GetProperty("modes").EnumerateArray().Select(m => m[0].GetString()));
         Assert.Equal(catalog.GetRawText(), chat.CatalogFrame());
 
         var opened = chat.FromCli(J(Response(Id(Sent(next).Single(m => Method(m) == "thread/start")), ThreadResult.Replace("THREAD", Thread))), record, T0);
@@ -336,7 +336,7 @@ public class CodexChatTests
         Assert.Equal(("gpt-6.1-sol", "ultra", "untrusted"), (p.GetProperty("model").GetString(), p.GetProperty("effort").GetString(), p.GetProperty("approvalPolicy").GetString()));
 
         // A mode Codex does not have, or a setting it does not have, is refused and changes nothing.
-        foreach (string body in new[] { "{\"subtype\":\"set_permission_mode\",\"mode\":\"plan\"}", "{\"subtype\":\"set_max_thinking_tokens\"}" })
+        foreach (string body in new[] { "{\"subtype\":\"set_permission_mode\",\"mode\":\"acceptEdits\"}", "{\"subtype\":\"set_max_thinking_tokens\"}" })
         {
             var refused = chat.FromViewer(J(Set("sd-set-9", body)), record, T0);
             Assert.Equal(("error", "sd-set-9"), (Passed(refused).Single().GetProperty("response").GetProperty("subtype").GetString(), Passed(refused).Single().GetProperty("response").GetProperty("request_id").GetString()));
@@ -482,13 +482,24 @@ public class CodexChatTests
     }
 
     [Fact]
-    public void Codex_is_not_asked_to_reload_skills_and_the_viewer_is_told_it_cannot()
+    public void Codex_reloads_skills_via_skills_list_and_reports_the_diff()
     {
-        var (chat, _) = Open();
-        var refused = chat.Commands("c1", "viewer-a").Single();
-        var frame = J(Encoding.UTF8.GetString(refused.Data));
-        Assert.Equal((ChatEffectKind.Reply, "viewer-a", "commands", "c1", false, "Codex cannot reload its skills in a chat."),
-            (refused.Kind, refused.Tag, frame.GetProperty("type").GetString(), frame.GetProperty("request").GetString(), frame.GetProperty("ok").GetBoolean(), frame.GetProperty("error").GetString()));
+        var (chat, record) = Open();
+        var reloadAsk = chat.Commands("c1", "viewer-a");
+        var req = Sent(reloadAsk).Single();
+        Assert.Equal("skills/list", Method(req));
+        Assert.True(req.GetProperty("params").GetProperty("forceReload").GetBoolean());
+
+        var replied = chat.FromCli(J(Response(Id(req), """{"data":[{"cwd":"C:\\work","skills":[{"name":"deploy","shortDescription":"Deploy app","enabled":true},{"name":"hidden","description":"Off","enabled":false}]}]}""")), record, T0);
+        var catalog = Of(replied.Single(e => e.Kind == ChatEffectKind.Frame));
+        Assert.True(catalog.GetProperty("reload").GetBoolean());
+        var cmdNames = catalog.GetProperty("commands").EnumerateArray().Select(c => c.GetProperty("name").GetString()).ToList();
+        Assert.Equal(new[] { "review", "compact", "deploy" }, cmdNames);
+
+        var reply = replied.Single(e => e.Kind == ChatEffectKind.Reply);
+        var frame = J(Encoding.UTF8.GetString(reply.Data));
+        Assert.Equal(("viewer-a", "commands", "c1", true, 1), (reply.Tag, frame.GetProperty("type").GetString(), frame.GetProperty("request").GetString(), frame.GetProperty("ok").GetBoolean(), frame.GetProperty("count").GetInt32()));
+        Assert.Equal(new[] { "deploy" }, frame.GetProperty("added").EnumerateArray().Select(e => e.GetString()));
     }
 
     [Fact]
@@ -720,5 +731,53 @@ public class CodexChatTests
         var clearedDiff = Of(nextTurn.Single(e => e.Kind == ChatEffectKind.Frame));
         Assert.Equal(("turn_diff", ""), (Type(clearedDiff), clearedDiff.GetProperty("diff").GetString()));
         Assert.Equal(2, chat.StateFrames().Count);
+    }
+
+    [Fact]
+    public void Plan_mode_slash_review_compact_guardian_reviews_and_server_queue_work()
+    {
+        var (chat, record) = Open(model: "gpt-6-astra", effort: "high");
+
+        // Plan mode sends collaborationMode: { mode: "plan", settings: ... } and untrusted approvalPolicy
+        var setPlan = chat.FromViewer(J("""{"type":"control_request","request_id":"sd-set-p1","request":{"subtype":"set_permission_mode","mode":"plan"}}"""), record, T0);
+        Assert.Equal("plan", record.PermissionMode);
+        Assert.Equal("success", Passed(setPlan).Single().GetProperty("response").GetProperty("subtype").GetString());
+        var turnReq = Sent(chat.FromViewer(J(UserSays("design it")), record, T0)).Single();
+        var turnParams = turnReq.GetProperty("params");
+        Assert.Equal("untrusted", turnParams.GetProperty("approvalPolicy").GetString());
+        Assert.Equal("plan", turnParams.GetProperty("collaborationMode").GetProperty("mode").GetString());
+        Assert.Equal("high", turnParams.GetProperty("collaborationMode").GetProperty("settings").GetProperty("reasoning_effort").GetString());
+        // Finish turn so /compact and /review can run
+        chat.FromCli(J(Response(Id(turnReq), """{"turn":{"id":"t1"}}""")), record, T0);
+        chat.FromCli(J(Note("turn/completed", """{"threadId":"THREAD","turn":{"id":"t1","status":"completed"}}""".Replace("THREAD", Thread))), record, T0);
+
+        // /compact calls thread/compact/start and thread/compacted emits compact_boundary
+        var compactReq = Sent(chat.FromViewer(J(UserSays("/compact")), record, T0)).Single();
+        Assert.Equal(("thread/compact/start", Thread), (Method(compactReq), compactReq.GetProperty("params").GetProperty("threadId").GetString()));
+        var compacted = chat.FromCli(J(Note("thread/compacted", """{"threadId":"THREAD","turnId":"t1"}""".Replace("THREAD", Thread))), record, T0);
+        Assert.Equal("compact_boundary", Kept(compacted).Single().GetProperty("subtype").GetString());
+
+        // /review base main calls review/start with baseBranch target
+        var reviewReq = Sent(chat.FromViewer(J(UserSays("/review base main")), record, T0)).Single();
+        Assert.Equal("review/start", Method(reviewReq));
+        Assert.Equal(("baseBranch", "main"), (reviewReq.GetProperty("params").GetProperty("target").GetProperty("type").GetString(), reviewReq.GetProperty("params").GetProperty("target").GetProperty("branch").GetString()));
+
+        // Guardian review started -> live progress; denied -> durable guardian_denied; override -> approveGuardianDeniedAction -> guardian_approved
+        var gStart = chat.FromCli(J(Note("item/autoApprovalReview/started", """{"threadId":"THREAD","turnId":"t2","reviewId":"rev-1","targetItemId":"cmd-1"}""".Replace("THREAD", Thread))), record, T0);
+        Assert.Equal(("tool_progress", "cmd-1", "Guardian reviewing…"), (Passed(gStart).Single().GetProperty("subtype").GetString(), Passed(gStart).Single().GetProperty("tool_use_id").GetString(), Passed(gStart).Single().GetProperty("message").GetString()));
+
+        var gDeny = chat.FromCli(J(Note("item/autoApprovalReview/completed", """{"threadId":"THREAD","turnId":"t2","reviewId":"rev-1","targetItemId":"cmd-1","review":{"status":"denied","riskLevel":"high","rationale":"Modifies system files"}}""".Replace("THREAD", Thread))), record, T0);
+        var denied = Kept(gDeny).Single();
+        Assert.Equal(("guardian_denied", "cmd-1", "rev-1", "high"), (denied.GetProperty("subtype").GetString(), denied.GetProperty("tool_use_id").GetString(), denied.GetProperty("review_id").GetString(), denied.GetProperty("risk_level").GetString()));
+
+        var approveAsk = chat.FromViewer(J("""{"type":"control_request","request_id":"sd-set-g9","request":{"subtype":"approve_guardian","reviewId":"rev-1"}}"""), record, T0);
+        var approveReq = Sent(approveAsk).Single();
+        Assert.Equal(("thread/approveGuardianDeniedAction", Thread, "rev-1"), (Method(approveReq), approveReq.GetProperty("params").GetProperty("threadId").GetString(), approveReq.GetProperty("params").GetProperty("reviewId").GetString()));
+        var approved = chat.FromCli(J(Response(Id(approveReq), "{}")), record, T0);
+        Assert.Equal(("guardian_approved", "rev-1"), (Kept(approved).Single().GetProperty("subtype").GetString(), Kept(approved).Single().GetProperty("review_id").GetString()));
+
+        // Server queue changed emits queue frame
+        var qFx = chat.FromCli(J(Note("thread/queue/changed", """{"threadId":"THREAD","queuedSubmissions":[{"id":"q1"},{"id":"q2"}]}""".Replace("THREAD", Thread))), record, T0);
+        Assert.Equal(("queue", 2), (Type(Of(qFx.Single(e => e.Kind == ChatEffectKind.Frame))), Of(qFx.Single(e => e.Kind == ChatEffectKind.Frame)).GetProperty("count").GetInt32()));
     }
 }

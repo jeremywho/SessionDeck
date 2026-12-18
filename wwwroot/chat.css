@@ -216,6 +216,7 @@
 .chat button.meta-pill:hover { color: var(--fg); background: var(--chat-tint-strong); }
 .chat button.meta-pill.open { color: var(--pr-blue); border-color: var(--pr-blue); }
 .chat pre.tool-live-out { opacity: 0.9; }
+.chat .guardian-card { border-left: 3px solid var(--pr-amber); }
 .chat .goal-bar { margin-bottom: 8px; padding: 8px 12px; background: var(--chat-raised); border: 1px solid var(--pr-line-strong); border-radius: 12px; display: flex; flex-direction: column; gap: 4px; }
 .chat .goal-bar[hidden] { display: none; }
 .chat .goal-row { display: flex; align-items: center; gap: 8px; min-width: 0; }

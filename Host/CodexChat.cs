@@ -19,13 +19,13 @@ namespace SessionDeck.Host;
 /// </summary>
 internal sealed class CodexChat : IChatAgent
 {
-    /// <summary>The two ways a Codex chat runs: asking before each command and file change, or not asking. Named as the pane names Claude's modes, so a restart and the picker need no second vocabulary.</summary>
-    public const string Ask = "default", Full = "bypassPermissions";
+    /// <summary>The modes a Codex chat runs in: asking before each command and file change, full access, or plan mode.</summary>
+    public const string Ask = "default", Full = "bypassPermissions", Plan = "plan";
 
     const string RequestPrefix = "cx-";
     const int SeedTurns = 30, PageTurns = 30;
 
-    sealed record Pending(string What, string Request = "", string Tag = "", string Uuid = "", string Session = "", string Name = "", string ViewerId = "");
+    sealed record Pending(string What, string Request = "", string Tag = "", string Uuid = "", string Session = "", string Name = "", string ViewerId = "", Dictionary<string, string>? Before = null);
     sealed record GoalState(string Objective, string Status, long? TokenBudget, long TokensUsed, long TimeUsedSeconds, long CreatedAt, long UpdatedAt);
 
     static readonly HashSet<string> GoalStatuses = new(StringComparer.Ordinal) { "active", "paused", "blocked", "usageLimited", "budgetLimited", "complete" };
@@ -40,10 +40,12 @@ internal sealed class CodexChat : IChatAgent
     /// <summary>For the first message of a page already given out: the cursor of the page before it (null when there is none).</summary>
     readonly Dictionary<string, string?> _pageBefore = new(StringComparer.Ordinal);
     readonly List<JsonElement> _waiting = new();
+    readonly List<object> _models = new();
+    readonly Dictionary<string, string> _skills = new(StringComparer.Ordinal);
     long _next = 1;
-    string _thread = "", _resume, _turn = "", _model, _effort, _mode, _catalog = "", _goalFrame = "", _usageFrame = "", _rateLimitsFrame = "", _diffFrame = "";
+    string _thread = "", _resume, _turn = "", _model, _effort, _mode, _catalog = "", _goalFrame = "", _usageFrame = "", _rateLimitsFrame = "", _diffFrame = "", _queueFrame = "";
     GoalState? _goal;
-    bool _turnStarting, _titled;
+    bool _turnStarting, _titled, _skillsRequested;
 
     /// <param name="session">The thread to resume, or empty to start one.</param>
     /// <param name="budget">How many bytes of earlier conversation the scrollback is started with.</param>
@@ -54,7 +56,7 @@ internal sealed class CodexChat : IChatAgent
         _resume = session;
         _model = model;
         _effort = effort;
-        _mode = mode == Ask ? Ask : Full;
+        _mode = mode is Ask or Plan ? mode : Full;
         _budget = budget;
     }
 
@@ -68,10 +70,11 @@ internal sealed class CodexChat : IChatAgent
 
     public IReadOnlyList<string> StateFrames()
     {
-        var list = new List<string>(3);
+        var list = new List<string>(4);
         if (_usageFrame.Length > 0) list.Add(_usageFrame);
         if (_rateLimitsFrame.Length > 0) list.Add(_rateLimitsFrame);
         if (_diffFrame.Length > 0) list.Add(_diffFrame);
+        if (_queueFrame.Length > 0) list.Add(_queueFrame);
         return list;
     }
 
@@ -90,7 +93,7 @@ internal sealed class CodexChat : IChatAgent
     static Effect Live(object line) => new(Kind.Live, JsonSerializer.SerializeToUtf8Bytes(line));
     static Effect Frame(string json) => new(Kind.Frame, Encoding.UTF8.GetBytes(json));
 
-    string ApprovalPolicy => _mode == Ask ? "untrusted" : "never";
+    string ApprovalPolicy => _mode is Ask or Plan ? "untrusted" : "never";
 
     /// <summary>The first thing said to the app server. The rest follows its answer.</summary>
     public List<Effect> Start() => new()
@@ -118,10 +121,17 @@ internal sealed class CodexChat : IChatAgent
     Effect StartTurn(JsonElement input)
     {
         _turnStarting = true;
+        object? collaborationMode = _mode == Plan
+            ? new
+            {
+                mode = "plan",
+                settings = Clean(new Dictionary<string, object?> { ["model"] = Blank(_model), ["reasoning_effort"] = Blank(_effort) }),
+            }
+            : null;
         return Call("turn/start", Clean(new Dictionary<string, object?>
         {
             ["threadId"] = _thread, ["input"] = input, ["approvalPolicy"] = ApprovalPolicy, ["sandboxPolicy"] = new { type = "dangerFullAccess" },
-            ["model"] = Blank(_model), ["effort"] = Blank(_effort),
+            ["model"] = Blank(_model), ["effort"] = Blank(_effort), ["collaborationMode"] = collaborationMode,
         }), new Pending("turn"));
     }
 
@@ -137,6 +147,7 @@ internal sealed class CodexChat : IChatAgent
         {
             case "user":
                 if (!Get(line, "message", out var message) || !Get(message, "content", out var content)) break;
+                if (TrySlashCommand(content, record, now, effects)) break;
                 var input = Input(content);
                 if (input.GetArrayLength() == 0) break;
                 record.LastEvent = "UserPromptSubmit";
@@ -190,10 +201,21 @@ internal sealed class CodexChat : IChatAgent
                     effects.Add(Call("thread/goal/clear", new { threadId = _thread, origin = "user" }, new Pending("goal_clear", ViewerId: id)));
                     break;
                 }
+                if (subtype == "approve_guardian")
+                {
+                    string reviewId = Text(request, "reviewId");
+                    if (_thread.Length == 0 || reviewId.Length == 0)
+                    {
+                        effects.Add(Live(new { type = "control_response", response = new { subtype = "error", request_id = id, error = "There is no Guardian review to approve." } }));
+                        break;
+                    }
+                    effects.Add(Call("thread/approveGuardianDeniedAction", new { threadId = _thread, reviewId }, new Pending("guardian_approve", ViewerId: id, Name: reviewId)));
+                    break;
+                }
                 bool done = true;
                 if (subtype == "interrupt") { if (_turn.Length > 0) effects.Add(Call("turn/interrupt", new { threadId = _thread, turnId = _turn }, new Pending("interrupt"))); }
                 else if (subtype == "set_model" && Text(request, "model") is { Length: > 0 } model) record.Model = _model = model;
-                else if (subtype == "set_permission_mode" && Text(request, "mode") is Ask or Full) record.PermissionMode = _mode = Text(request, "mode");
+                else if (subtype == "set_permission_mode" && Text(request, "mode") is Ask or Full or Plan) record.PermissionMode = _mode = Text(request, "mode");
                 else if (subtype == "apply_flag_settings" && Get(request, "settings", out var settings) && Text(settings, "effortLevel") is { Length: > 0 } effort) record.Effort = _effort = effort;
                 else done = false;
                 // The model, the effort and the mode are sent with each turn, so a change is in force from the next one.
@@ -237,9 +259,61 @@ internal sealed class CodexChat : IChatAgent
     /// <summary>Codex says when each thing it says is whole: nothing here waits on a pause.</summary>
     public List<Effect> Tick(HostRecord record, DateTime now) => new();
 
-    /// <summary>The app server has no request that reads prompts and skills again.</summary>
-    public List<Effect> Commands(string request, string tag) =>
-        new() { new Effect(Kind.Reply, ChatSessions.NoCommandsFrame(request, "Codex cannot reload its skills in a chat."), tag) };
+    /// <summary>Reload Codex skills from disk via <c>skills/list</c> with <c>forceReload: true</c>.</summary>
+    public List<Effect> Commands(string request, string tag) => new()
+    {
+        Call("skills/list", new { cwds = new[] { _cwd }, forceReload = true }, new Pending("skills_reload", request, tag, Before: new Dictionary<string, string>(_skills, StringComparer.Ordinal))),
+    };
+
+    bool TrySlashCommand(JsonElement content, HostRecord record, DateTime now, List<Effect> effects)
+    {
+        if (content.ValueKind != JsonValueKind.String) return false;
+        string raw = (content.GetString() ?? "").Trim();
+        if (!raw.StartsWith('/')) return false;
+        int sp = raw.IndexOfAny(new[] { ' ', '\t', '\r', '\n' });
+        string cmd = (sp < 0 ? raw[1..] : raw[1..sp]).ToLowerInvariant();
+        string rest = sp < 0 ? "" : raw[(sp + 1)..].Trim();
+        if (cmd == "compact")
+        {
+            if (_thread.Length == 0 || _turn.Length > 0 || _turnStarting)
+            {
+                effects.Add(Durable(new { type = "host", subtype = "stderr", text = "Stop the current turn before compacting." }));
+                return true;
+            }
+            Status(record, "busy", now);
+            effects.Add(Call("thread/compact/start", new { threadId = _thread }, new Pending("compact")));
+            return true;
+        }
+        if (cmd == "review")
+        {
+            if (_thread.Length == 0 || _turn.Length > 0 || _turnStarting)
+            {
+                effects.Add(Durable(new { type = "host", subtype = "stderr", text = "Stop the current turn before starting a review." }));
+                return true;
+            }
+            object target = ParseReviewTarget(rest);
+            _turnStarting = true;
+            Status(record, "busy", now);
+            effects.Add(Call("review/start", new { threadId = _thread, target }, new Pending("review")));
+            return true;
+        }
+        return false;
+    }
+
+    static object ParseReviewTarget(string rest)
+    {
+        if (rest.Length == 0) return new { type = "uncommittedChanges" };
+        if (rest.StartsWith("base ", StringComparison.OrdinalIgnoreCase) && rest[5..].Trim() is { Length: > 0 } branch)
+            return new { type = "baseBranch", branch };
+        if (rest.StartsWith("commit ", StringComparison.OrdinalIgnoreCase) && rest[7..].Trim() is { Length: > 0 } commitArg)
+        {
+            int sp = commitArg.IndexOf(' ');
+            string sha = sp < 0 ? commitArg : commitArg[..sp];
+            string title = sp < 0 ? "" : commitArg[(sp + 1)..].Trim();
+            return title.Length > 0 ? (object)new { type = "commit", sha, title } : new { type = "commit", sha };
+        }
+        return new { type = "custom", instructions = rest };
+    }
 
     public List<Effect> Rename(string request, string name, string tag, HostRecord record)
     {
@@ -396,6 +470,40 @@ internal sealed class CodexChat : IChatAgent
             case "turn/plan/updated":
                 EmitPlanSteps(p, effects);
                 break;
+            case "thread/compacted":
+                effects.Add(Durable(new { type = "system", subtype = "compact_boundary" }));
+                break;
+            case "skills/changed":
+                effects.Add(Call("skills/list", new { cwds = new[] { _cwd }, forceReload = true }, new Pending("skills")));
+                break;
+            case "item/autoApprovalReview/started":
+            {
+                string targetId = Text(p, "targetItemId");
+                if (targetId.Length > 0)
+                    effects.Add(Live(new { type = "system", subtype = "tool_progress", tool_use_id = targetId, message = "Guardian reviewing…" }));
+                break;
+            }
+            case "item/autoApprovalReview/completed":
+            {
+                string targetId = Text(p, "targetItemId"), reviewId = Text(p, "reviewId");
+                string reviewStatus = Get(p, "review", out var rev) ? Text(rev, "status") : "";
+                string risk = rev.ValueKind == JsonValueKind.Object ? Text(rev, "riskLevel") : "";
+                string rationale = rev.ValueKind == JsonValueKind.Object ? Text(rev, "rationale") : "";
+                if (reviewStatus == "approved" && targetId.Length > 0)
+                    effects.Add(Live(new { type = "system", subtype = "tool_progress", tool_use_id = targetId, message = "Guardian approved" }));
+                else if (reviewStatus is "denied" or "aborted" && targetId.Length > 0)
+                    effects.Add(Durable(new { type = "system", subtype = "guardian_denied", tool_use_id = targetId, review_id = reviewId, status = reviewStatus, risk_level = risk, rationale }));
+                break;
+            }
+            case "thread/queue/changed":
+            {
+                int count = 0;
+                foreach (string prop in new[] { "queuedSubmissions", "items", "queue" })
+                    if (Get(p, prop, out var arr) && arr.ValueKind == JsonValueKind.Array) { count = arr.GetArrayLength(); break; }
+                _queueFrame = count > 0 ? JsonSerializer.Serialize(new { type = "queue", count }) : "";
+                effects.Add(Frame(_queueFrame.Length > 0 ? _queueFrame : JsonSerializer.Serialize(new { type = "queue", count = 0 })));
+                break;
+            }
             case "error":
                 if (Get(p, "error", out var failed)) effects.Add(Durable(new { type = "system", subtype = "api_error", error = new { message = Text(failed, "message") } }));
                 break;
@@ -593,7 +701,54 @@ internal sealed class CodexChat : IChatAgent
                 effects.Add(OpenThread());
                 break;
             case "models":
-                if (ok) { _catalog = Catalog(result); effects.Add(Frame(_catalog)); }
+                if (ok) { LoadModels(result); _catalog = BuildCatalog(); effects.Add(Frame(_catalog)); }
+                break;
+            case "skills":
+                if (ok) { LoadSkills(result); _catalog = BuildCatalog(); effects.Add(Frame(_catalog)); }
+                break;
+            case "skills_reload":
+                if (!ok)
+                {
+                    effects.Add(new Effect(Kind.Reply, ChatSessions.NoCommandsFrame(pending.Request, why.Length > 0 ? why : "Codex did not reload skills."), pending.Tag));
+                    break;
+                }
+                LoadSkills(result);
+                _catalog = BuildCatalog();
+                effects.Add(Frame(_catalog));
+                {
+                    var before = pending.Before ?? new Dictionary<string, string>(StringComparer.Ordinal);
+                    effects.Add(new Effect(Kind.Reply, ChatSessions.CommandsFrame(pending.Request, _skills.Count,
+                        _skills.Keys.Where(k => !before.ContainsKey(k)).OrderBy(k => k, StringComparer.Ordinal),
+                        before.Keys.Where(k => !_skills.ContainsKey(k)).OrderBy(k => k, StringComparer.Ordinal),
+                        _skills.Where(kv => before.TryGetValue(kv.Key, out var prev) && prev != kv.Value).Select(kv => kv.Key).OrderBy(k => k, StringComparer.Ordinal)), pending.Tag));
+                }
+                break;
+            case "compact":
+                if (!ok)
+                {
+                    effects.Add(Durable(new { type = "host", subtype = "stderr", text = "Codex could not compact the conversation" + (why.Length > 0 ? ": " + why : ".") }));
+                    Status(record, "idle", now);
+                }
+                break;
+            case "review":
+                if (ok && Get(result, "turn", out var revTurn)) _turn = Text(revTurn, "id");
+                _turnStarting = false;
+                if (!ok)
+                {
+                    effects.Add(Durable(new { type = "result", subtype = "error", is_error = true, result = why.Length > 0 ? why : "Codex did not start the review" }));
+                    record.LastEvent = "Stop";
+                    Status(record, "idle", now);
+                }
+                break;
+            case "guardian_approve":
+                if (ok)
+                {
+                    effects.Add(Durable(new { type = "system", subtype = "guardian_approved", review_id = pending.Name }));
+                    if (pending.ViewerId.Length > 0)
+                        effects.Add(Live(new { type = "control_response", response = new { subtype = "success", request_id = pending.ViewerId, response = new { } } }));
+                }
+                else if (pending.ViewerId.Length > 0)
+                    effects.Add(Live(new { type = "control_response", response = new { subtype = "error", request_id = pending.ViewerId, error = why.Length > 0 ? why : "Codex did not approve the Guardian-denied action." } }));
                 break;
             case "rate_limits":
                 if (ok && Get(result, "rateLimits", out var rl)) SetRateLimits(rl, effects);
@@ -619,6 +774,7 @@ internal sealed class CodexChat : IChatAgent
                 if (_goal != null || _goalFrame.Length > 0) SetGoal(null, effects);
                 if (_usageFrame.Length > 0) { _usageFrame = ""; effects.Add(Frame(JsonSerializer.Serialize(new { type = "usage", contextTokens = 0, contextWindow = 0 }))); }
                 if (_diffFrame.Length > 0) { _diffFrame = ""; effects.Add(Frame(JsonSerializer.Serialize(new { type = "turn_diff", diff = "" }))); }
+                if (_queueFrame.Length > 0) { _queueFrame = ""; effects.Add(Frame(JsonSerializer.Serialize(new { type = "queue", count = 0 }))); }
                 // A session keeps the model and effort someone picked; otherwise it runs on what the conversation was on.
                 if (_model.Length == 0 || pending.What == "switch") _model = Text(result, "model") is { Length: > 0 } m ? m : _model;
                 if (_effort.Length == 0 || pending.What == "switch") _effort = Text(result, "reasoningEffort") is { Length: > 0 } e ? e : _effort;
@@ -632,6 +788,7 @@ internal sealed class CodexChat : IChatAgent
                 effects.Add(Frame(SettingsFrame()));
                 effects.Add(Call("thread/goal/get", new { threadId = _thread }, new Pending("goal")));
                 if (_rateLimitsFrame.Length == 0) effects.Add(Call("account/rateLimits/read", new { }, new Pending("rate_limits")));
+                if (!_skillsRequested) { _skillsRequested = true; effects.Add(Call("skills/list", new { cwds = new[] { _cwd }, forceReload = false }, new Pending("skills"))); }
                 if (resumed) effects.Add(Turns(null, new Pending("seed", pending.Request, pending.Tag, Session: title + "\n" + Text(thread, "path"))));
                 else
                 {
@@ -748,9 +905,9 @@ internal sealed class CodexChat : IChatAgent
         }
     }
 
-    static string Catalog(JsonElement models)
+    void LoadModels(JsonElement models)
     {
-        var list = new List<object>();
+        _models.Clear();
         if (Get(models, "data", out var data) && data.ValueKind == JsonValueKind.Array)
             foreach (var m in data.EnumerateArray())
             {
@@ -759,12 +916,42 @@ internal sealed class CodexChat : IChatAgent
                 if (Get(m, "supportedReasoningEfforts", out var levels) && levels.ValueKind == JsonValueKind.Array)
                     foreach (var level in levels.EnumerateArray())
                         if (Text(level, "reasoningEffort") is { Length: > 0 } effort) efforts.Add(effort);
-                list.Add(new { value = Text(m, "id"), resolved = Text(m, "model"), name = Text(m, "displayName"), description = Text(m, "description"), efforts });
+                _models.Add(new { value = Text(m, "id"), resolved = Text(m, "model"), name = Text(m, "displayName"), description = Text(m, "description"), efforts });
             }
+    }
+
+    void LoadSkills(JsonElement skillsResult)
+    {
+        _skills.Clear();
+        if (!Get(skillsResult, "data", out var data) || data.ValueKind != JsonValueKind.Array) return;
+        foreach (var entry in data.EnumerateArray())
+        {
+            if (!Get(entry, "skills", out var skills) || skills.ValueKind != JsonValueKind.Array) continue;
+            foreach (var s in skills.EnumerateArray())
+            {
+                if (Get(s, "enabled", out var en) && en.ValueKind == JsonValueKind.False) continue;
+                string name = Text(s, "name");
+                if (name.Length == 0) continue;
+                string desc = Text(s, "shortDescription") is { Length: > 0 } sd ? sd : Text(s, "description");
+                _skills[name] = desc;
+            }
+        }
+    }
+
+    string BuildCatalog()
+    {
+        var commands = new List<object>
+        {
+            new { name = "review", description = "Review uncommitted changes, a base branch, or a commit", argumentHint = "[base <branch> | commit <sha> | <instructions>]" },
+            new { name = "compact", description = "Compact conversation history to free context", argumentHint = "" },
+        };
+        foreach (var kv in _skills.OrderBy(kv => kv.Key, StringComparer.Ordinal))
+            if (kv.Key is not ("review" or "compact"))
+                commands.Add(new { name = kv.Key, description = kv.Value, argumentHint = "" });
         return JsonSerializer.Serialize(new
         {
-            type = "catalog", agent = "Codex", models = list, commands = Array.Empty<object>(),
-            modes = new[] { new[] { Ask, "Ask before acting", "Ask" }, new[] { Full, "Full access", "Full" } },
+            type = "catalog", agent = "Codex", models = _models, commands, reload = true,
+            modes = new[] { new[] { Ask, "Ask before acting", "Ask" }, new[] { Full, "Full access", "Full" }, new[] { Plan, "Plan mode", "Plan" } },
         });
     }
 
@@ -778,7 +965,7 @@ internal sealed class CodexChat : IChatAgent
             effects.Add(Live(new { type = "stream_event", @event = new { type = "content_block_start", content_block = new { type = type == "reasoning" ? "thinking" : "text" } }, parent_tool_use_id = (string?)null }));
             return;
         }
-        if (type is "userMessage" or "hookPrompt" or "functionCallOutput" or "plan") return;
+        if (type is "userMessage" or "hookPrompt" or "functionCallOutput" or "plan" or "contextCompaction" or "enteredReviewMode" or "exitedReviewMode") return;
         if (ToolCall(item, history: false) is not { } call) return;
         _toolsShown.Add(Text(item, "id"));
         record.LastTool = ToolName(item);
@@ -811,6 +998,15 @@ internal sealed class CodexChat : IChatAgent
                 break;
             case "hookPrompt":
             case "functionCallOutput":
+                break;
+            case "contextCompaction":
+                lines.Add(Line(new Dictionary<string, object?> { ["type"] = "system", ["subtype"] = "compact_boundary" }, history));
+                break;
+            case "enteredReviewMode":
+                lines.Add(Line(new Dictionary<string, object?> { ["type"] = "host", ["subtype"] = "note", ["text"] = Text(item, "review") is { Length: > 0 } r ? "Started review: " + r : "Started review" }, history));
+                break;
+            case "exitedReviewMode":
+                lines.Add(Line(new Dictionary<string, object?> { ["type"] = "host", ["subtype"] = "note", ["text"] = "Finished review" }, history));
                 break;
             default:
                 if (!callShown && ToolCall(item, history) is { } call) lines.Add(call);

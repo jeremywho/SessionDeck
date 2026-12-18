@@ -2083,3 +2083,21 @@ test('live tool output deltas, tool progress, turn diff, usage, and rate-limit h
   assert.equal(rl.text, '5h 92%');
   assert.equal(rl.tone, 'bad');
 });
+
+test('ChatModel tracks Guardian denied/approved reviews and server queue counts', () => {
+  const m = new ChatModel();
+  m.durable(used('cmd-1', 'Shell', { command: 'rm -rf tmp' }));
+  m.durable({ type: 'system', subtype: 'guardian_denied', tool_use_id: 'cmd-1', review_id: 'rev-1', status: 'denied', risk_level: 'high', rationale: 'Destructive command' });
+  const tool = m.tools.get('cmd-1');
+  assert.equal(tool.guardian.reviewId, 'rev-1');
+  assert.equal(tool.guardian.riskLevel, 'high');
+  assert.equal(tool.guardian.approved, false);
+
+  m.durable({ type: 'system', subtype: 'guardian_approved', review_id: 'rev-1' });
+  assert.equal(tool.guardian.approved, true);
+
+  m.setQueue({ count: 3 });
+  assert.equal(m.queueCount, 3);
+  m.setQueue({ count: 0 });
+  assert.equal(m.queueCount, 0);
+});
