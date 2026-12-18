@@ -1976,3 +1976,61 @@ test('goalStatusInfo, formatGoalMeta, and ChatModel.setGoal handle Codex goal st
   m.setGoal({ type: 'goal', goal: null });
   assert.equal(m.goal, null);
 });
+
+test('ChatModel tracks live step checklists from AGY update_steps, Codex plan_steps, Claude TodoWrite, and TaskCreate/TaskUpdate', () => {
+  const { stepsSummary, stepWindow } = require('../../wwwroot/chat.js');
+
+  // 1. AGY update_steps
+  const m = new ChatModel();
+  m.durable(echo('ship it'));
+  m.durable(used('u1', 'update_steps', {
+    steps: [
+      { title: 'Inspect files', status: 'done' },
+      { title: 'Apply patch', status: 'in_progress' },
+      { title: 'Run tests', status: 'pending' },
+    ],
+  }));
+  let sum = stepsSummary(m.steps, true);
+  assert.deepEqual([sum.done, sum.total, sum.badge, sum.headline, sum.visible], [1, 3, '1/3 steps', 'Apply patch', true]);
+
+  // All done hides automatically once turn ends, unless a step failed.
+  m.durable(used('u2', 'update_steps', {
+    steps: [
+      { title: 'Inspect files', status: 'done' },
+      { title: 'Apply patch', status: 'done' },
+      { title: 'Run tests', status: 'done' },
+    ],
+  }));
+  assert.equal(stepsSummary(m.steps, true).visible, true);
+  m.durable(done());
+  assert.equal(stepsSummary(m.steps, m.busy).visible, false);
+
+  // 2. Codex plan_steps
+  m.durable({ type: 'system', subtype: 'plan_steps', explanation: 'Checking build', steps: [{ title: 'Compile', status: 'failed' }] });
+  sum = stepsSummary(m.steps, false);
+  assert.equal(m.steps.explanation, 'Checking build');
+  assert.deepEqual([sum.badge, sum.tone, sum.visible], ['0/1 steps · 1 failed', 'bad', true]);
+
+  // 3. Claude TodoWrite
+  m.durable(used('td1', 'TodoWrite', {
+    todos: [
+      { content: 'Write tests', activeForm: 'Writing tests', status: 'in_progress' },
+      { content: 'Merge PR', status: 'pending' },
+    ],
+  }));
+  sum = stepsSummary(m.steps, true);
+  assert.equal(sum.headline, 'Writing tests');
+  assert.equal(sum.total, 2);
+
+  // 4. Claude TaskCreate / TaskUpdate + windowing
+  const m2 = new ChatModel();
+  for (let i = 1; i <= 9; i++) m2.durable(used('tc' + i, 'TaskCreate', { subject: 'Task ' + i }));
+  m2.durable(used('tu1', 'TaskUpdate', { taskId: '5', status: 'in_progress', activeForm: 'Doing Task 5' }));
+  m2.durable(used('tu2', 'TaskUpdate', { taskId: '1', status: 'completed' }));
+  assert.equal(m2.steps.items.length, 9);
+  const win = stepWindow(m2.steps.items, 7);
+  assert.equal(win.slice.length, 7);
+  assert.equal(win.before, 1);
+  assert.equal(win.after, 1);
+  assert.equal(stepsSummary(m2.steps, true).headline, 'Doing Task 5');
+});

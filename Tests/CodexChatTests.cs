@@ -656,4 +656,27 @@ public class CodexChatTests
         var cleared = chat.FromCli(J(Response(Id(clearReq), """{"cleared":true}""")), record, T0);
         Assert.Equal(JsonValueKind.Null, Of(cleared.Single(e => e.Kind == ChatEffectKind.Frame)).GetProperty("goal").ValueKind);
     }
+
+    [Fact]
+    public void Plan_updates_and_streaming_plan_deltas_forward_into_the_chat_stream()
+    {
+        var chat = new CodexChat(@"C:\work", "", "", "", CodexChat.Full);
+        var record = new HostRecord();
+        var hello = Sent(chat.Start());
+        var next = Sent(chat.FromCli(J(Response(Id(hello[0]), "{}")), record, T0));
+        chat.FromCli(J(Response(Id(next.Single(m => Method(m) == "thread/start")), ThreadResult.Replace("THREAD", Thread))), record, T0);
+        var delta = chat.FromCli(J(Note("item/plan/delta", """{"threadId":"THREAD","turnId":"t1","itemId":"p1","delta":"## Plan"}""".Replace("THREAD", Thread))), record, T0);
+        var live = Passed(delta).Single();
+        Assert.Equal("text_delta", live.GetProperty("event").GetProperty("delta").GetProperty("type").GetString());
+        Assert.Equal("## Plan", live.GetProperty("event").GetProperty("delta").GetProperty("text").GetString());
+
+        var plan = chat.FromCli(J(Note("turn/plan/updated", """{"threadId":"THREAD","turnId":"t1","explanation":"Two steps left","plan":[{"step":"Inspect schema","status":"completed"},{"step":"Wire handler","status":"inProgress"},{"step":"Run tests","status":"pending"}]}""".Replace("THREAD", Thread))), record, T0);
+        var line = Kept(plan).Single();
+        Assert.Equal(("system", "plan_steps", "Two steps left"), (Type(line), line.GetProperty("subtype").GetString(), line.GetProperty("explanation").GetString()));
+        var steps = line.GetProperty("steps");
+        Assert.Equal(3, steps.GetArrayLength());
+        Assert.Equal(("Inspect schema", "done"), (steps[0].GetProperty("title").GetString(), steps[0].GetProperty("status").GetString()));
+        Assert.Equal(("Wire handler", "in_progress"), (steps[1].GetProperty("title").GetString(), steps[1].GetProperty("status").GetString()));
+        Assert.Equal(("Run tests", "pending"), (steps[2].GetProperty("title").GetString(), steps[2].GetProperty("status").GetString()));
+    }
 }

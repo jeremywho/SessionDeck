@@ -3006,4 +3006,18 @@ public class AcpChatTests
         Assert.Equal(("session/prompt", "continue the build"), (Method(promptReq), Str(Params(promptReq).GetProperty("prompt")[0], "text")));
         Assert.Equal(("gemini-4-neon", "xhigh", "busy"), (record.Model, record.Effort, record.AgentStatus));
     }
+
+    [Fact]
+    public void Acp_plan_updates_are_forwarded_as_plan_steps_system_lines()
+    {
+        var (chat, record, _) = OpenWith("Agy");
+        Prompt(chat, record, "do the work");
+        var updated = chat.FromCli(J(Update(AgyId, """{"sessionUpdate":"plan","entries":[{"content":"Read files","status":"completed","priority":"high"},{"content":"Edit code","status":"in_progress","priority":"medium"}]}""")), record, T0);
+        var line = Kept(updated).Single();
+        Assert.Equal(("system", "plan_steps"), (Type(line), Str(line, "subtype")));
+        var steps = line.GetProperty("steps");
+        Assert.Equal(2, steps.GetArrayLength());
+        Assert.Equal(("Read files", "done"), (Str(steps[0], "title"), Str(steps[0], "status")));
+        Assert.Equal(("Edit code", "in_progress"), (Str(steps[1], "title"), Str(steps[1], "status")));
+    }
 }

@@ -150,6 +150,9 @@
       this.markAt = null;
       this.swarm = null;
       this.posted = new Set();
+      this.steps = null;
+      this.stepsRev = 0;
+      this._taskSeq = 0;
     }
 
     // Something was said at `at`. Times that go backwards (a queued message, results of calls made together) are
@@ -433,8 +436,46 @@
           if (SOLO_TOOLS.has(tool.name)) this.add(tool);
           else if (last && last.kind === 'tools') { last.tools.push(tool); tool.run = last; this.touch(last); }
           else { tool.run = this.add({ kind: 'tools', tools: [tool] }); }
+          this.noteStepsFromTool(tool.name, tool.input);
         }
       }
+    }
+
+    noteStepsFromTool(name, input) {
+      if (!input || typeof input !== 'object') return;
+      if (name === 'update_steps' && Array.isArray(input.steps)) {
+        this.setSteps(input.steps, '');
+      } else if (name === 'TodoWrite' && Array.isArray(input.todos)) {
+        this.setSteps(input.todos, '');
+      } else if (name === 'TaskCreate' && typeof input.subject === 'string' && input.subject.trim()) {
+        const id = String(++this._taskSeq);
+        const cur = this.steps && this.steps.source === 'tasks' ? this.steps.items.slice() : [];
+        cur.push({ id, title: input.subject.trim(), activeForm: typeof input.activeForm === 'string' ? input.activeForm.trim() : '', status: 'pending' });
+        this.steps = { explanation: '', items: cur, source: 'tasks' };
+        this.stepsRev++;
+      } else if (name === 'TaskUpdate' && input.taskId != null && this.steps && this.steps.source === 'tasks') {
+        const id = String(input.taskId);
+        const items = this.steps.items.slice();
+        const idx = items.findIndex(s => s.id === id);
+        if (idx < 0) return;
+        const st = normalizeStepStatus(input.status);
+        if (input.status === 'deleted') items.splice(idx, 1);
+        else {
+          const next = Object.assign({}, items[idx]);
+          if (typeof input.subject === 'string' && input.subject.trim()) next.title = input.subject.trim();
+          if (typeof input.activeForm === 'string') next.activeForm = input.activeForm.trim();
+          if (input.status) next.status = st;
+          items[idx] = next;
+        }
+        this.steps = items.length ? { explanation: '', items, source: 'tasks' } : null;
+        this.stepsRev++;
+      }
+    }
+
+    setSteps(rawSteps, explanation) {
+      const items = normalizeSteps(rawSteps);
+      this.steps = items.length ? { explanation: String(explanation || ''), items, source: 'list' } : null;
+      this.stepsRev++;
     }
 
     settle(draft) {
@@ -551,6 +592,7 @@
     }
 
     system(line) {
+      if (line.subtype === 'plan_steps') { this.setSteps(line.steps, line.explanation); return; }
       if (line.subtype === 'swarm_roster') { this.roster(line); return; }
       if (line.subtype === 'swarm_post') { this.post(line); return; }
       if (line.subtype === 'task_started' || line.subtype === 'task_progress' || line.subtype === 'task_notification') {
@@ -1262,7 +1304,74 @@
     return parts.join(' · ');
   }
 
-  const api = { HOST_REPLAYS, emptyBox, briefIsProse, thoughtGist, postFolds, swarmWord, swarmBoardAsked, isBoardShortcut, isOpenBoardHint, filterBoardPosts, sortBoardMembers, boardMemberState, boardOverview, parseShellArgs, mcpAsked, mcpStatusInfo, mcpSummaryNote, goalStatusInfo, formatGoalMeta, workingText, cellKind, mathAt, ChatModel, timeLabel, since, pauseBefore, PAUSE_MS, LineReader, Wire, toolBrief, textOf, commandQuery, matchCommands, modelInForce, shortModel, lineDiff, runOverview, alwaysOffer, planExits, planText, liveStep, taskRunning, asks, offeredCommands, renameAsked, skillsAsked, skillsNote, reloadNote, modelLabel, Recall, filterSessions, ago, startsOver, clampWide, diffKind };
+  function normalizeStepStatus(raw) {
+    switch (String(raw || '').toLowerCase()) {
+      case 'in_progress':
+      case 'inprogress': return 'in_progress';
+      case 'done':
+      case 'completed': return 'done';
+      case 'failed':
+      case 'error': return 'failed';
+      case 'skipped':
+      case 'cancelled':
+      case 'canceled': return 'skipped';
+      default: return 'pending';
+    }
+  }
+
+  function normalizeSteps(raw) {
+    if (!Array.isArray(raw)) return [];
+    const out = [];
+    for (const s of raw) {
+      if (!s || typeof s !== 'object') continue;
+      const title = String(s.title ?? s.content ?? s.step ?? s.subject ?? '').trim();
+      if (!title) continue;
+      const activeForm = typeof s.activeForm === 'string' ? s.activeForm.trim() : '';
+      out.push({ title, activeForm, status: normalizeStepStatus(s.status) });
+    }
+    return out;
+  }
+
+  function stepsSummary(steps, busy) {
+    if (!steps || !Array.isArray(steps.items) || !steps.items.length) return null;
+    const items = steps.items;
+    let done = 0, inProgress = 0, failed = 0, skipped = 0, pending = 0;
+    let current = null;
+    for (const s of items) {
+      if (s.status === 'done') done++;
+      else if (s.status === 'in_progress') { inProgress++; if (!current) current = s; }
+      else if (s.status === 'failed') failed++;
+      else if (s.status === 'skipped') skipped++;
+      else pending++;
+    }
+    const total = items.length;
+    const finished = pending === 0 && inProgress === 0;
+    const visible = !finished || !!busy || failed > 0;
+    const parts = [`${done}/${total} steps`];
+    if (failed) parts.push(`${failed} failed`);
+    if (skipped) parts.push(`${skipped} skipped`);
+    const badge = parts.join(' · ');
+    const headline = current
+      ? (current.activeForm || current.title)
+      : failed > 0 ? (items.find(s => s.status === 'failed')?.title || 'Step failed')
+      : finished ? 'All steps complete'
+      : (items.find(s => s.status === 'pending')?.title || items[0].title);
+    const tone = failed > 0 ? 'bad' : finished ? 'ok' : inProgress > 0 ? 'active' : 'muted';
+    return { total, done, inProgress, failed, skipped, pending, finished, visible, badge, headline, tone };
+  }
+
+  function stepWindow(items, maxVisible = 7) {
+    if (items.length <= maxVisible) return { slice: items, before: 0, after: 0 };
+    let anchor = items.findIndex(s => s.status === 'in_progress');
+    if (anchor < 0) anchor = items.findIndex(s => s.status === 'failed');
+    if (anchor < 0) anchor = items.findIndex(s => s.status === 'pending');
+    if (anchor < 0) anchor = items.length - 1;
+    let start = Math.max(0, anchor - Math.floor(maxVisible / 2));
+    if (start + maxVisible > items.length) start = items.length - maxVisible;
+    return { slice: items.slice(start, start + maxVisible), before: start, after: items.length - (start + maxVisible) };
+  }
+
+  const api = { HOST_REPLAYS, emptyBox, briefIsProse, thoughtGist, postFolds, swarmWord, swarmBoardAsked, isBoardShortcut, isOpenBoardHint, filterBoardPosts, sortBoardMembers, boardMemberState, boardOverview, parseShellArgs, mcpAsked, mcpStatusInfo, mcpSummaryNote, goalStatusInfo, formatGoalMeta, normalizeStepStatus, normalizeSteps, stepsSummary, stepWindow, workingText, cellKind, mathAt, ChatModel, timeLabel, since, pauseBefore, PAUSE_MS, LineReader, Wire, toolBrief, textOf, commandQuery, matchCommands, modelInForce, shortModel, lineDiff, runOverview, alwaysOffer, planExits, planText, liveStep, taskRunning, asks, offeredCommands, renameAsked, skillsAsked, skillsNote, reloadNote, modelLabel, Recall, filterSessions, ago, startsOver, clampWide, diffKind };
   if (typeof module !== 'undefined' && module.exports) { module.exports = api; return; }
 
   // ================= the page side =================
@@ -1476,6 +1585,8 @@
 
     // The composer is one card: what is attached, the message, and under it the session's settings and the send button.
     const compose = h('div', 'chat-compose');
+    const stepsBar = h('div', 'steps-bar');
+    stepsBar.hidden = true;
     const goalBar = h('div', 'goal-bar');
     goalBar.hidden = true;
     const card = h('div', 'composer');
@@ -1516,12 +1627,12 @@
     toLatest.setAttribute('aria-label', 'Jump to the latest message');
     toLatest.innerHTML = '<svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path d="M8 3v10M3.5 8.5 8 13l4.5-4.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>';
     toLatest.hidden = true;
-    compose.append(toLatest, goalBar, card);
+    compose.append(toLatest, stepsBar, goalBar, card);
     el.append(scroll, compose);
 
     const ARROW = '<svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path d="M8 13V3.5M3.5 8 8 3.5 12.5 8" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>';
     const SQUARE = '<svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><rect x="4" y="4" width="8" height="8" rx="1.5" fill="currentColor"/></svg>';
-    let shots = [], nextShot = 1, preparing = false, hostTakesImages = false, pickedModel = '', drawnCatalog = null, menuItems = [], menuActive = 0, menuClosedFor = null, goalExpanded = false, goalBusy = false, goalClearArmed = false, goalClearTimer = 0;
+    let shots = [], nextShot = 1, preparing = false, hostTakesImages = false, pickedModel = '', drawnCatalog = null, menuItems = [], menuActive = 0, menuClosedFor = null, goalExpanded = false, goalBusy = false, goalClearArmed = false, goalClearTimer = 0, stepsExpanded = !opts.touch, stepsDismissedRev = -1;
 
     const sendLine = line => { if (ws && ws.readyState === WebSocket.OPEN) { ws.send(JSON.stringify({ type: 'input', data: line + '\n' })); return true; } return false; };
 
@@ -1790,6 +1901,7 @@
       input.disabled = state === 'ended';
       input.placeholder = !choosing ? 'Message ' + model.catalog.agent : opts.touch ? 'Type to filter' : 'Type to filter, Enter to open, Esc to close';
       paintPickers(state);
+      paintSteps();
       paintGoal();
       if (mcpOpen) syncMcpTurnState();
     }
@@ -1808,6 +1920,50 @@
         goalBusy = false;
         paintGoal();
       }
+    }
+
+    function paintSteps() {
+      const sum = stepsSummary(model.steps, model.busy);
+      stepsBar.textContent = '';
+      if (!sum || !sum.visible || stepsDismissedRev === model.stepsRev) {
+        stepsBar.hidden = true;
+        return;
+      }
+      stepsBar.hidden = false;
+      stepsBar.classList.toggle('expanded', stepsExpanded);
+      const head = h('div', 'steps-head');
+      const toggle = h('button', 'steps-toggle');
+      toggle.type = 'button';
+      toggle.setAttribute('aria-expanded', String(stepsExpanded));
+      toggle.append(
+        h('span', 'steps-badge ' + sum.tone, sum.badge),
+        h('span', 'steps-headline', sum.headline),
+        h('span', 'steps-caret', stepsExpanded ? '▾' : '▸'),
+      );
+      toggle.addEventListener('click', () => { stepsExpanded = !stepsExpanded; paintSteps(); });
+
+      const dismiss = h('button', 'steps-dismiss', '×');
+      dismiss.type = 'button';
+      dismiss.title = 'Hide checklist';
+      dismiss.setAttribute('aria-label', 'Hide checklist');
+      dismiss.addEventListener('click', () => { stepsDismissedRev = model.stepsRev; paintSteps(); });
+
+      head.append(toggle, dismiss);
+      stepsBar.appendChild(head);
+
+      if (!stepsExpanded) return;
+      if (model.steps.explanation) stepsBar.appendChild(h('div', 'steps-note', model.steps.explanation));
+      const list = h('ol', 'steps-list');
+      const win = stepWindow(model.steps.items, 7);
+      if (win.before > 0) list.appendChild(h('li', 'steps-more', `⋮ ${win.before} earlier`));
+      for (const s of win.slice) {
+        const li = h('li', 'steps-item ' + s.status);
+        const mark = s.status === 'done' ? '✓' : s.status === 'in_progress' ? '●' : s.status === 'failed' ? '✕' : s.status === 'skipped' ? '–' : '○';
+        li.append(h('span', 'steps-mark', mark), h('span', 'steps-label', s.status === 'in_progress' && s.activeForm ? s.activeForm : s.title));
+        list.appendChild(li);
+      }
+      if (win.after > 0) list.appendChild(h('li', 'steps-more', `⋮ ${win.after} more`));
+      stepsBar.appendChild(list);
     }
 
     function paintGoal() {

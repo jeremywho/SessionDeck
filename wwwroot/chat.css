@@ -178,6 +178,31 @@
 .chat button.chat-to-latest:hover { color: var(--fg); }
 .chat button.chat-to-latest[hidden] { display: none; }
 .chat button.chat-to-latest.news::after { content: ""; position: absolute; top: 1px; right: 1px; width: 9px; height: 9px; border-radius: 50%; background: var(--pr-blue); }
+.chat .steps-bar { margin-bottom: 8px; padding: 7px 12px; background: var(--chat-raised); border: 1px solid var(--pr-line-strong); border-radius: 12px; display: flex; flex-direction: column; gap: 6px; }
+.chat .steps-bar[hidden] { display: none; }
+.chat .steps-head { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.chat button.steps-toggle { flex: 1 1 auto; min-width: 0; display: flex; align-items: center; gap: 8px; padding: 0; margin: 0; border: 0; background: transparent; color: var(--fg); font: inherit; text-align: left; cursor: pointer; }
+.chat .steps-badge { flex: none; padding: 2px 8px; border-radius: 999px; font-size: 0.75em; font-weight: 600; line-height: 1.4; background: var(--chat-tint); color: var(--fg2); white-space: nowrap; }
+.chat .steps-badge.active { color: var(--pr-blue); background: color-mix(in srgb, var(--pr-blue) 16%, transparent); }
+.chat .steps-badge.ok { color: var(--pr-green); background: color-mix(in srgb, var(--pr-green) 16%, transparent); }
+.chat .steps-badge.bad { color: var(--pr-red); background: color-mix(in srgb, var(--pr-red) 16%, transparent); }
+.chat .steps-headline { flex: 1 1 auto; min-width: 0; font-size: 0.85em; color: var(--fg2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.chat .steps-caret { flex: none; color: var(--fg3); font-size: 0.8em; }
+.chat button.steps-dismiss { flex: none; padding: 2px 6px; border: 0; border-radius: 6px; background: transparent; color: var(--fg3); font: inherit; font-size: 0.9em; line-height: 1.2; cursor: pointer; }
+.chat button.steps-dismiss:hover { color: var(--fg); background: var(--chat-tint); }
+.chat .steps-note { font-size: 0.8em; color: var(--fg3); line-height: 1.35; }
+.chat .steps-list { list-style: none; margin: 0; padding: 2px 0 0; display: flex; flex-direction: column; gap: 3px; }
+.chat .steps-item { display: flex; align-items: baseline; gap: 7px; font-size: 0.84em; line-height: 1.4; color: var(--fg2); }
+.chat .steps-item.in_progress { color: var(--fg); font-weight: 600; }
+.chat .steps-item.done { color: var(--fg3); }
+.chat .steps-item.skipped { color: var(--fg3); text-decoration: line-through; }
+.chat .steps-item.failed { color: var(--pr-red); }
+.chat .steps-mark { flex: none; width: 1.1em; text-align: center; font-size: 0.9em; color: var(--fg3); }
+.chat .steps-item.in_progress .steps-mark { color: var(--pr-blue); }
+.chat .steps-item.done .steps-mark { color: var(--pr-green); }
+.chat .steps-item.failed .steps-mark { color: var(--pr-red); }
+.chat .steps-label { flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; }
+.chat .steps-more { font-size: 0.78em; color: var(--fg3); padding-left: 1.6em; }
 .chat .goal-bar { margin-bottom: 8px; padding: 8px 12px; background: var(--chat-raised); border: 1px solid var(--pr-line-strong); border-radius: 12px; display: flex; flex-direction: column; gap: 4px; }
 .chat .goal-bar[hidden] { display: none; }
 .chat .goal-row { display: flex; align-items: center; gap: 8px; min-width: 0; }

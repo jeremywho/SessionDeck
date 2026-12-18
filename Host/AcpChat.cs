@@ -721,7 +721,7 @@ internal sealed class AcpChat : IChatAgent
         bool replay = _loading != null && about == _loading;
         if (!replay && about != _session) return effects;
         // Only the conversation itself is replayed: its name, its settings and its context use are said as they are now.
-        if (!replay && _tailing && Text(update, "sessionUpdate") is "agent_message_chunk" or "agent_thought_chunk" or "user_message_chunk" or "tool_call" or "tool_call_update")
+        if (!replay && _tailing && Text(update, "sessionUpdate") is "agent_message_chunk" or "agent_thought_chunk" or "user_message_chunk" or "tool_call" or "tool_call_update" or "plan")
         {
             _tailAt = now;
             replay = true;
@@ -745,6 +745,31 @@ internal sealed class AcpChat : IChatAgent
                 Flush(replay, effects);
                 Tooled(update, replay, record, now, effects);
                 break;
+            case "plan":
+            {
+                Flush(replay, effects);
+                if (Get(update, "entries", out var entries) && entries.ValueKind == JsonValueKind.Array)
+                {
+                    var steps = new List<object>();
+                    foreach (var entry in entries.EnumerateArray())
+                    {
+                        string stepTitle = Text(entry, "content");
+                        if (stepTitle.Length == 0) stepTitle = Text(entry, "title");
+                        if (stepTitle.Length == 0) continue;
+                        string status = Text(entry, "status") switch
+                        {
+                            "in_progress" or "inProgress" => "in_progress",
+                            "completed" or "done" => "done",
+                            "failed" => "failed",
+                            "skipped" => "skipped",
+                            _ => "pending",
+                        };
+                        steps.Add(new { title = stepTitle, status });
+                    }
+                    Keep(Line(new Dictionary<string, object?> { ["type"] = "system", ["subtype"] = "plan_steps", ["explanation"] = "", ["steps"] = steps }, replay), replay, effects);
+                }
+                break;
+            }
             case "available_commands_update":
                 if (Get(update, "availableCommands", out var commands) && commands.ValueKind == JsonValueKind.Array)
                 {

@@ -305,6 +305,7 @@ internal sealed class CodexChat : IChatAgent
                 if (Get(p, "item", out var began)) ItemStarted(began, record, effects);
                 break;
             case "item/agentMessage/delta":
+            case "item/plan/delta":
                 effects.Add(Live(new { type = "stream_event", @event = new { type = "content_block_delta", delta = new { type = "text_delta", text = Text(p, "delta") } }, parent_tool_use_id = (string?)null }));
                 break;
             case "item/reasoning/summaryTextDelta":
@@ -349,6 +350,9 @@ internal sealed class CodexChat : IChatAgent
                 break;
             case "thread/goal/cleared":
                 SetGoal(null, effects);
+                break;
+            case "turn/plan/updated":
+                EmitPlanSteps(p, effects);
                 break;
             case "error":
                 if (Get(p, "error", out var failed)) effects.Add(Durable(new { type = "system", subtype = "api_error", error = new { message = Text(failed, "message") } }));
@@ -405,6 +409,30 @@ internal sealed class CodexChat : IChatAgent
         long createdAt = Get(el, "createdAt", out var ca) && ca.ValueKind == JsonValueKind.Number && ca.TryGetInt64(out long c) ? c : 0;
         long updatedAt = Get(el, "updatedAt", out var ua) && ua.ValueKind == JsonValueKind.Number && ua.TryGetInt64(out long up) ? up : 0;
         return new GoalState(objective, status, tokenBudget, tokensUsed, timeUsedSeconds, createdAt, updatedAt);
+    }
+
+    static void EmitPlanSteps(JsonElement p, List<Effect> effects)
+    {
+        string explanation = Text(p, "explanation");
+        var steps = new List<object>();
+        if (Get(p, "plan", out var plan) && plan.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var entry in plan.EnumerateArray())
+            {
+                string title = Text(entry, "step");
+                if (title.Length == 0) continue;
+                string status = Text(entry, "status") switch
+                {
+                    "inProgress" or "in_progress" => "in_progress",
+                    "completed" or "done" => "done",
+                    "failed" => "failed",
+                    "skipped" => "skipped",
+                    _ => "pending",
+                };
+                steps.Add(new { title, status });
+            }
+        }
+        effects.Add(Durable(new { type = "system", subtype = "plan_steps", explanation, steps }));
     }
 
     /// <summary>Messages typed while there was no turn to add them to: the first starts one, and the rest wait for its id.</summary>
