@@ -53,6 +53,26 @@ internal sealed class ChatStream
     /// <summary>The host's live MCP control requests carry this prefix: each is answered to the viewer that asked.</summary>
     public const string McpPrefix = "sd-mcp-";
 
+    /// <summary>The host's file rewind requests carry this prefix: each is answered to the viewer that asked.</summary>
+    public const string RewindPrefix = "sd-rewind-";
+
+    public static string RewindFilesLine(string id, string userMessageId, bool dryRun) =>
+        JsonSerializer.Serialize(new { type = "control_request", request_id = id, request = new { subtype = "rewind_files", user_message_id = userMessageId, dry_run = dryRun } });
+
+    public static bool RewindAnswer(JsonElement line, out string id, out string error, out JsonElement answer)
+    {
+        id = error = "";
+        answer = default;
+        if (Text(line, "type") != "control_response" || !line.TryGetProperty("response", out var response)) return false;
+        id = Text(response, "request_id");
+        if (!id.StartsWith(RewindPrefix, StringComparison.Ordinal)) return false;
+        if (Text(response, "subtype") != "success")
+            error = Text(response, "error") is { Length: > 0 } why ? why : "Could not rewind files.";
+        else
+            response.TryGetProperty("response", out answer);
+        return true;
+    }
+
     public static string McpStatusLine(string id) =>
         JsonSerializer.Serialize(new { type = "control_request", request_id = id, request = new { subtype = "mcp_status" } });
 
@@ -385,6 +405,7 @@ internal sealed class ChatStream
             w.WriteString("type", "catalog");
             w.WriteBoolean("reload", true);
             w.WriteBoolean("mcp", true);
+            w.WriteBoolean("rewind", true);
             w.WriteStartArray("models");
             foreach (var m in _models)
             {

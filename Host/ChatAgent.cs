@@ -103,4 +103,14 @@ internal interface IChatAgent
     {
         new ChatEffect(ChatEffectKind.Reply, System.Text.Encoding.UTF8.GetBytes(JsonSerializer.Serialize(new { type = "mcp", request, ok = false, error = "This session does not support live MCP control." })), tag),
     };
+    /// <summary>Fork the conversation into a new branch, optionally at a specific message or turn.</summary>
+    List<ChatEffect> Fork(string request, string messageId, string turnId, string tag) => new()
+    {
+        new ChatEffect(ChatEffectKind.Reply, System.Text.Encoding.UTF8.GetBytes(JsonSerializer.Serialize(new { type = "forked", request, ok = false, error = "This session does not support forking." })), tag),
+    };
+    /// <summary>Rewind or revert the conversation to an earlier message or turn.</summary>
+    List<ChatEffect> Rewind(string request, string messageId, string turnId, bool dryRun, string tag) => new()
+    {
+        new ChatEffect(ChatEffectKind.Reply, System.Text.Encoding.UTF8.GetBytes(JsonSerializer.Serialize(new { type = "rewound", request, ok = false, error = "This session does not support rewinding." })), tag),
+    };
 }

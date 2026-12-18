@@ -283,6 +283,37 @@ internal sealed class CodexChat : IChatAgent
         };
     }
 
+    public List<Effect> Fork(string request, string messageId, string turnId, string tag)
+    {
+        string refusal = _thread.Length == 0 ? "There is no conversation to fork yet."
+            : _turn.Length > 0 || _turnStarting ? "Stop the current turn first."
+            : _pending.Values.Any(p => p.What is "switch" or "seed" or "fork" or "revert") ? "The session is already changing." : "";
+        if (refusal.Length > 0)
+            return new() { new Effect(Kind.Reply, Encoding.UTF8.GetBytes(JsonSerializer.Serialize(new { type = "forked", request, ok = false, error = refusal })), tag) };
+        var args = Clean(new Dictionary<string, object?>
+        {
+            ["threadId"] = _thread,
+            ["excludeTurns"] = true,
+            ["approvalPolicy"] = ApprovalPolicy,
+            ["sandbox"] = "danger-full-access",
+            ["lastTurnId"] = Blank(turnId),
+        });
+        return new() { Call("thread/fork", args, new Pending("fork", request, tag, Session: _thread)) };
+    }
+
+    public List<Effect> Rewind(string request, string messageId, string turnId, bool dryRun, string tag)
+    {
+        string refusal = _thread.Length == 0 ? "There is no conversation to rewind yet."
+            : turnId.Length == 0 ? "No turn id to rewind to."
+            : _turn.Length > 0 || _turnStarting ? "Stop the current turn first."
+            : _pending.Values.Any(p => p.What is "switch" or "seed" or "fork" or "revert") ? "The session is already changing." : "";
+        if (refusal.Length > 0)
+            return new() { new Effect(Kind.Reply, Encoding.UTF8.GetBytes(JsonSerializer.Serialize(new { type = "rewound", request, ok = false, dryRun, error = refusal })), tag) };
+        if (dryRun)
+            return new() { new Effect(Kind.Reply, Encoding.UTF8.GetBytes(JsonSerializer.Serialize(new { type = "rewound", request, ok = true, dryRun = true, canRewind = true })), tag) };
+        return new() { Call("thread/revert", new { threadId = _thread, beforeTurnId = turnId }, new Pending("revert", request, tag, Session: _thread)) };
+    }
+
     bool TrySlashCommand(JsonElement content, HostRecord record, DateTime now, List<Effect> effects)
     {
         if (content.ValueKind != JsonValueKind.String) return false;
@@ -449,7 +480,8 @@ internal sealed class CodexChat : IChatAgent
             case "item/completed":
                 if (Get(p, "item", out var ended))
                 {
-                    foreach (var line in Lines(ended, history: false, _toolsShown.Remove(Text(ended, "id")))) effects.Add(new Effect(Kind.Durable, line));
+                    string itemTurn = Text(p, "turnId") is { Length: > 0 } tid ? tid : _turn;
+                    foreach (var line in Lines(ended, history: false, _toolsShown.Remove(Text(ended, "id")), itemTurn)) effects.Add(new Effect(Kind.Durable, line));
                     // A conversation is called by its name, and until it has one by what was first said in it.
                     if (!_titled && Text(ended, "type") == "userMessage" && FirstText(ended) is { Length: > 0 } first) { _titled = true; Title(Short(first), record, effects); }
                 }
@@ -866,10 +898,23 @@ internal sealed class CodexChat : IChatAgent
                 }
                 effects.Add(new Effect(Kind.Reply, CodexMcpFrame(pending.Request, result), pending.Tag));
                 break;
-            case "thread":
-            case "switch":
+            case "revert":
                 if (!ok)
                 {
+                    effects.Add(new Effect(Kind.Reply, Encoding.UTF8.GetBytes(JsonSerializer.Serialize(new { type = "rewound", request = pending.Request, ok = false, dryRun = false, error = why.Length > 0 ? why : "Codex did not rewind that turn." })), pending.Tag));
+                    break;
+                }
+                _toolsShown.Clear();
+                _pageBefore.Clear();
+                effects.Add(new Effect(Kind.Reply, Encoding.UTF8.GetBytes(JsonSerializer.Serialize(new { type = "rewound", request = pending.Request, ok = true, dryRun = false, canRewind = true })), pending.Tag));
+                effects.Add(Turns(null, new Pending("seed", Session: record.Title + "\n" + record.TranscriptPath)));
+                break;
+            case "thread":
+            case "switch":
+            case "fork":
+                if (!ok)
+                {
+                    if (pending.What == "fork") { effects.Add(new Effect(Kind.Reply, Encoding.UTF8.GetBytes(JsonSerializer.Serialize(new { type = "forked", request = pending.Request, ok = false, error = why.Length > 0 ? why : "Could not fork that conversation." })), pending.Tag)); break; }
                     if (pending.What == "switch") { effects.Add(new Effect(Kind.Reply, ChatSessions.RefusedFrame(pending.Request, "Could not resume that conversation" + (why.Length > 0 ? ": " + why : ".")), pending.Tag)); break; }
                     // The conversation this session was started on is gone: a new one, and a line that says so.
                     if (_resume.Length == 0) { effects.Add(Durable(new { type = "host", subtype = "stderr", text = "Codex could not start a conversation" + (why.Length > 0 ? ": " + why : ".") })); break; }
@@ -881,6 +926,8 @@ internal sealed class CodexChat : IChatAgent
                 if (!Get(result, "thread", out var thread)) break;
                 bool resumed = pending.Session.Length > 0;
                 _thread = Text(thread, "id");
+                if (pending.What == "fork")
+                    effects.Add(new Effect(Kind.Reply, Encoding.UTF8.GetBytes(JsonSerializer.Serialize(new { type = "forked", request = pending.Request, ok = true, session = _thread })), pending.Tag));
                 _turn = "";
                 _toolsShown.Clear();
                 _pageBefore.Clear();
@@ -1063,7 +1110,7 @@ internal sealed class CodexChat : IChatAgent
                 commands.Add(new { name = kv.Key, description = kv.Value, argumentHint = "" });
         return JsonSerializer.Serialize(new
         {
-            type = "catalog", agent = "Codex", models = _models, commands, reload = true, mcp = true,
+            type = "catalog", agent = "Codex", models = _models, commands, reload = true, mcp = true, fork = true, rewind = true,
             modes = new[] { new[] { Ask, "Ask before acting", "Ask" }, new[] { Full, "Full access", "Full" }, new[] { Plan, "Plan mode", "Plan" } },
         });
     }
@@ -1140,15 +1187,19 @@ internal sealed class CodexChat : IChatAgent
     /// A finished item as the lines a viewer reads: a message, or a tool call and its result.
     /// <paramref name="callShown"/> says the call was already sent when the item began.
     /// </summary>
-    internal static List<byte[]> Lines(JsonElement item, bool history, bool callShown = false)
+    internal static List<byte[]> Lines(JsonElement item, bool history, bool callShown = false, string turnId = "")
     {
         var lines = new List<byte[]>();
         string id = Text(item, "id");
         switch (Text(item, "type"))
         {
             case "userMessage":
-                lines.Add(Line(new Dictionary<string, object?> { ["type"] = "user", ["uuid"] = id, ["isReplay"] = true, ["message"] = new { role = "user", content = UserContent(item) }, ["parent_tool_use_id"] = null }, history));
+            {
+                var u = new Dictionary<string, object?> { ["type"] = "user", ["uuid"] = id, ["isReplay"] = true, ["message"] = new { role = "user", content = UserContent(item) }, ["parent_tool_use_id"] = null };
+                if (turnId.Length > 0) u["turn_id"] = turnId;
+                lines.Add(Line(u, history));
                 break;
+            }
             case "agentMessage":
                 if (Text(item, "text").Length > 0 || !history)
                     lines.Add(Assistant(id, new { type = "text", text = Text(item, "text") }, history));
@@ -1348,11 +1399,12 @@ internal sealed class CodexChat : IChatAgent
 
     static void AddTurn(JsonElement turn, string? stopAt, List<byte[]> lines)
     {
+        string turnId = Text(turn, "id");
         if (!Get(turn, "items", out var items) || items.ValueKind != JsonValueKind.Array) return;
         foreach (var item in items.EnumerateArray())
         {
             if (stopAt != null && Text(item, "id") == stopAt) return;
-            lines.AddRange(Lines(item, history: true));
+            lines.AddRange(Lines(item, history: true, false, turnId));
         }
         if (stopAt == null && Text(turn, "status") == "interrupted")
             lines.Add(JsonSerializer.SerializeToUtf8Bytes(new { type = "user", history = true, message = new { role = "user", content = "[Request interrupted by user]" }, parent_tool_use_id = (string?)null }));

@@ -79,7 +79,7 @@ internal sealed class AcpChat : IChatAgent
     string? _loading;
     int _prompts, _configuring;
     bool _prompting => _prompts > 0;
-    bool _canList, _canLoad, _canAudio, _canEmbedded, _titled;
+    bool _canList, _canLoad, _canAudio, _canEmbedded, _canFork, _titled;
     bool NativePdf => _provider == "Agy" && _canAudio && _canEmbedded;
     bool CanSteer => _provider == "Agy";
     bool CanSendNow => _session.Length > 0 && _loading == null && !_tailing && !_resuming && _configuring == 0 && _open.Count == 0 && (!_prompting || (CanSteer && !_stopping));
@@ -550,6 +550,19 @@ internal sealed class AcpChat : IChatAgent
         _tools = new Dictionary<string, Tool>(StringComparer.Ordinal);
         EndRun();
         return new() { Call("session/load", new { sessionId = session, cwd = _cwd, mcpServers = Array.Empty<object>() }, new Pending("load", request, tag, session)) };
+    }
+
+    public List<Effect> Fork(string request, string messageId, string turnId, string tag)
+    {
+        string refusal = !_canFork ? $"{NameOf(_provider)} does not advertise session forking."
+            : _session.Length == 0 || _loading != null || _resuming ? "The session is still opening."
+            : _prompting || _open.Count > 0 ? "Stop the current turn first." : "";
+        if (refusal.Length > 0)
+            return new() { new Effect(Kind.Reply, Encoding.UTF8.GetBytes(JsonSerializer.Serialize(new { type = "forked", request, ok = false, error = refusal })), tag) };
+        var args = new Dictionary<string, object> { ["sessionId"] = _session, ["cwd"] = _cwd };
+        if (messageId.Length > 0)
+            args["_meta"] = new Dictionary<string, object> { ["jetbrains.air.fork"] = new { messageId } };
+        return new() { Call("session/fork", args, new Pending("fork", request, tag, _session)) };
     }
 
     /// <summary>
@@ -1795,6 +1808,7 @@ internal sealed class AcpChat : IChatAgent
                     _canLoad = Get(can, "loadSession", out var load) && load.ValueKind == JsonValueKind.True;
                     _canList = Get(can, "sessionCapabilities", out var sessions) && Get(sessions, "list", out _);
                     _canResume = Get(can, "sessionCapabilities", out var again) && Get(again, "resume", out _);
+                    _canFork = Get(can, "sessionCapabilities", out var forkCap) && Get(forkCap, "fork", out _);
                     if (Get(can, "promptCapabilities", out var pc))
                     {
                         _canAudio = Get(pc, "audio", out var audio) && audio.ValueKind == JsonValueKind.True;
@@ -1815,6 +1829,32 @@ internal sealed class AcpChat : IChatAgent
                 record.SessionId = _session;
                 Next(record, now, effects);
                 break;
+            case "fork":
+            {
+                if (!ok)
+                {
+                    effects.Add(new Effect(Kind.Reply, Encoding.UTF8.GetBytes(JsonSerializer.Serialize(new { type = "forked", request = pending.Request, ok = false, error = why.Length > 0 ? why : "Could not fork conversation." })), pending.Tag));
+                    break;
+                }
+                string forkedId = Text(result, "sessionId");
+                if (forkedId.Length == 0)
+                {
+                    effects.Add(new Effect(Kind.Reply, Encoding.UTF8.GetBytes(JsonSerializer.Serialize(new { type = "forked", request = pending.Request, ok = false, error = "Agent did not return a forked session id." })), pending.Tag));
+                    break;
+                }
+                effects.Add(new Effect(Kind.Reply, Encoding.UTF8.GetBytes(JsonSerializer.Serialize(new { type = "forked", request = pending.Request, ok = true, session = forkedId })), pending.Tag));
+                if (_canLoad)
+                {
+                    foreach (var eff in Resume("", forkedId, "")) effects.Add(eff);
+                }
+                else
+                {
+                    _session = forkedId;
+                    Opened(result, record, effects);
+                    record.SessionId = _session;
+                }
+                break;
+            }
             case "load":
             {
                 string session = pending.Session;
@@ -2063,7 +2103,7 @@ internal sealed class AcpChat : IChatAgent
         var models = OptionOf("model")?.Choices.Select(c => (object)new { value = c.Value, resolved = c.Value, name = c.Name, description = "", efforts }).ToList() ?? new List<object>();
         var modes = OptionOf("mode")?.Choices.Select(c => new[] { c.Value, c.Name, c.Name }).ToList() ?? new List<string[]>();
         using var commands = JsonDocument.Parse(_commands);
-        _catalog = JsonSerializer.Serialize(new { type = "catalog", agent = NameOf(_provider), models, commands = commands.RootElement, modes, reload = CanReload, audio = _canAudio });
+        _catalog = JsonSerializer.Serialize(new { type = "catalog", agent = NameOf(_provider), models, commands = commands.RootElement, modes, reload = CanReload, audio = _canAudio, fork = _canFork });
         effects.Add(Frame(_catalog));
     }
 

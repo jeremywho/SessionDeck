@@ -663,4 +663,18 @@ public class ChatStreamTests : IDisposable
         var srv = frame.GetProperty("servers")[0];
         Assert.Equal(("github", "http", true, true), (srv.GetProperty("name").GetString(), srv.GetProperty("transport").GetString(), srv.GetProperty("canToggle").GetBoolean(), srv.GetProperty("canReconnect").GetBoolean()));
     }
+
+    [Fact]
+    public void Claude_rewind_files_request_and_response_parse_cleanly()
+    {
+        var line = Line(ChatStream.RewindFilesLine("sd-rewind-1", "u-12", true));
+        Assert.Equal(("control_request", "sd-rewind-1", "rewind_files", "u-12", true),
+            (line.GetProperty("type").GetString(), line.GetProperty("request_id").GetString(),
+             line.GetProperty("request").GetProperty("subtype").GetString(),
+             line.GetProperty("request").GetProperty("user_message_id").GetString(),
+             line.GetProperty("request").GetProperty("dry_run").GetBoolean()));
+
+        Assert.True(ChatStream.RewindAnswer(Line("""{"type":"control_response","response":{"subtype":"success","request_id":"sd-rewind-1","response":{"canRewind":true,"filesChanged":["a.cs"],"insertions":1,"deletions":4}}}"""), out string id, out string err, out var ans));
+        Assert.Equal(("sd-rewind-1", "", true), (id, err, ans.GetProperty("canRewind").GetBoolean()));
+    }
 }

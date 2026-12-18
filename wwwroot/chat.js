@@ -120,7 +120,7 @@
     // Without one, times come from the session's lines alone.
     constructor(now) {
       this.now = typeof now === 'function' ? now : null;
-      this.catalog = { models: [], commands: [], modes: MODES, agent: 'Claude', reload: false, audio: false, mcp: false };
+      this.catalog = { models: [], commands: [], modes: MODES, agent: 'Claude', reload: false, audio: false, mcp: false, fork: false, rewind: false };
       this.settings = { mode: '', model: '', effort: '', resume: '' };
       this.goal = null;
       this.usage = null;
@@ -273,6 +273,8 @@
         reload: frame.reload === true,
         audio: frame.audio === true,
         mcp: frame.mcp === true,
+        fork: frame.fork === true,
+        rewind: frame.rewind === true,
       };
     }
 
@@ -428,16 +430,20 @@
         return;
       }
       if (!line.history) this.busy = true;
+      const uuid = typeof line.uuid === 'string' ? line.uuid : '';
+      const turnId = typeof line.turn_id === 'string' ? line.turn_id : '';
       const i = this.pending.findIndex(p => p.text === text && (p.images || []).length === imageCount && (p.docs || []).length === docCount && (p.audios || []).length === audioCount);
       if (i >= 0) {
         const item = this.pending.splice(i, 1)[0];
         item.pending = false;
         item.confirmed = true;
+        if (uuid) item.uuid = uuid;
+        if (turnId) item.turnId = turnId;
         item.at = stampOf(line) ?? item.at;
         this.touch(item);
         return;
       }
-      this.add({ kind: 'user', text, imageCount, docCount, docs, audioCount, audios, history: !!line.history, at: stampOf(line) });
+      this.add({ kind: 'user', text, imageCount, docCount, docs, audioCount, audios, uuid, turnId, history: !!line.history, at: stampOf(line) });
     }
 
     // What a subagent does while it runs, kept under the call that started it.
@@ -936,9 +942,10 @@
   // Antigravity's CLI opens a terminal-only board for `/swarm board` (Alt+S); here the pane opens its own live board overlay.
   const SWARM_BOARD = { name: 'swarm board', description: 'Open the live swarm board (Alt+S)', hint: '[--channel <name>]', bare: true };
   // Antigravity's CLI opens a terminal-only MCP manager for `/mcp`; here the pane opens its own MCP manager overlay.
-  const MCP = { name: 'mcp', description: 'Manage Antigravity MCP servers', hint: '[list|enable|disable|add|remove]', bare: true };
-  function offeredCommands(commands, hostRevision, reload, swarmBoard = false, mcp = false) {
-    const extras = (swarmBoard ? [SWARM_BOARD] : []).concat(mcp ? [MCP] : []);
+  const MCP = { name: 'mcp', description: 'Manage MCP servers', hint: '[list|enable|disable|add|remove]', bare: true };
+  const FORK = { name: 'fork', description: 'Fork this conversation into a new branch', hint: '', bare: true };
+  function offeredCommands(commands, hostRevision, reload, swarmBoard = false, mcp = false, fork = false) {
+    const extras = (swarmBoard ? [SWARM_BOARD] : []).concat(mcp ? [MCP] : []).concat(fork ? [FORK] : []);
     if (hostRevision < 4) return extras.length ? extras.concat(commands.filter(c => !extras.some(o => o.name === c.name))) : commands;
     const own = (hostRevision >= 5 ? [RESUME, RENAME] : [RESUME]).concat(reload ? [SKILLS] : []).concat(extras);
     return own.concat(commands.filter(c => !own.some(o => o.name === c.name)));
@@ -1870,8 +1877,59 @@
 
     const ARROW = '<svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path d="M8 13V3.5M3.5 8 8 3.5 12.5 8" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>';
     const SQUARE = '<svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><rect x="4" y="4" width="8" height="8" rx="1.5" fill="currentColor"/></svg>';
-    let shots = [], nextShot = 1, preparing = false, hostTakesImages = false, pickedModel = '', drawnCatalog = null, menuItems = [], menuActive = 0, menuClosedFor = null, goalExpanded = false, goalBusy = false, goalClearArmed = false, goalClearTimer = 0, stepsExpanded = !opts.touch, stepsDismissedRev = -1, diffExpanded = false;
+    let shots = [], nextShot = 1, preparing = false, hostTakesImages = false, pickedModel = '', drawnCatalog = null, menuItems = [], menuActive = 0, menuClosedFor = null, goalExpanded = false, goalBusy = false, goalClearArmed = false, goalClearTimer = 0, stepsExpanded = !opts.touch, stepsDismissedRev = -1, diffExpanded = false, armedRewind = null, armedRewindTimer = 0;
+    const rewindWaiters = new Map();
     diffPill.addEventListener('click', () => { diffExpanded = !diffExpanded; paintMeta(); });
+
+    function clearArmedRewind() {
+      if (armedRewindTimer) { clearTimeout(armedRewindTimer); armedRewindTimer = 0; }
+      if (armedRewind) { const prev = armedRewind.item; armedRewind = null; model.touch(prev); schedule(); }
+    }
+
+    function sendFork(item) {
+      if (!ws || ws.readyState !== WebSocket.OPEN) return;
+      const request = 'f' + nextAsk++;
+      ws.send(JSON.stringify({ type: 'fork', request, messageId: item && item.uuid ? item.uuid : '', turnId: item && item.turnId ? item.turnId : '' }));
+      model.add({ kind: 'note', tone: 'plain', text: 'Forking conversation…' });
+      schedule();
+    }
+
+    function requestRewind(item, dryRun) {
+      if (!ws || ws.readyState !== WebSocket.OPEN) return;
+      const request = 'rw' + nextAsk++;
+      rewindWaiters.set(request, { item, dryRun });
+      ws.send(JSON.stringify({ type: 'rewind', request, messageId: item.uuid || '', turnId: item.turnId || '', dryRun: !!dryRun }));
+    }
+
+    function gotForked(msg) {
+      model.add(msg.ok
+        ? { kind: 'note', tone: 'plain', text: 'Forked conversation' + (msg.session ? ` (${msg.session.slice(0, 8)}…)` : '') }
+        : { kind: 'note', tone: 'error', text: String(msg.error || 'Could not fork conversation.') });
+    }
+
+    function gotRewound(msg) {
+      const waiter = rewindWaiters.get(msg.request);
+      if (waiter) rewindWaiters.delete(msg.request);
+      if (!msg.ok) {
+        clearArmedRewind();
+        model.add({ kind: 'note', tone: 'error', text: String(msg.error || 'Could not rewind.') });
+        return;
+      }
+      if (msg.dryRun && waiter) {
+        const files = Array.isArray(msg.filesChanged) ? msg.filesChanged.length : 0;
+        const label = files > 0
+          ? `Confirm rewind (${files} ${files === 1 ? 'file' : 'files'}${msg.insertions || msg.deletions ? `, +${msg.insertions || 0} -${msg.deletions || 0}` : ''})`
+          : 'Confirm rewind';
+        clearArmedRewind();
+        armedRewind = { item: waiter.item, label };
+        armedRewindTimer = setTimeout(clearArmedRewind, 8000);
+        model.touch(waiter.item);
+        return;
+      }
+      clearArmedRewind();
+      const files = Array.isArray(msg.filesChanged) ? msg.filesChanged.length : 0;
+      model.add({ kind: 'note', tone: 'plain', text: files > 0 ? `Rewound ${files} ${files === 1 ? 'file' : 'files'}` : 'Rewound conversation' });
+    }
 
     const sendLine = line => { if (ws && ws.readyState === WebSocket.OPEN) { ws.send(JSON.stringify({ type: 'input', data: line + '\n' })); return true; } return false; };
 
@@ -2453,6 +2511,25 @@
             node.appendChild(strip);
           } else if (item.audioCount) {
             node.appendChild(h('div', 'user-attached', item.audioCount === 1 ? '1 audio attached' : `${item.audioCount} audio files attached`));
+          }
+          if (!item.pending && (model.catalog.fork || (model.catalog.rewind && (item.uuid || item.turnId)))) {
+            const bar = h('div', 'msg-actions');
+            if (model.catalog.fork) {
+              const fk = h('button', 'msg-act', 'Fork');
+              fk.type = 'button';
+              fk.title = 'Fork conversation from here';
+              fk.addEventListener('click', () => sendFork(item));
+              bar.appendChild(fk);
+            }
+            if (model.catalog.rewind && (item.uuid || item.turnId)) {
+              const isArmed = armedRewind && armedRewind.item === item;
+              const rw = h('button', 'msg-act' + (isArmed ? ' armed' : ''), isArmed ? armedRewind.label : 'Rewind');
+              rw.type = 'button';
+              rw.title = isArmed ? 'Click again to rewind' : 'Rewind to this turn';
+              rw.addEventListener('click', () => requestRewind(item, !isArmed));
+              bar.appendChild(rw);
+            }
+            node.appendChild(bar);
           }
           return node;
         }
@@ -3037,6 +3114,14 @@
       if ((!text && !taken.length) || preparing || resuming) return;
       if (text) { seedRecall(); recall.push(text); }
       if (text === '/' + RESUME.name && !taken.length && hostRevision >= 4) { openPicker(); return; }
+      if (text === '/fork' && !taken.length && model.catalog.fork) {
+        setBox('');
+        keepDraft();
+        paintMenu();
+        grow();
+        sendFork(null);
+        return;
+      }
       const naming = taken.length || hostRevision < 5 ? null : renameAsked(text);
       if (naming !== null) { rename(naming); return; }
       // Only where the host can do it: anywhere else the words go to the agent, which may have a /skills of its own.
@@ -3489,7 +3574,7 @@
       if (choosing) { paintPicker(); return; }
       menu.classList.remove('resume');
       const query = commandQuery(input.value);
-      menuItems = query === null || menuClosedFor === input.value ? [] : matchCommands(offeredCommands(model.catalog.commands, hostRevision, model.catalog.reload, canSwarmBoard(), canMcp()), query);
+      menuItems = query === null || menuClosedFor === input.value ? [] : matchCommands(offeredCommands(model.catalog.commands, hostRevision, model.catalog.reload, canSwarmBoard(), canMcp(), model.catalog.fork), query);
       if (menuClosedFor !== null && menuClosedFor !== input.value) menuClosedFor = null;
       if (menuActive >= menuItems.length) menuActive = 0;
       menu.hidden = menuItems.length === 0;
@@ -5033,6 +5118,8 @@
           else if (msg.type === 'renamed') gotRenamed(msg);
           else if (msg.type === 'commands') gotCommands(msg);
           else if (msg.type === 'mcp') { gotMcp(msg); return; }
+          else if (msg.type === 'forked') gotForked(msg);
+          else if (msg.type === 'rewound') gotRewound(msg);
           else if (msg.type === 'catalog') {
             model.setCatalog(msg);
             picker.accept = model.catalog.audio

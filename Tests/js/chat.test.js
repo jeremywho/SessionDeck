@@ -2132,3 +2132,16 @@ test('ChatModel and Wire handle Claude MCP elicitation requests and live MCP cat
   assert.equal(tool.request.open, false);
   assert.equal(tool.request.decision, 'allow');
 });
+
+test('ChatModel preserves user uuid and turnId and offeredCommands exposes /fork when enabled', () => {
+  const m = new ChatModel();
+  m.setCatalog({ agent: 'Codex', models: [], commands: [], modes: [], fork: true, rewind: true });
+  assert.equal(m.catalog.fork, true);
+  assert.equal(m.catalog.rewind, true);
+  m.sent('first turn');
+  m.durable({ type: 'user', uuid: 'u-1', turn_id: 't-1', isReplay: true, message: { role: 'user', content: 'first turn' } });
+  assert.equal(m.items[0].uuid, 'u-1');
+  assert.equal(m.items[0].turnId, 't-1');
+  const cmds = offeredCommands([], 10, false, false, false, true);
+  assert.ok(cmds.some(c => c.name === 'fork'));
+});

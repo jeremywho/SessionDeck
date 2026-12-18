@@ -3050,4 +3050,29 @@ public class AcpChatTests
         Assert.Equal(("document", "q4 report.pdf", "application/pdf", ""), (Str(shown[1], "type"), Str(shown[1], "title"), Str(shown[1].GetProperty("source"), "media_type"), Str(shown[1].GetProperty("source"), "data")));
         Assert.Equal(("audio", "audio/wav", ""), (Str(shown[2], "type"), Str(shown[2].GetProperty("source"), "media_type"), Str(shown[2].GetProperty("source"), "data")));
     }
+
+    [Fact]
+    public void Antigravity_session_fork_sends_jetbrains_air_message_id_and_loads_the_forked_branch()
+    {
+        const string agyForkInit = """{"protocolVersion":1,"agentCapabilities":{"loadSession":true,"sessionCapabilities":{"resume":{},"list":{},"fork":{}}},"agentInfo":{"name":"Antigravity ACP Server","version":"1.6.0"}}""";
+        var chat = new AcpChat("Agy", Cwd, "", "", "", "");
+        var record = new HostRecord();
+        var hello = Sent(chat.Start()).Single();
+        var create = Sent(chat.FromCli(J(Response(Id(hello), agyForkInit)), record, T0)).Single();
+        var opened = chat.FromCli(J(Response(Id(create), AgyNew)), record, T0);
+        Assert.True(Frames(opened).Single(f => Type(f) == "catalog").GetProperty("fork").GetBoolean());
+
+        var forkReq = Sent(chat.Fork("f1", "msg-42", "", "v1")).Single();
+        Assert.Equal("session/fork", Method(forkReq));
+        var fp = Params(forkReq);
+        Assert.Equal("msg-42", fp.GetProperty("_meta").GetProperty("jetbrains.air.fork").GetProperty("messageId").GetString());
+
+        var forked = chat.FromCli(J(Response(Id(forkReq), """{"sessionId":"00000000-0000-0000-0000-000000000099"}""")), record, T0);
+        var reply = forked.Single(e => e.Kind == ChatEffectKind.Reply);
+        var rf = J(Encoding.UTF8.GetString(reply.Data));
+        Assert.Equal(("v1", "forked", "f1", true, "00000000-0000-0000-0000-000000000099"),
+            (reply.Tag, Type(rf), Str(rf, "request"), rf.GetProperty("ok").GetBoolean(), Str(rf, "session")));
+        Assert.Equal("session/load", Method(Sent(forked).Single()));
+        Assert.Equal("00000000-0000-0000-0000-000000000099", Params(Sent(forked).Single()).GetProperty("sessionId").GetString());
+    }
 }

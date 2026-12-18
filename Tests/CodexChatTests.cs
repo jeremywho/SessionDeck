@@ -809,4 +809,35 @@ public class CodexChatTests
         Assert.Equal(99, cliRes.GetProperty("id").GetInt32());
         Assert.Equal(("accept", "prod"), (cliRes.GetProperty("result").GetProperty("action").GetString(), cliRes.GetProperty("result").GetProperty("content").GetProperty("env").GetString()));
     }
+
+    [Fact]
+    public void Codex_fork_and_rewind_branch_and_revert_threads_with_turn_ids_on_user_messages()
+    {
+        var (chat, record) = Open();
+
+        // User message carries turn_id from item/completed
+        var uItem = chat.FromCli(J(Note("item/completed", """{"threadId":"THREAD","turnId":"turn-7","item":{"type":"userMessage","id":"u7","content":[{"type":"text","text":"hello"}]}}""".Replace("THREAD", Thread))), record, T0);
+        Assert.Equal("turn-7", Kept(uItem).Single().GetProperty("turn_id").GetString());
+
+        // Fork sends thread/fork with lastTurnId and switches to forked thread
+        var forkReq = Sent(chat.Fork("f1", "u7", "turn-7", "v1")).Single();
+        Assert.Equal("thread/fork", Method(forkReq));
+        Assert.Equal((Thread, "turn-7", true), (forkReq.GetProperty("params").GetProperty("threadId").GetString(), forkReq.GetProperty("params").GetProperty("lastTurnId").GetString(), forkReq.GetProperty("params").GetProperty("excludeTurns").GetBoolean()));
+        var forked = chat.FromCli(J(Response(Id(forkReq), ThreadResult.Replace("THREAD", Other))), record, T0);
+        var fReply = J(Encoding.UTF8.GetString(forked.Single(e => e.Kind == ChatEffectKind.Reply).Data));
+        Assert.Equal(("forked", "f1", true, Other), (Type(fReply), fReply.GetProperty("request").GetString(), fReply.GetProperty("ok").GetBoolean(), fReply.GetProperty("session").GetString()));
+        Assert.Equal(Other, chat.Thread);
+        // Complete the post-fork seed so the session is idle again
+        var seedReq = Sent(forked).Single(m => Method(m) == "thread/turns/list");
+        chat.FromCli(J(Response(Id(seedReq), Page(null))), record, T0);
+
+        // Dry-run rewind replies immediately; real rewind sends thread/revert with beforeTurnId and reseeds
+        var dry = chat.Rewind("rw1", "u7", "turn-7", true, "v1").Single();
+        Assert.True(J(Encoding.UTF8.GetString(dry.Data)).GetProperty("dryRun").GetBoolean());
+        var revReq = Sent(chat.Rewind("rw2", "u7", "turn-7", false, "v1")).Single();
+        Assert.Equal(("thread/revert", Other, "turn-7"), (Method(revReq), revReq.GetProperty("params").GetProperty("threadId").GetString(), revReq.GetProperty("params").GetProperty("beforeTurnId").GetString()));
+        var reverted = chat.FromCli(J(Response(Id(revReq), "{}")), record, T0);
+        Assert.Contains(Sent(reverted), m => Method(m) == "thread/turns/list");
+        Assert.True(J(Encoding.UTF8.GetString(reverted.Single(e => e.Kind == ChatEffectKind.Reply).Data)).GetProperty("ok").GetBoolean());
+    }
 }

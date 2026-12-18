@@ -804,6 +804,7 @@ internal static class HostProgram
             if (ChatStream.RenameAnswer(root, out string renameId, out string renameError)) { Renamed(renameId, renameError); return; }
             if (ChatStream.ReloadAnswer(root, out string reloadId, out string reloadError, out var reloadAnswer)) { Reloaded(reloadId, reloadError, reloadAnswer); return; }
             if (ChatStream.McpAnswer(root, out string mcpId, out string mcpError, out var mcpAnswer)) { McpAnswered(mcpId, mcpError, mcpAnswer); return; }
+            if (ChatStream.RewindAnswer(root, out string rewindId, out string rewindError, out var rewindAnswer)) { Rewound(rewindId, rewindError, rewindAnswer); return; }
             lock (_record)
             {
                 string title = _record.Title;
@@ -1074,6 +1075,25 @@ internal static class HostProgram
                     else ClaudeMcp(client, request, root);
                     break;
                 }
+                case "fork":
+                {
+                    if (_pipe == null) return;
+                    string request = Text(root, "request"), messageId = Text(root, "messageId"), turnId = Text(root, "turnId");
+                    if (_exited) client.Out.Writer.TryWrite((true, Encoding.UTF8.GetBytes(JsonSerializer.Serialize(new { type = "forked", request, ok = false, error = "The session has ended." }))));
+                    else if (_agent != null) Agent(c => c.Fork(request, messageId, turnId, client.Tag));
+                    else client.Out.Writer.TryWrite((true, Encoding.UTF8.GetBytes(JsonSerializer.Serialize(new { type = "forked", request, ok = false, error = "Claude chats do not support in-session forking yet." }))));
+                    break;
+                }
+                case "rewind":
+                {
+                    if (_pipe == null) return;
+                    string request = Text(root, "request"), messageId = Text(root, "messageId"), turnId = Text(root, "turnId");
+                    bool dryRun = root.TryGetProperty("dryRun", out var dr) && dr.ValueKind == JsonValueKind.True;
+                    if (_exited) client.Out.Writer.TryWrite((true, Encoding.UTF8.GetBytes(JsonSerializer.Serialize(new { type = "rewound", request, ok = false, dryRun, error = "The session has ended." }))));
+                    else if (_agent != null) Agent(c => c.Rewind(request, messageId, turnId, dryRun, client.Tag));
+                    else ClaudeRewind(client, request, messageId, dryRun);
+                    break;
+                }
                 case "input":
                     if (_exited) return;
                     if (_pipe != null)
@@ -1205,6 +1225,8 @@ internal static class HostProgram
     static int _reloadCount;
     static readonly Dictionary<string, (Client Client, string Request, bool FollowWithStatus)> McpCalls = new(StringComparer.Ordinal);
     static int _mcpCount;
+    static readonly Dictionary<string, (Client Client, string Request, bool DryRun)> Rewinds = new(StringComparer.Ordinal);
+    static int _rewindCount;
 
     /// <summary>
     /// <c>{"type":"rename","request":"…","name":"…"}</c>: name the session, answered to the asking
@@ -1321,6 +1343,55 @@ internal static class HostProgram
             return;
         }
         asked.Client.Out.Writer.TryWrite((true, ChatStream.ClaudeMcpFrame(asked.Request, answer)));
+    }
+
+    static void ClaudeRewind(Client client, string request, string messageId, bool dryRun)
+    {
+        if (messageId.Length == 0)
+        {
+            client.Out.Writer.TryWrite((true, Encoding.UTF8.GetBytes(JsonSerializer.Serialize(new { type = "rewound", request, ok = false, dryRun, error = "No message id to rewind to." }))));
+            return;
+        }
+        string status;
+        lock (_record) status = _record.AgentStatus;
+        if (status is "busy" or "waiting")
+        {
+            client.Out.Writer.TryWrite((true, Encoding.UTF8.GetBytes(JsonSerializer.Serialize(new { type = "rewound", request, ok = false, dryRun, error = "Stop the current turn before rewinding files." }))));
+            return;
+        }
+        string id;
+        lock (Rewinds) { id = ChatStream.RewindPrefix + ++_rewindCount; Rewinds[id] = (client, request, dryRun); }
+        WriteChatInput(ChatStream.RewindFilesLine(id, messageId, dryRun));
+    }
+
+    static void Rewound(string id, string error, JsonElement answer)
+    {
+        (Client Client, string Request, bool DryRun) asked;
+        lock (Rewinds) if (!Rewinds.Remove(id, out asked)) return;
+        if (error.Length > 0)
+        {
+            asked.Client.Out.Writer.TryWrite((true, Encoding.UTF8.GetBytes(JsonSerializer.Serialize(new { type = "rewound", request = asked.Request, ok = false, dryRun = asked.DryRun, error }))));
+            return;
+        }
+        bool canRewind = answer.ValueKind == JsonValueKind.Object && answer.TryGetProperty("canRewind", out var cr) && cr.ValueKind == JsonValueKind.True;
+        string err = answer.ValueKind == JsonValueKind.Object ? Text(answer, "error") : "";
+        var files = new List<string>();
+        if (answer.ValueKind == JsonValueKind.Object && answer.TryGetProperty("filesChanged", out var fc) && fc.ValueKind == JsonValueKind.Array)
+            foreach (var f in fc.EnumerateArray()) if (f.ValueKind == JsonValueKind.String && f.GetString() is { Length: > 0 } s) files.Add(s);
+        int ins = answer.ValueKind == JsonValueKind.Object && answer.TryGetProperty("insertions", out var iv) && iv.TryGetInt32(out int i) ? i : 0;
+        int del = answer.ValueKind == JsonValueKind.Object && answer.TryGetProperty("deletions", out var dv) && dv.TryGetInt32(out int d) ? d : 0;
+        asked.Client.Out.Writer.TryWrite((true, Encoding.UTF8.GetBytes(JsonSerializer.Serialize(new
+        {
+            type = "rewound",
+            request = asked.Request,
+            ok = canRewind && err.Length == 0,
+            dryRun = asked.DryRun,
+            canRewind,
+            filesChanged = files,
+            insertions = ins,
+            deletions = del,
+            error = err.Length > 0 ? err : (canRewind ? "" : "No file changes to rewind to this turn."),
+        }))));
     }
 
     /// <summary>
