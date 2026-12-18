@@ -44,7 +44,7 @@ internal sealed class AcpChat : IChatAgent
 
     sealed class Tool
     {
-        public string Id = "", Title = "", Kind = "", Name = "", Status = "";
+        public string Id = "", Title = "", Kind = "", Name = "", Status = "", LastProgress = "", LastStreamed = "";
         public JsonElement Input, Content, Output;
         public bool Shown, Done;
         /// <summary>When it was first shown, for one made by this process.</summary>
@@ -913,6 +913,7 @@ internal sealed class AcpChat : IChatAgent
 
     /// <summary>Antigravity's call that starts a subagent.</summary>
     const string Spawn = "invoke_subagent";
+    const string Workflow = "run_workflow";
     /// <summary>What a subagent with no role of its own is called.</summary>
     const string NoRole = "Subagent";
     const string Killed = "SUBAGENT_STATE_KILLED";
@@ -933,12 +934,15 @@ internal sealed class AcpChat : IChatAgent
         public bool Over;
         /// <summary>Viewers have been told it is at work, and not yet that it stopped.</summary>
         public bool Told;
+        public bool FromWorkflow;
         public DateTime HeardAt;
         public readonly Queue<string> Open = new();
     }
 
     /// <summary>The calls of this process that started a subagent not yet seen on disk, oldest first.</summary>
     readonly List<(string Call, DateTime At)> _spawns = new();
+    /// <summary>Active <c>run_workflow</c> calls that can fan out to multiple child subagents on disk.</summary>
+    readonly List<string> _workflows = new();
     /// <summary>Subagents seen on disk with no call yet to put them under, and what they have done meanwhile.</summary>
     readonly List<(AgySubagent Subagent, List<AgyStep> Steps, DateTime At)> _unclaimed = new();
     /// <summary>Subagents no call asked for in time: not this conversation's to show, whatever is called for later.</summary>
@@ -967,6 +971,7 @@ internal sealed class AcpChat : IChatAgent
     {
         _helpers.Clear();
         _spawns.Clear();
+        _workflows.Clear();
         _unclaimed.Clear();
         _strangers.Clear();
         _posted = long.MinValue;
@@ -1034,13 +1039,35 @@ internal sealed class AcpChat : IChatAgent
                 continue;
             }
             int call = _spawns.FindIndex(s => _tools.TryGetValue(s.Call, out var tool) && tool.Shown && (RoleOf(tool).Length == 0 || subagent.Role.Length == 0 || RoleOf(tool) == subagent.Role));
-            if (call < 0) continue;
-            var helper = new Helper { Id = subagent.Id, Call = _spawns[call].Call, Tag = "sub-" + subagent.Id[..8], Role = subagent.Role.Length > 0 ? subagent.Role : NoRole, HeardAt = now };
-            _spawns.RemoveAt(call);
+            string parentCall;
+            bool fromWorkflow = false;
+            if (call >= 0)
+            {
+                parentCall = _spawns[call].Call;
+                _spawns.RemoveAt(call);
+            }
+            else if (ActiveWorkflow() is { Length: > 0 } wfCall)
+            {
+                parentCall = wfCall;
+                fromWorkflow = true;
+            }
+            else continue;
+            var helper = new Helper { Id = subagent.Id, Call = parentCall, Tag = "sub-" + subagent.Id[..8], Role = subagent.Role.Length > 0 ? subagent.Role : NoRole, FromWorkflow = fromWorkflow, HeardAt = now };
             _unclaimed.RemoveAt(i--);
             _helpers[subagent.Id] = helper;
             foreach (var line in Walked(helper, steps, subagent.State, now, history: false)) effects.Add(new Effect(Kind.Durable, line));
         }
+    }
+
+    string ActiveWorkflow()
+    {
+        for (int i = _workflows.Count - 1; i >= 0; i--)
+        {
+            string id = _workflows[i];
+            if (_tools.TryGetValue(id, out var t) && t.Shown && !t.Done) return id;
+            _workflows.RemoveAt(i);
+        }
+        return "";
     }
 
     static string RoleOf(Tool tool) =>
@@ -1073,7 +1100,8 @@ internal sealed class AcpChat : IChatAgent
                     var input = Input(tool);
                     helper.Open.Enqueue(tool.Id);
                     helper.Uses++;
-                    helper.Last = (NameOfTool(tool) + " " + Brief(input)).Trim();
+                    string stepBrief = (NameOfTool(tool) + " " + Brief(input)).Trim();
+                    helper.Last = helper.FromWorkflow ? $"{helper.Role}: {stepBrief}" : stepBrief;
                     lines.Add(At(Assistant(tool.Id, new { type = "tool_use", id = tool.Id, name = NameOfTool(tool), input }, history, helper.Call)));
                     moved = true;
                 }
@@ -1362,12 +1390,16 @@ internal sealed class AcpChat : IChatAgent
             tool.Spawned = true;
             _spawns.Add((tool.Id, now));
         }
+        if (!replay && tool.Name == Workflow && !_workflows.Contains(tool.Id))
+            _workflows.Add(tool.Id);
         bool ended = tool.Status is "completed" or "failed";
         // OpenCode announces a call before it knows what the call is ("shell", no command yet): it is shown once it runs.
         if (!tool.Shown && (ended || tool.Status == "in_progress")) Show(tool, replay, record, effects);
+        if (!replay && tool.Shown && !ended) EmitLiveToolProgress(tool, effects);
         // A call that failed started nothing: the next subagent to show up is not its.
         if (ended && tool.Spawned && Failed(tool)) _spawns.RemoveAll(s => s.Call == tool.Id);
-        if (!replay && tool.Spawned && _unclaimed.Count > 0) Claim(now, effects);
+        if (ended && tool.Name == Workflow) _workflows.Remove(tool.Id);
+        if (!replay && (tool.Spawned || tool.Name == Workflow) && _unclaimed.Count > 0) Claim(now, effects);
         if (!ended || tool.Done) return;
         tool.Done = true;
         // With no work going on, a command or timer that was being waited on and is over changes what the session is.
@@ -1399,13 +1431,47 @@ internal sealed class AcpChat : IChatAgent
     void Show(Tool tool, bool replay, HostRecord record, List<Effect> effects)
     {
         tool.Shown = true;
+        tool.LastProgress = tool.Title;
         if (!replay) tool.At = record.StatusAt is { } since && _heardAt < since ? since : _heardAt;
         if (!replay) record.LastTool = NameOfTool(tool);
         Keep(Assistant(tool.Id, new { type = "tool_use", id = tool.Id, name = NameOfTool(tool), input = Input(tool) }, replay), replay, effects);
     }
 
+    static void EmitLiveToolProgress(Tool tool, List<Effect> effects)
+    {
+        if (tool.Title.Length > 0 && tool.Title != tool.LastProgress)
+        {
+            tool.LastProgress = tool.Title;
+            effects.Add(Live(new { type = "system", subtype = "tool_progress", tool_use_id = tool.Id, message = tool.Title }));
+        }
+        string text = ContentText(tool.Content);
+        if (text.Length > 0 && text != tool.LastStreamed)
+        {
+            string delta = tool.LastStreamed.Length > 0 && text.StartsWith(tool.LastStreamed, StringComparison.Ordinal)
+                ? text[tool.LastStreamed.Length..]
+                : text;
+            tool.LastStreamed = text;
+            if (delta.Length > 0)
+                effects.Add(Live(new { type = "system", subtype = "tool_output_delta", tool_use_id = tool.Id, delta }));
+        }
+    }
+
+    static string ContentText(JsonElement content)
+    {
+        if (content.ValueKind != JsonValueKind.Array) return "";
+        var parts = new List<string>();
+        foreach (var part in content.EnumerateArray())
+        {
+            if (Text(part, "type") == "content" && Get(part, "content", out var inner) && Text(inner, "type") == "text" && Text(inner, "text") is { Length: > 0 } t)
+                parts.Add(t);
+            else if (Text(part, "type") == "text" && Text(part, "text") is { Length: > 0 } t2)
+                parts.Add(t2);
+        }
+        return string.Join("\n", parts);
+    }
+
     /// <summary>The agent's own name for a call is its implementation's ("run_command", "shell"); the protocol's kind says what it is to a reader.</summary>
-    static string NameOfTool(Tool tool) => tool.Name == Spawn ? "Agent" : tool.Name == AskTool ? "AskUserQuestion" : tool.Kind switch
+    static string NameOfTool(Tool tool) => tool.Name == Spawn ? "Agent" : tool.Name == Workflow ? "Workflow" : tool.Name == AskTool ? "AskUserQuestion" : tool.Kind switch
     {
         "execute" => "Shell",
         "edit" => "Edit",
@@ -1438,6 +1504,12 @@ internal sealed class AcpChat : IChatAgent
 
         // A subagent's call reads as Claude's does: who it is, and what it was asked.
         if (tool.Name == Spawn) return new() { ["description"] = Raw("Role") is { Length: > 0 } role ? role : NoRole, ["prompt"] = Raw("Prompt"), ["subagent_type"] = Raw("TypeName") };
+        if (tool.Name == Workflow)
+        {
+            var wf = new Dictionary<string, object?> { ["description"] = Raw("Description") is { Length: > 0 } desc ? desc : tool.Title };
+            if (Raw("ScriptPath") is { Length: > 0 } sp) wf["file_path"] = sp;
+            return wf;
+        }
         if (tool.Name == AskTool && AskInput(tool.Input) is { } asked) return asked;
         string command = Raw("command", "CommandLine", "cmd"), path = Raw("path", "file_path", "filePath", "AbsolutePath", "TargetFile", "file");
         if (command.Length > 0)

@@ -3075,4 +3075,31 @@ public class AcpChatTests
         Assert.Equal("session/load", Method(Sent(forked).Single()));
         Assert.Equal("00000000-0000-0000-0000-000000000099", Params(Sent(forked).Single()).GetProperty("sessionId").GetString());
     }
+
+    [Fact]
+    public void Antigravity_run_workflow_streams_live_progress_and_attaches_child_subagents_under_the_workflow_call()
+    {
+        var (chat, record, _) = OpenWith("Agy");
+
+        // Start run_workflow call
+        var started = chat.FromCli(J(Update(AgyId, """{"sessionUpdate":"tool_call","toolCallId":"wf-1","name":"run_workflow","title":"Running workflow","status":"in_progress","rawInput":{"Description":"Audit all 4 modules","ScriptPath":"C:\\work\\audit.py"}}""")), record, T0);
+        var call = Block(Kept(started).Single());
+        Assert.Equal(("Workflow", "Audit all 4 modules"), (Str(call, "name"), Str(call.GetProperty("input"), "description")));
+
+        // Live progress update (phase title + log content)
+        var prog = chat.FromCli(J(Update(AgyId, """{"sessionUpdate":"tool_call_update","toolCallId":"wf-1","title":"Phase 2: Reviewing diffs","status":"in_progress","content":[{"type":"content","content":{"type":"text","text":"[phase 2] 2/4 done\n"}}]}""")), record, T0.AddSeconds(1));
+        var live = Passed(prog);
+        Assert.Contains(live, l => Str(l, "subtype") == "tool_progress" && Str(l, "tool_use_id") == "wf-1" && Str(l, "message") == "Phase 2: Reviewing diffs");
+        Assert.Contains(live, l => Str(l, "subtype") == "tool_output_delta" && Str(l, "tool_use_id") == "wf-1" && Str(l, "delta").Contains("[phase 2]"));
+
+        // Two parallel child subagents spawned by run_workflow attach under wf-1
+        var news = News(AgyId,
+            (Sub1, "Reviewer A", Alive, StepsOf(AgyDiskTests.Calling(1, "2026-03-04T10:00:02Z", "view_file", ("AbsolutePath", "\"C:\\\\work\\\\a.cs\"")))),
+            (Sub2, "Reviewer B", Alive, StepsOf(AgyDiskTests.Calling(1, "2026-03-04T10:00:03Z", "view_file", ("AbsolutePath", "\"C:\\\\work\\\\b.cs\"")))));
+        var attached = chat.Outside(news, record, T0.AddSeconds(2));
+        var lines = Kept(attached);
+        Assert.Equal(2, lines.Count(l => Type(l) == "assistant" && Parent(l) == "wf-1"));
+        Assert.Contains(lines, l => Type(l) == "system" && Str(l, "subtype") == "task_progress" && Str(l, "tool_use_id") == "wf-1" && Str(l, "description").StartsWith("Reviewer A:"));
+        Assert.Contains(lines, l => Type(l) == "system" && Str(l, "subtype") == "task_progress" && Str(l, "tool_use_id") == "wf-1" && Str(l, "description").StartsWith("Reviewer B:"));
+    }
 }
