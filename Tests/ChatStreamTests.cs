@@ -605,4 +605,36 @@ public class ChatStreamTests : IDisposable
         chat.Apply(Line(TurnOver), record, T0.AddSeconds(4));
         Assert.Equal("idle", record.AgentStatus);
     }
+
+    [Fact]
+    public void Reload_plugins_and_commands_changed_refresh_claude_catalog_preserving_models()
+    {
+        var chat = new ChatStream();
+        var record = new HostRecord();
+        chat.Apply(Line("""{"type":"control_response","response":{"subtype":"success","request_id":"sd-initialize","response":{"current_permission_mode":"default","models":[{"value":"opus","resolvedModel":"claude-opus-4-6","displayName":"Opus","description":"Deep","supportedEffortLevels":["high"]}],"commands":[{"name":"compact","description":"Compact","argumentHint":""}]}}}"""), record, T0);
+        var initial = Line(chat.CatalogFrame());
+        Assert.True(initial.GetProperty("reload").GetBoolean());
+        Assert.Equal(new[] { "compact" }, initial.GetProperty("commands").EnumerateArray().Select(c => c.GetProperty("name").GetString()));
+
+        // commands_changed push is non-durable, updates commands, and preserves models
+        var pushed = Line("""{"type":"system","subtype":"commands_changed","commands":[{"name":"compact","description":"Compact","argumentHint":""},{"name":"ship","description":"Ship release","argumentHint":"<ver>"}]}""");
+        Assert.False(chat.Durable(pushed));
+        var change = chat.Apply(pushed, record, T0.AddSeconds(1));
+        Assert.True(change.Catalog);
+        var after = Line(chat.CatalogFrame());
+        Assert.Equal(new[] { "opus" }, after.GetProperty("models").EnumerateArray().Select(m => m.GetProperty("value").GetString()));
+        Assert.Equal(new[] { "compact", "ship" }, after.GetProperty("commands").EnumerateArray().Select(c => c.GetProperty("name").GetString()));
+
+        // ReloadPluginsLine and ReloadAnswer parse both success and error responses
+        var req = Line(ChatStream.ReloadPluginsLine("sd-reload-1"));
+        Assert.Equal(("control_request", "sd-reload-1", "reload_plugins"),
+            (req.GetProperty("type").GetString(), req.GetProperty("request_id").GetString(), req.GetProperty("request").GetProperty("subtype").GetString()));
+        Assert.True(ChatStream.ReloadAnswer(Line("""{"type":"control_response","response":{"subtype":"success","request_id":"sd-reload-1","response":{"commands":[{"name":"ship","description":"Updated","argumentHint":""}]}}}"""), out string id, out string err, out var ans));
+        Assert.Equal(("sd-reload-1", ""), (id, err));
+        Assert.True(chat.UpdateCommands(ans.GetProperty("commands")));
+        Assert.Equal("Updated", chat.CommandDescriptions()["ship"]);
+
+        Assert.True(ChatStream.ReloadAnswer(Line("""{"type":"control_response","response":{"subtype":"error","request_id":"sd-reload-2","error":"busy"}}"""), out string id2, out string err2, out _));
+        Assert.Equal(("sd-reload-2", "busy"), (id2, err2));
+    }
 }

@@ -802,6 +802,7 @@ internal static class HostProgram
             // cannot come up says only why, and that is told once it has ended.
             else if (unproven) return;
             if (ChatStream.RenameAnswer(root, out string renameId, out string renameError)) { Renamed(renameId, renameError); return; }
+            if (ChatStream.ReloadAnswer(root, out string reloadId, out string reloadError, out var reloadAnswer)) { Reloaded(reloadId, reloadError, reloadAnswer); return; }
             lock (_record)
             {
                 string title = _record.Title;
@@ -1056,7 +1057,7 @@ internal static class HostProgram
                     string request = Text(root, "request");
                     if (_exited) client.Out.Writer.TryWrite((true, ChatSessions.NoCommandsFrame(request, "The session has ended.")));
                     else if (_agent != null) Agent(c => c.Commands(request, client.Tag));
-                    else client.Out.Writer.TryWrite((true, ChatSessions.NoCommandsFrame(request, "Claude cannot reload its skills in a chat.")));
+                    else ReloadCommands(client, request);
                     break;
                 }
                 case "input":
@@ -1186,6 +1187,8 @@ internal static class HostProgram
     /// <summary>The renames asked of the Claude CLI and not yet answered: its request id to the viewer that asked.</summary>
     static readonly Dictionary<string, (Client Client, string Request)> Renames = new(StringComparer.Ordinal);
     static int _renameCount;
+    static readonly Dictionary<string, (Client Client, string Request, Dictionary<string, string> Before)> Reloads = new(StringComparer.Ordinal);
+    static int _reloadCount;
 
     /// <summary>
     /// <c>{"type":"rename","request":"…","name":"…"}</c>: name the session, answered to the asking
@@ -1216,6 +1219,39 @@ internal static class HostProgram
         string title;
         lock (_record) title = _record.Title;
         asked.Client.Out.Writer.TryWrite((true, error.Length > 0 ? ChatSessions.NotRenamedFrame(asked.Request, error) : ChatSessions.RenamedFrame(asked.Request, title)));
+    }
+
+    static void ReloadCommands(Client client, string request)
+    {
+        Dictionary<string, string> before;
+        lock (_record) before = _chat.CommandDescriptions();
+        string id;
+        lock (Reloads) { id = ChatStream.ReloadPrefix + ++_reloadCount; Reloads[id] = (client, request, before); }
+        WriteChatInput(ChatStream.ReloadPluginsLine(id));
+    }
+
+    static void Reloaded(string id, string error, JsonElement answer)
+    {
+        (Client Client, string Request, Dictionary<string, string> Before) asked;
+        lock (Reloads) if (!Reloads.Remove(id, out asked)) return;
+        if (error.Length > 0)
+        {
+            asked.Client.Out.Writer.TryWrite((true, ChatSessions.NoCommandsFrame(asked.Request, error)));
+            return;
+        }
+        string? catalog = null;
+        Dictionary<string, string> after;
+        lock (_record)
+        {
+            if (answer.ValueKind == JsonValueKind.Object && answer.TryGetProperty("commands", out var cmds) && cmds.ValueKind == JsonValueKind.Array && _chat.UpdateCommands(cmds))
+                catalog = _chat.CatalogFrame();
+            after = _chat.CommandDescriptions();
+        }
+        if (catalog != null) Broadcast(true, Encoding.UTF8.GetBytes(catalog));
+        asked.Client.Out.Writer.TryWrite((true, ChatSessions.CommandsFrame(asked.Request, after.Count,
+            after.Keys.Where(k => !asked.Before.ContainsKey(k)).OrderBy(k => k, StringComparer.Ordinal),
+            asked.Before.Keys.Where(k => !after.ContainsKey(k)).OrderBy(k => k, StringComparer.Ordinal),
+            after.Where(kv => asked.Before.TryGetValue(kv.Key, out var prev) && prev != kv.Value).Select(kv => kv.Key).OrderBy(k => k, StringComparer.Ordinal))));
     }
 
     /// <summary>

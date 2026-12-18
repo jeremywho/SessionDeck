@@ -47,6 +47,26 @@ internal sealed class ChatStream
     /// <summary>The host's requests to name the session carry this prefix: each is answered to the viewer that asked.</summary>
     public const string RenamePrefix = "sd-rename-";
 
+    /// <summary>The host's requests to reload skills and plugins carry this prefix: each is answered to the viewer that asked.</summary>
+    public const string ReloadPrefix = "sd-reload-";
+
+    public static string ReloadPluginsLine(string id) =>
+        JsonSerializer.Serialize(new { type = "control_request", request_id = id, request = new { subtype = "reload_plugins" } });
+
+    public static bool ReloadAnswer(JsonElement line, out string id, out string error, out JsonElement answer)
+    {
+        id = error = "";
+        answer = default;
+        if (Text(line, "type") != "control_response" || !line.TryGetProperty("response", out var response)) return false;
+        id = Text(response, "request_id");
+        if (!id.StartsWith(ReloadPrefix, StringComparison.Ordinal)) return false;
+        if (Text(response, "subtype") != "success")
+            error = Text(response, "error") is { Length: > 0 } why ? why : "The skills were not reloaded.";
+        else
+            response.TryGetProperty("response", out answer);
+        return true;
+    }
+
     /// <summary>
     /// The CLI's own request for naming a session from the application it runs in (measured, 2.1.x:
     /// it says <c>system session_title_changed</c> and then answers; it keeps no more than 200
@@ -76,6 +96,9 @@ internal sealed class ChatStream
     int _agentsRunning;
     /// <summary>The kinds of background task that are an agent at work (measured, 2.1.325); a shell, a monitor or a memory job is not.</summary>
     static readonly HashSet<string> AgentTasks = new(StringComparer.Ordinal) { "local_agent", "remote_agent", "in_process_teammate", "local_workflow" };
+    readonly List<(string Value, string Resolved, string Name, string Description, List<string> Efforts)> _models = new();
+    readonly List<(string Name, string Description, string Hint)> _commands = new();
+    bool _introduced;
     string _catalog = "";
     string _mode = "", _model = "", _effort = "";
     string _modeOutsidePlan = "";
@@ -101,7 +124,7 @@ internal sealed class ChatStream
             case "keep_alive":
                 return false;
             case "system":
-                return Text(line, "subtype") is not ("init" or "status" or "thinking_tokens" or "hook_started" or "hook_progress" or "hook_response" or "session_title_changed");
+                return Text(line, "subtype") is not ("init" or "status" or "thinking_tokens" or "hook_started" or "hook_progress" or "hook_response" or "session_title_changed" or "commands_changed");
             case "control_response":
                 return line.TryGetProperty("response", out var response) && _openRequests.Contains(Text(response, "request_id"));
             default:
@@ -125,6 +148,8 @@ internal sealed class ChatStream
                     Status(record, "busy", now);
                 }
                 else if (Text(line, "subtype") == "session_title_changed" && Text(line, "title") is { Length: > 0 } named) record.Title = named;
+                else if (Text(line, "subtype") == "commands_changed" && line.TryGetProperty("commands", out var pushedCommands) && pushedCommands.ValueKind == JsonValueKind.Array)
+                    UpdateCommands(pushedCommands);
                 else if (Text(line, "subtype") == "background_tasks_changed")
                 {
                     // The whole set each time, not a change to it: what it lists is what runs.
@@ -205,43 +230,85 @@ internal sealed class ChatStream
         // A CLI that has just come up runs no background agents, and does not say so until something starts.
         _agentsRunning = 0;
         if (answer.ValueKind != JsonValueKind.Object) return;
+        _introduced = true;
         if (Text(answer, "current_permission_mode") is { Length: > 0 } mode) Mode(mode);
+        _models.Clear();
+        if (answer.TryGetProperty("models", out var models) && models.ValueKind == JsonValueKind.Array)
+            foreach (var m in models.EnumerateArray())
+            {
+                if (Text(m, "value").Length == 0) continue;
+                var efforts = new List<string>();
+                if (m.TryGetProperty("supportedEffortLevels", out var levels) && levels.ValueKind == JsonValueKind.Array)
+                    foreach (var level in levels.EnumerateArray())
+                        if (level.ValueKind == JsonValueKind.String && level.GetString() is { } lvl) efforts.Add(lvl);
+                _models.Add((Text(m, "value"), Text(m, "resolvedModel"), Text(m, "displayName"), Text(m, "description"), efforts));
+            }
+        _commands.Clear();
+        if (answer.TryGetProperty("commands", out var commands) && commands.ValueKind == JsonValueKind.Array)
+            ParseCommands(commands);
+        RebuildCatalog();
+    }
+
+    public Dictionary<string, string> CommandDescriptions()
+    {
+        var map = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (var c in _commands) map[c.Name] = c.Description;
+        return map;
+    }
+
+    public bool UpdateCommands(JsonElement commands)
+    {
+        if (commands.ValueKind != JsonValueKind.Array) return false;
+        string before = _catalog;
+        _commands.Clear();
+        ParseCommands(commands);
+        if (_introduced) RebuildCatalog();
+        return _catalog != before;
+    }
+
+    void ParseCommands(JsonElement commands)
+    {
+        foreach (var c in commands.EnumerateArray())
+        {
+            string name = Text(c, "name");
+            if (name.Length == 0 || name.StartsWith("__", StringComparison.Ordinal)) continue;
+            string description = Text(c, "description");
+            if (description.Length > 240) description = description[..239] + "…";
+            _commands.Add((name, description, Text(c, "argumentHint")));
+        }
+    }
+
+    void RebuildCatalog()
+    {
         var buffer = new ArrayBufferWriter<byte>();
         using (var w = new Utf8JsonWriter(buffer))
         {
             w.WriteStartObject();
             w.WriteString("type", "catalog");
+            w.WriteBoolean("reload", true);
             w.WriteStartArray("models");
-            if (answer.TryGetProperty("models", out var models) && models.ValueKind == JsonValueKind.Array)
-                foreach (var m in models.EnumerateArray())
-                {
-                    if (Text(m, "value").Length == 0) continue;
-                    w.WriteStartObject();
-                    w.WriteString("value", Text(m, "value"));
-                    w.WriteString("resolved", Text(m, "resolvedModel"));
-                    w.WriteString("name", Text(m, "displayName"));
-                    w.WriteString("description", Text(m, "description"));
-                    w.WriteStartArray("efforts");
-                    if (m.TryGetProperty("supportedEffortLevels", out var levels) && levels.ValueKind == JsonValueKind.Array)
-                        foreach (var level in levels.EnumerateArray())
-                            if (level.ValueKind == JsonValueKind.String) w.WriteStringValue(level.GetString());
-                    w.WriteEndArray();
-                    w.WriteEndObject();
-                }
+            foreach (var m in _models)
+            {
+                w.WriteStartObject();
+                w.WriteString("value", m.Value);
+                w.WriteString("resolved", m.Resolved);
+                w.WriteString("name", m.Name);
+                w.WriteString("description", m.Description);
+                w.WriteStartArray("efforts");
+                foreach (var level in m.Efforts) w.WriteStringValue(level);
+                w.WriteEndArray();
+                w.WriteEndObject();
+            }
             w.WriteEndArray();
             w.WriteStartArray("commands");
-            if (answer.TryGetProperty("commands", out var commands) && commands.ValueKind == JsonValueKind.Array)
-                foreach (var c in commands.EnumerateArray())
-                {
-                    string name = Text(c, "name");
-                    if (name.Length == 0 || name.StartsWith("__", StringComparison.Ordinal)) continue;
-                    string description = Text(c, "description");
-                    w.WriteStartObject();
-                    w.WriteString("name", name);
-                    w.WriteString("description", description.Length <= 240 ? description : description[..239] + "…");
-                    w.WriteString("hint", Text(c, "argumentHint"));
-                    w.WriteEndObject();
-                }
+            foreach (var c in _commands)
+            {
+                w.WriteStartObject();
+                w.WriteString("name", c.Name);
+                w.WriteString("description", c.Description);
+                w.WriteString("hint", c.Hint);
+                w.WriteEndObject();
+            }
             w.WriteEndArray();
             w.WriteEndObject();
         }
