@@ -807,6 +807,7 @@ internal static class HostProgram
             if (ChatStream.RewindAnswer(root, out string rewindId, out string rewindError, out var rewindAnswer)) { Rewound(rewindId, rewindError, rewindAnswer); return; }
             if (ChatStream.TaskControlAnswer(root, out string taskId, out string taskError, out var taskAnswer)) { TaskControlAnswered(taskId, taskError, taskAnswer); return; }
             if (ChatStream.CwdAnswer(root, out string cwdId, out string cwdError, out var cwdAnswer)) { CwdAnswered(cwdId, cwdError, cwdAnswer); return; }
+            if (ChatStream.BtwAnswer(root, out string btwId, out string btwError, out var btwAnswer)) { BtwAnswered(btwId, btwError, btwAnswer); return; }
             lock (_record)
             {
                 string title = _record.Title;
@@ -1117,6 +1118,15 @@ internal static class HostProgram
                     else ClaudeSetCwd(client, request, path);
                     break;
                 }
+                case "btw":
+                {
+                    if (_pipe == null) return;
+                    string request = Text(root, "request"), question = Text(root, "question");
+                    if (_exited) client.Out.Writer.TryWrite((true, Encoding.UTF8.GetBytes(JsonSerializer.Serialize(new { type = "btw_answer", request, ok = false, question, error = "The session has ended." }))));
+                    else if (_agent != null) client.Out.Writer.TryWrite((true, Encoding.UTF8.GetBytes(JsonSerializer.Serialize(new { type = "btw_answer", request, ok = false, question, error = "Side questions via control channel are supported on Claude chats." }))));
+                    else ClaudeBtw(client, request, question, root);
+                    break;
+                }
                 case "input":
                     if (_exited) return;
                     if (_pipe != null)
@@ -1254,6 +1264,8 @@ internal static class HostProgram
     static int _taskControlCount;
     static readonly Dictionary<string, (Client Client, string Request, string Path)> CwdChanges = new(StringComparer.Ordinal);
     static int _cwdChangeCount;
+    static readonly Dictionary<string, (Client Client, string Request, string Question)> BtwCalls = new(StringComparer.Ordinal);
+    static int _btwCount;
 
     /// <summary>
     /// <c>{"type":"rename","request":"…","name":"…"}</c>: name the session, answered to the asking
@@ -1485,6 +1497,49 @@ internal static class HostProgram
         lock (_record) _record.Cwd = resolved;
         WriteRecord();
         asked.Client.Out.Writer.TryWrite((true, Encoding.UTF8.GetBytes(JsonSerializer.Serialize(new { type = "cwd_changed", request = asked.Request, ok = true, cwd = resolved }))));
+    }
+
+    static void ClaudeBtw(Client client, string request, string question, JsonElement root)
+    {
+        if (question.Length == 0)
+        {
+            client.Out.Writer.TryWrite((true, Encoding.UTF8.GetBytes(JsonSerializer.Serialize(new { type = "btw_answer", request, ok = false, question, error = "Usage: /btw <question>" }))));
+            return;
+        }
+        var history = new List<(string Question, string Response)>();
+        if (root.TryGetProperty("history", out var hist) && hist.ValueKind == JsonValueKind.Array)
+            foreach (var h in hist.EnumerateArray())
+            {
+                string q = Text(h, "question"), r = Text(h, "response");
+                if (q.Length > 0 && r.Length > 0) history.Add((q, r));
+            }
+        string id;
+        lock (BtwCalls) { id = ChatStream.BtwPrefix + ++_btwCount; BtwCalls[id] = (client, request, question); }
+        WriteChatInput(ChatStream.SideQuestionLine(id, question, history));
+    }
+
+    static void BtwAnswered(string id, string error, JsonElement answer)
+    {
+        (Client Client, string Request, string Question) asked;
+        lock (BtwCalls) if (!BtwCalls.Remove(id, out asked)) return;
+        if (error.Length > 0)
+        {
+            asked.Client.Out.Writer.TryWrite((true, Encoding.UTF8.GetBytes(JsonSerializer.Serialize(new { type = "btw_answer", request = asked.Request, ok = false, question = asked.Question, error }))));
+            return;
+        }
+        string err = answer.ValueKind == JsonValueKind.Object ? Text(answer, "error") : "";
+        string resp = answer.ValueKind == JsonValueKind.Object ? Text(answer, "response") : "";
+        if (answer.ValueKind == JsonValueKind.Object && answer.TryGetProperty("refusal_fallback", out var rf) && rf.ValueKind == JsonValueKind.Object && Text(rf, "content") is { Length: > 0 } warn)
+            resp = resp.Length > 0 ? $"⚠ {warn}\n\n{resp}" : warn;
+        asked.Client.Out.Writer.TryWrite((true, Encoding.UTF8.GetBytes(JsonSerializer.Serialize(new
+        {
+            type = "btw_answer",
+            request = asked.Request,
+            ok = err.Length == 0 && resp.Length > 0,
+            question = asked.Question,
+            response = resp,
+            error = err.Length > 0 ? err : (resp.Length == 0 ? "No answer returned." : ""),
+        }))));
     }
 
     /// <summary>

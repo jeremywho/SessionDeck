@@ -2159,3 +2159,15 @@ test('ChatModel tracks Claude background tasks, scheduled_task_fire notes, and /
   assert.match(m.items[0].text, /Scheduled task: Check PRs/);
   assert.ok(offeredCommands([], 10, false, false, false, false, true).some(c => c.name === 'cd'));
 });
+
+test('btwAsked parses /btw side questions and offeredCommands exposes /btw when enabled', () => {
+  const { btwAsked } = require('../../wwwroot/chat.js');
+  assert.equal(btwAsked('/btw what is the default port?'), 'what is the default port?');
+  assert.equal(btwAsked('/btw'), '');
+  assert.equal(btwAsked('/btwx foo'), null);
+  assert.equal(btwAsked('regular message'), null);
+  const m = new ChatModel();
+  m.setCatalog({ agent: 'Claude', models: [], commands: [], modes: [], btw: true });
+  assert.equal(m.catalog.btw, true);
+  assert.ok(offeredCommands([], 11, false, false, false, false, false, true).some(c => c.name === 'btw'));
+});

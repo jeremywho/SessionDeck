@@ -207,6 +207,14 @@
 .chat .tasks-bar[hidden] { display: none; }
 .chat .tasks-row { display: flex; align-items: center; gap: 8px; min-width: 0; }
 .chat .tasks-desc { flex: 1 1 auto; min-width: 0; font-size: 0.84em; color: var(--fg2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.chat .btw-bar { margin-bottom: 8px; padding: 8px 12px; background: var(--chat-raised); border: 1px solid var(--pr-blue); border-radius: 12px; display: flex; flex-direction: column; gap: 6px; }
+.chat .btw-bar[hidden] { display: none; }
+.chat .btw-list { max-height: 220px; overflow: auto; display: flex; flex-direction: column; gap: 8px; }
+.chat .btw-entry { display: flex; flex-direction: column; gap: 3px; }
+.chat .btw-q { font-size: 0.82em; font-weight: 600; color: var(--fg2); }
+.chat .btw-a { font-size: 0.86em; color: var(--fg); }
+.chat .btw-wait { font-size: 0.82em; color: var(--fg3); }
+.chat .btw-err { font-size: 0.82em; color: var(--pr-red); }
 .chat .diff-bar { margin-bottom: 8px; padding: 7px 12px; background: var(--chat-raised); border: 1px solid var(--pr-line-strong); border-radius: 12px; display: flex; flex-direction: column; gap: 6px; }
 .chat .diff-bar[hidden] { display: none; }
 .chat .diff-bar-head { display: flex; align-items: center; gap: 8px; min-width: 0; }

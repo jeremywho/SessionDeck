@@ -704,4 +704,19 @@ public class ChatStreamTests : IDisposable
         var cd = Line(ChatStream.SetCwdLine("sd-cwd-1", @"C:\work"));
         Assert.Equal(("set_cwd", @"C:\work", true), (cd.GetProperty("request").GetProperty("subtype").GetString(), cd.GetProperty("request").GetProperty("path").GetString(), cd.GetProperty("request").GetProperty("trust_accepted").GetBoolean()));
     }
+
+    [Fact]
+    public void Side_question_control_request_and_response_parse_with_optional_history()
+    {
+        var req = Line(ChatStream.SideQuestionLine("sd-btw-1", "what branch is this?", new[] { ("hi", "hello") }));
+        Assert.Equal(("control_request", "sd-btw-1", "side_question", "what branch is this?", true),
+            (req.GetProperty("type").GetString(), req.GetProperty("request_id").GetString(),
+             req.GetProperty("request").GetProperty("subtype").GetString(),
+             req.GetProperty("request").GetProperty("question").GetString(),
+             req.GetProperty("request").GetProperty("can_read").GetBoolean()));
+        Assert.Equal(1, req.GetProperty("request").GetProperty("history").GetArrayLength());
+
+        Assert.True(ChatStream.BtwAnswer(Line("""{"type":"control_response","response":{"subtype":"success","request_id":"sd-btw-1","response":{"response":"main"}}}"""), out string id, out string err, out var ans));
+        Assert.Equal(("sd-btw-1", "", "main"), (id, err, ans.GetProperty("response").GetString()));
+    }
 }

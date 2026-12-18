@@ -120,7 +120,7 @@
     // Without one, times come from the session's lines alone.
     constructor(now) {
       this.now = typeof now === 'function' ? now : null;
-      this.catalog = { models: [], commands: [], modes: MODES, agent: 'Claude', reload: false, audio: false, mcp: false, fork: false, rewind: false, bgTasks: false, cd: false };
+      this.catalog = { models: [], commands: [], modes: MODES, agent: 'Claude', reload: false, audio: false, mcp: false, fork: false, rewind: false, bgTasks: false, cd: false, btw: false };
       this.settings = { mode: '', model: '', effort: '', resume: '' };
       this.goal = null;
       this.usage = null;
@@ -279,6 +279,7 @@
         rewind: frame.rewind === true,
         bgTasks: frame.bgTasks === true,
         cd: frame.cd === true,
+        btw: frame.btw === true,
       };
     }
 
@@ -964,11 +965,17 @@
   const MCP = { name: 'mcp', description: 'Manage MCP servers', hint: '[list|enable|disable|add|remove]', bare: true };
   const FORK = { name: 'fork', description: 'Fork this conversation into a new branch', hint: '', bare: true };
   const CD = { name: 'cd', description: 'Change working directory', hint: '<path>', bare: true };
-  function offeredCommands(commands, hostRevision, reload, swarmBoard = false, mcp = false, fork = false, cd = false) {
-    const extras = (swarmBoard ? [SWARM_BOARD] : []).concat(mcp ? [MCP] : []).concat(fork ? [FORK] : []).concat(cd ? [CD] : []);
+  const BTW = { name: 'btw', description: 'Ask a quick side question without interrupting the turn', hint: '<question>', bare: true };
+  function offeredCommands(commands, hostRevision, reload, swarmBoard = false, mcp = false, fork = false, cd = false, btw = false) {
+    const extras = (swarmBoard ? [SWARM_BOARD] : []).concat(mcp ? [MCP] : []).concat(fork ? [FORK] : []).concat(cd ? [CD] : []).concat(btw ? [BTW] : []);
     if (hostRevision < 4) return extras.length ? extras.concat(commands.filter(c => !extras.some(o => o.name === c.name))) : commands;
     const own = (hostRevision >= 5 ? [RESUME, RENAME] : [RESUME]).concat(reload ? [SKILLS] : []).concat(extras);
     return own.concat(commands.filter(c => !own.some(o => o.name === c.name)));
+  }
+
+  function btwAsked(message) {
+    const m = /^\/btw(?:\s+([\s\S]*))?$/i.exec(String(message || '').trim());
+    return m ? (m[1] || '').trim() : null;
   }
 
   function parseShellArgs(text) {
@@ -1625,7 +1632,7 @@
     return { text: `${top.span} ${top.pct}%`, title: (rl.limitName ? rl.limitName + ' — ' : '') + title, tone };
   }
 
-  const api = { HOST_REPLAYS, emptyBox, briefIsProse, thoughtGist, postFolds, swarmWord, swarmBoardAsked, isBoardShortcut, isOpenBoardHint, filterBoardPosts, sortBoardMembers, boardMemberState, boardOverview, parseShellArgs, mcpAsked, mcpStatusInfo, mcpSummaryNote, goalStatusInfo, formatGoalMeta, normalizeStepStatus, normalizeSteps, stepsSummary, stepWindow, diffSummary, formatContextPill, formatRateLimitsPill, workingText, cellKind, mathAt, ChatModel, timeLabel, since, pauseBefore, PAUSE_MS, LineReader, Wire, toolBrief, textOf, commandQuery, matchCommands, modelInForce, shortModel, lineDiff, runOverview, alwaysOffer, planExits, planText, liveStep, taskRunning, asks, offeredCommands, renameAsked, skillsAsked, skillsNote, reloadNote, modelLabel, Recall, filterSessions, ago, startsOver, clampWide, diffKind };
+  const api = { HOST_REPLAYS, emptyBox, briefIsProse, thoughtGist, postFolds, swarmWord, swarmBoardAsked, isBoardShortcut, isOpenBoardHint, filterBoardPosts, sortBoardMembers, boardMemberState, boardOverview, parseShellArgs, mcpAsked, mcpStatusInfo, mcpSummaryNote, goalStatusInfo, formatGoalMeta, normalizeStepStatus, normalizeSteps, stepsSummary, stepWindow, diffSummary, formatContextPill, formatRateLimitsPill, btwAsked, workingText, cellKind, mathAt, ChatModel, timeLabel, since, pauseBefore, PAUSE_MS, LineReader, Wire, toolBrief, textOf, commandQuery, matchCommands, modelInForce, shortModel, lineDiff, runOverview, alwaysOffer, planExits, planText, liveStep, taskRunning, asks, offeredCommands, renameAsked, skillsAsked, skillsNote, reloadNote, modelLabel, Recall, filterSessions, ago, startsOver, clampWide, diffKind };
   if (typeof module !== 'undefined' && module.exports) { module.exports = api; return; }
 
   // ================= the page side =================
@@ -1839,6 +1846,8 @@
 
     // The composer is one card: what is attached, the message, and under it the session's settings and the send button.
     const compose = h('div', 'chat-compose');
+    const btwBar = h('div', 'btw-bar');
+    btwBar.hidden = true;
     const tasksBar = h('div', 'tasks-bar');
     tasksBar.hidden = true;
     const diffBar = h('div', 'diff-bar');
@@ -1899,15 +1908,72 @@
     toLatest.setAttribute('aria-label', 'Jump to the latest message');
     toLatest.innerHTML = '<svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path d="M8 3v10M3.5 8.5 8 13l4.5-4.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>';
     toLatest.hidden = true;
-    compose.append(toLatest, tasksBar, diffBar, stepsBar, goalBar, card);
+    compose.append(toLatest, btwBar, tasksBar, diffBar, stepsBar, goalBar, card);
     el.append(scroll, compose);
 
     const ARROW = '<svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path d="M8 13V3.5M3.5 8 8 3.5 12.5 8" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>';
     const SQUARE = '<svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><rect x="4" y="4" width="8" height="8" rx="1.5" fill="currentColor"/></svg>';
-    let shots = [], nextShot = 1, preparing = false, hostTakesImages = false, pickedModel = '', drawnCatalog = null, menuItems = [], menuActive = 0, menuClosedFor = null, goalExpanded = false, goalBusy = false, goalClearArmed = false, goalClearTimer = 0, stepsExpanded = !opts.touch, stepsDismissedRev = -1, diffExpanded = false, armedRewind = null, armedRewindTimer = 0;
+    let shots = [], nextShot = 1, preparing = false, hostTakesImages = false, pickedModel = '', drawnCatalog = null, menuItems = [], menuActive = 0, menuClosedFor = null, goalExpanded = false, goalBusy = false, goalClearArmed = false, goalClearTimer = 0, stepsExpanded = !opts.touch, stepsDismissedRev = -1, diffExpanded = false, armedRewind = null, armedRewindTimer = 0, btwPending = '', btwEntries = [];
     const rewindWaiters = new Map();
     diffPill.addEventListener('click', () => { diffExpanded = !diffExpanded; paintMeta(); });
     bgBtn.addEventListener('click', () => sendTaskAction('background', ''));
+
+    function sendBtw(question) {
+      if (!ws || ws.readyState !== WebSocket.OPEN) return;
+      btwPending = question;
+      const history = btwEntries.filter(e => e.response && !e.error).slice(-6).map(e => ({ question: e.question, response: e.response }));
+      ws.send(JSON.stringify({ type: 'btw', request: 'btw' + nextAsk++, question, history }));
+      paintBtw();
+    }
+
+    function gotBtwAnswer(msg) {
+      btwPending = '';
+      btwEntries.push({
+        question: String(msg.question || ''),
+        response: msg.ok ? String(msg.response || '') : '',
+        error: msg.ok ? '' : String(msg.error || 'Side question failed.'),
+      });
+      if (btwEntries.length > 6) btwEntries.shift();
+      paintBtw();
+    }
+
+    function paintBtw() {
+      btwBar.textContent = '';
+      if (!btwPending && !btwEntries.length) {
+        btwBar.hidden = true;
+        return;
+      }
+      btwBar.hidden = false;
+      const head = h('div', 'diff-bar-head');
+      head.append(h('span', 'steps-badge active', '/btw'), h('span', 'diff-bar-title', btwPending ? 'Thinking on the side…' : 'Side question (not saved to chat)'));
+      const close = h('button', 'steps-dismiss', '×');
+      close.type = 'button';
+      close.title = 'Dismiss side answers';
+      close.setAttribute('aria-label', 'Dismiss side answers');
+      close.addEventListener('click', () => { btwPending = ''; btwEntries = []; paintBtw(); });
+      head.appendChild(close);
+      btwBar.appendChild(head);
+      const list = h('div', 'btw-list');
+      for (const entry of btwEntries) {
+        const qa = h('div', 'btw-entry');
+        qa.appendChild(h('div', 'btw-q', entry.question));
+        if (entry.error) {
+          qa.appendChild(h('div', 'btw-err', entry.error));
+        } else {
+          const ans = h('div', 'md btw-a');
+          ans.innerHTML = markdown(entry.response, !opts.touch);
+          decorate(ans, true);
+          qa.appendChild(ans);
+        }
+        list.appendChild(qa);
+      }
+      if (btwPending) {
+        const qa = h('div', 'btw-entry');
+        qa.append(h('div', 'btw-q', btwPending), h('div', 'btw-wait', 'Answering…'));
+        list.appendChild(qa);
+      }
+      btwBar.appendChild(list);
+    }
 
     function sendTaskAction(actionName, taskId) {
       if (!ws || ws.readyState !== WebSocket.OPEN) return;
@@ -3222,6 +3288,16 @@
         sendSetCwd(dir);
         return;
       }
+      const btwQ = !taken.length && model.catalog.btw ? btwAsked(text) : null;
+      if (btwQ !== null) {
+        setBox('');
+        keepDraft();
+        paintMenu();
+        grow();
+        if (!btwQ) { model.add({ kind: 'note', tone: 'plain', text: 'Usage: /btw <question>' }); schedule(); return; }
+        sendBtw(btwQ);
+        return;
+      }
       const naming = taken.length || hostRevision < 5 ? null : renameAsked(text);
       if (naming !== null) { rename(naming); return; }
       // Only where the host can do it: anywhere else the words go to the agent, which may have a /skills of its own.
@@ -3674,7 +3750,7 @@
       if (choosing) { paintPicker(); return; }
       menu.classList.remove('resume');
       const query = commandQuery(input.value);
-      menuItems = query === null || menuClosedFor === input.value ? [] : matchCommands(offeredCommands(model.catalog.commands, hostRevision, model.catalog.reload, canSwarmBoard(), canMcp(), model.catalog.fork, model.catalog.cd), query);
+      menuItems = query === null || menuClosedFor === input.value ? [] : matchCommands(offeredCommands(model.catalog.commands, hostRevision, model.catalog.reload, canSwarmBoard(), canMcp(), model.catalog.fork, model.catalog.cd, model.catalog.btw), query);
       if (menuClosedFor !== null && menuClosedFor !== input.value) menuClosedFor = null;
       if (menuActive >= menuItems.length) menuActive = 0;
       menu.hidden = menuItems.length === 0;
@@ -5223,6 +5299,7 @@
           else if (msg.type === 'bg_tasks') model.setBgTasks(msg);
           else if (msg.type === 'task_result') gotTaskResult(msg);
           else if (msg.type === 'cwd_changed') gotCwdChanged(msg);
+          else if (msg.type === 'btw_answer') { gotBtwAnswer(msg); return; }
           else if (msg.type === 'catalog') {
             model.setCatalog(msg);
             picker.accept = model.catalog.audio

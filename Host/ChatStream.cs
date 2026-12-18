@@ -31,8 +31,11 @@ internal sealed class ChatStream
     /// to host disk for agents without native PDF blocks (ACP / Codex).
     /// 9: Codex goal tracker (<c>thread/goal/*</c>): goal row above the composer with Resume, Pause, and Clear.
     /// 10: Antigravity mid-turn steering (<c>session/prompt</c> sent immediately while a turn is running).
+    /// 11: Full CLI parity wave — live step checklists, AGY native PDF/audio &amp; run_workflow tracking, Codex live
+    /// tool output/diff/usage/rate-limits/plan-mode/Guardian/skills/review/compact/queue, Claude &amp; Codex live /mcp
+    /// + elicitations + skill reload, turn fork/rewind, Claude background task controls &amp; /cd, and ephemeral /btw.
     /// </summary>
-    public const int Revision = 10;
+    public const int Revision = 11;
 
     /// <summary>Flags every chat launch carries; the session flags and the hook settings follow them.</summary>
     public const string ProtocolFlags = "-p --input-format stream-json --output-format stream-json --verbose --include-partial-messages --replay-user-messages --permission-prompt-tool stdio";
@@ -61,6 +64,20 @@ internal sealed class ChatStream
 
     /// <summary>The host's working-directory change requests (set_cwd) carry this prefix.</summary>
     public const string CwdPrefix = "sd-cwd-";
+
+    /// <summary>The host's ephemeral mid-turn side questions (/btw) carry this prefix.</summary>
+    public const string BtwPrefix = "sd-btw-";
+
+    public static string SideQuestionLine(string id, string question, IReadOnlyList<(string Question, string Response)>? history = null)
+    {
+        var req = new Dictionary<string, object> { ["subtype"] = "side_question", ["question"] = question, ["can_read"] = true };
+        if (history is { Count: > 0 })
+            req["history"] = history.Select(h => new { question = h.Question, response = h.Response }).ToArray();
+        return JsonSerializer.Serialize(new { type = "control_request", request_id = id, request = req });
+    }
+
+    public static bool BtwAnswer(JsonElement line, out string id, out string error, out JsonElement answer) =>
+        PrefixAnswer(line, BtwPrefix, "Side question failed.", out id, out error, out answer);
 
     public static string StopTaskLine(string id, string taskId) =>
         JsonSerializer.Serialize(new { type = "control_request", request_id = id, request = new { subtype = "stop_task", task_id = taskId } });
@@ -469,6 +486,7 @@ internal sealed class ChatStream
             w.WriteBoolean("rewind", true);
             w.WriteBoolean("bgTasks", true);
             w.WriteBoolean("cd", true);
+            w.WriteBoolean("btw", true);
             w.WriteStartArray("models");
             foreach (var m in _models)
             {
