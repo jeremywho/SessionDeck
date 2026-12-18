@@ -679,4 +679,46 @@ public class CodexChatTests
         Assert.Equal(("Wire handler", "in_progress"), (steps[1].GetProperty("title").GetString(), steps[1].GetProperty("status").GetString()));
         Assert.Equal(("Run tests", "pending"), (steps[2].GetProperty("title").GetString(), steps[2].GetProperty("status").GetString()));
     }
+
+    [Fact]
+    public void Live_tool_deltas_turn_diff_token_usage_and_rate_limits_update_stream_and_state_frames()
+    {
+        var (chat, record) = Open();
+
+        // Live command & file output deltas + MCP tool progress
+        var cmdDelta = chat.FromCli(J(Note("item/commandExecution/outputDelta", """{"threadId":"THREAD","turnId":"t1","itemId":"c1","delta":"building...\n"}""".Replace("THREAD", Thread))), record, T0);
+        var liveCmd = Passed(cmdDelta).Single();
+        Assert.Equal(("system", "tool_output_delta", "c1", "building...\n"), (Type(liveCmd), liveCmd.GetProperty("subtype").GetString(), liveCmd.GetProperty("tool_use_id").GetString(), liveCmd.GetProperty("delta").GetString()));
+
+        var fileDelta = chat.FromCli(J(Note("item/fileChange/outputDelta", """{"threadId":"THREAD","turnId":"t1","itemId":"f1","delta":"patched a.cs\n"}""".Replace("THREAD", Thread))), record, T0);
+        Assert.Equal("f1", Passed(fileDelta).Single().GetProperty("tool_use_id").GetString());
+
+        var mcpProg = chat.FromCli(J(Note("item/mcpToolCall/progress", """{"threadId":"THREAD","turnId":"t1","itemId":"m1","message":"Indexing 3/10"}""".Replace("THREAD", Thread))), record, T0);
+        var liveMcp = Passed(mcpProg).Single();
+        Assert.Equal(("tool_progress", "m1", "Indexing 3/10"), (liveMcp.GetProperty("subtype").GetString(), liveMcp.GetProperty("tool_use_id").GetString(), liveMcp.GetProperty("message").GetString()));
+
+        // Turn diff update + clear on next turn start
+        var diffFx = chat.FromCli(J(Note("turn/diff/updated", """{"threadId":"THREAD","turnId":"t1","diff":"diff --git a/a.cs b/a.cs\n+new line\n-old line"}""".Replace("THREAD", Thread))), record, T0);
+        var diffFrame = Of(diffFx.Single(e => e.Kind == ChatEffectKind.Frame));
+        Assert.Equal("turn_diff", Type(diffFrame));
+        Assert.Contains("+new line", diffFrame.GetProperty("diff").GetString());
+
+        // Token usage updates HostRecord + broadcasts usage frame
+        var usageFx = chat.FromCli(J(Note("thread/tokenUsage/updated", """{"threadId":"THREAD","turnId":"t1","tokenUsage":{"total":{"totalTokens":85000,"inputTokens":70000,"cachedInputTokens":50000,"cacheWriteInputTokens":0,"outputTokens":15000,"reasoningOutputTokens":4000},"last":{"totalTokens":44000,"inputTokens":42000,"cachedInputTokens":30000,"cacheWriteInputTokens":0,"outputTokens":2000,"reasoningOutputTokens":500},"modelContextWindow":200000}}""".Replace("THREAD", Thread))), record, T0);
+        Assert.Equal((42000L, 200000L), (record.ContextTokens, record.ContextWindow));
+        var usageFrame = Of(usageFx.Single(e => e.Kind == ChatEffectKind.Frame));
+        Assert.Equal(("usage", 42000L, 200000L, 85000L), (Type(usageFrame), usageFrame.GetProperty("contextTokens").GetInt64(), usageFrame.GetProperty("contextWindow").GetInt64(), usageFrame.GetProperty("totalTokens").GetInt64()));
+
+        // Rate limits update + StateFrames carries all three for newly attaching viewers
+        var rlFx = chat.FromCli(J(Note("account/rateLimits/updated", """{"rateLimits":{"limitId":"codex","limitName":"Codex","primary":{"usedPercent":78,"windowDurationMins":300,"resetsAt":1800000000},"secondary":{"usedPercent":35,"windowDurationMins":10080,"resetsAt":1800500000}}}""")), record, T0);
+        var rlFrame = Of(rlFx.Single(e => e.Kind == ChatEffectKind.Frame));
+        Assert.Equal(("rate_limits", 78), (Type(rlFrame), rlFrame.GetProperty("primary").GetProperty("usedPercent").GetInt32()));
+        Assert.Equal(3, chat.StateFrames().Count);
+
+        // Next turn clears the previous turn diff
+        var nextTurn = chat.FromCli(J(Note("turn/started", """{"threadId":"THREAD","turn":{"id":"t2"}}""".Replace("THREAD", Thread))), record, T0);
+        var clearedDiff = Of(nextTurn.Single(e => e.Kind == ChatEffectKind.Frame));
+        Assert.Equal(("turn_diff", ""), (Type(clearedDiff), clearedDiff.GetProperty("diff").GetString()));
+        Assert.Equal(2, chat.StateFrames().Count);
+    }
 }

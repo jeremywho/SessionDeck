@@ -2055,3 +2055,31 @@ test('Wire.content and ChatModel handle audio attachments alongside images and P
   assert.equal(m.items[0].pending, false);
   assert.deepEqual(m.items[0].audios, ['note.wav']);
 });
+
+test('live tool output deltas, tool progress, turn diff, usage, and rate-limit helpers work cleanly', () => {
+  const { diffSummary, formatContextPill, formatRateLimitsPill } = require('../../wwwroot/chat.js');
+  const m = new ChatModel();
+  m.durable(used('c1', 'Shell', { command: 'dotnet test' }));
+  m.live({ type: 'system', subtype: 'tool_output_delta', tool_use_id: 'c1', delta: 'line 1\n' });
+  m.live({ type: 'system', subtype: 'tool_output_delta', tool_use_id: 'c1', delta: 'line 2\n' });
+  m.live({ type: 'system', subtype: 'tool_progress', tool_use_id: 'c1', message: 'Running 2/10' });
+  const tool = m.tools.get('c1');
+  assert.equal(tool.liveOutput, 'line 1\nline 2\n');
+  assert.equal(liveStep(tool), 'Running 2/10');
+  m.durable(returned('c1', 'done'));
+  assert.equal(liveStep(tool), '');
+
+  const ds = diffSummary('diff --git a/a.cs b/a.cs\n--- a/a.cs\n+++ b/a.cs\n@@ -1 +1,2 @@\n-old\n+new1\n+new2\ndiff --git a/b.cs b/b.cs\n+x');
+  assert.deepEqual(ds, { files: 2, added: 3, removed: 1 });
+  assert.equal(diffSummary(''), null);
+
+  m.setUsage({ contextTokens: 160000, contextWindow: 200000, totalTokens: 320000, cachedInputTokens: 90000 });
+  const ctx = formatContextPill(m.usage);
+  assert.equal(ctx.text, '80% ctx');
+  assert.equal(ctx.tone, 'warn');
+
+  m.setRateLimits({ limitName: 'Codex', primary: { usedPercent: 92, windowDurationMins: 300, resetsAt: 0 }, secondary: { usedPercent: 40, windowDurationMins: 10080, resetsAt: 0 } });
+  const rl = formatRateLimitsPill(m.rateLimits);
+  assert.equal(rl.text, '5h 92%');
+  assert.equal(rl.tone, 'bad');
+});

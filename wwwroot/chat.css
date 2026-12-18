@@ -203,6 +203,19 @@
 .chat .steps-item.failed .steps-mark { color: var(--pr-red); }
 .chat .steps-label { flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; }
 .chat .steps-more { font-size: 0.78em; color: var(--fg3); padding-left: 1.6em; }
+.chat .diff-bar { margin-bottom: 8px; padding: 7px 12px; background: var(--chat-raised); border: 1px solid var(--pr-line-strong); border-radius: 12px; display: flex; flex-direction: column; gap: 6px; }
+.chat .diff-bar[hidden] { display: none; }
+.chat .diff-bar-head { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.chat .diff-bar-title { flex: 1 1 auto; min-width: 0; font-size: 0.82em; font-weight: 600; color: var(--fg2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.chat .diff-bar-body { max-height: 220px; overflow: auto; }
+.chat .meta-pill { flex: none; padding: 2px 7px; border-radius: 999px; font-size: 0.75em; line-height: 1.4; color: var(--fg3); background: var(--chat-tint); white-space: nowrap; user-select: none; border: 1px solid transparent; }
+.chat .meta-pill[hidden] { display: none; }
+.chat .meta-pill.warn { color: var(--pr-amber); background: color-mix(in srgb, var(--pr-amber) 14%, transparent); }
+.chat .meta-pill.bad { color: var(--pr-red); background: color-mix(in srgb, var(--pr-red) 14%, transparent); }
+.chat button.meta-pill { cursor: pointer; font-family: inherit; }
+.chat button.meta-pill:hover { color: var(--fg); background: var(--chat-tint-strong); }
+.chat button.meta-pill.open { color: var(--pr-blue); border-color: var(--pr-blue); }
+.chat pre.tool-live-out { opacity: 0.9; }
 .chat .goal-bar { margin-bottom: 8px; padding: 8px 12px; background: var(--chat-raised); border: 1px solid var(--pr-line-strong); border-radius: 12px; display: flex; flex-direction: column; gap: 4px; }
 .chat .goal-bar[hidden] { display: none; }
 .chat .goal-row { display: flex; align-items: center; gap: 8px; min-width: 0; }

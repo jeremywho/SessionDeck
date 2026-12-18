@@ -96,4 +96,6 @@ internal interface IChatAgent
     string SettingsFrame();
     /// <summary>The thread's active goal frame when the agent tracks one, or empty when none is tracked.</summary>
     string GoalFrame() => "";
+    /// <summary>Additional latest-state frames (usage, rate limits, live diff) sent to newly attached viewers.</summary>
+    IReadOnlyList<string> StateFrames() => Array.Empty<string>();
 }

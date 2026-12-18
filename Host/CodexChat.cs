@@ -41,7 +41,7 @@ internal sealed class CodexChat : IChatAgent
     readonly Dictionary<string, string?> _pageBefore = new(StringComparer.Ordinal);
     readonly List<JsonElement> _waiting = new();
     long _next = 1;
-    string _thread = "", _resume, _turn = "", _model, _effort, _mode, _catalog = "", _goalFrame = "";
+    string _thread = "", _resume, _turn = "", _model, _effort, _mode, _catalog = "", _goalFrame = "", _usageFrame = "", _rateLimitsFrame = "", _diffFrame = "";
     GoalState? _goal;
     bool _turnStarting, _titled;
 
@@ -65,6 +65,15 @@ internal sealed class CodexChat : IChatAgent
     public string SettingsFrame() => JsonSerializer.Serialize(new { type = "settings", mode = _mode, model = _model, effort = _effort, resume = "" });
 
     public string GoalFrame() => _goalFrame;
+
+    public IReadOnlyList<string> StateFrames()
+    {
+        var list = new List<string>(3);
+        if (_usageFrame.Length > 0) list.Add(_usageFrame);
+        if (_rateLimitsFrame.Length > 0) list.Add(_rateLimitsFrame);
+        if (_diffFrame.Length > 0) list.Add(_diffFrame);
+        return list;
+    }
 
     // ---- to the app server ----
 
@@ -297,6 +306,11 @@ internal sealed class CodexChat : IChatAgent
             case "turn/started":
                 if (Get(p, "turn", out var started)) _turn = Text(started, "id");
                 _turnStarting = false;
+                if (_diffFrame.Length > 0)
+                {
+                    _diffFrame = "";
+                    effects.Add(Frame(JsonSerializer.Serialize(new { type = "turn_diff", diff = "" })));
+                }
                 effects.Add(Live(new { type = "system", subtype = "init", session_id = _thread, model = _model, permissionMode = _mode }));
                 Status(record, "busy", now);
                 Flush(effects);
@@ -311,6 +325,34 @@ internal sealed class CodexChat : IChatAgent
             case "item/reasoning/summaryTextDelta":
             case "item/reasoning/textDelta":
                 effects.Add(Live(new { type = "stream_event", @event = new { type = "content_block_delta", delta = new { type = "thinking_delta", thinking = Text(p, "delta") } }, parent_tool_use_id = (string?)null }));
+                break;
+            case "item/commandExecution/outputDelta":
+            case "item/fileChange/outputDelta":
+            {
+                string itemId = Text(p, "itemId"), delta = Text(p, "delta");
+                if (itemId.Length > 0 && delta.Length > 0)
+                    effects.Add(Live(new { type = "system", subtype = "tool_output_delta", tool_use_id = itemId, delta }));
+                break;
+            }
+            case "item/mcpToolCall/progress":
+            {
+                string itemId = Text(p, "itemId"), message = Text(p, "message");
+                if (itemId.Length > 0 && message.Length > 0)
+                    effects.Add(Live(new { type = "system", subtype = "tool_progress", tool_use_id = itemId, message }));
+                break;
+            }
+            case "turn/diff/updated":
+            {
+                string diff = Text(p, "diff");
+                _diffFrame = diff.Length > 0 ? JsonSerializer.Serialize(new { type = "turn_diff", diff }) : "";
+                effects.Add(Frame(_diffFrame.Length > 0 ? _diffFrame : JsonSerializer.Serialize(new { type = "turn_diff", diff = "" })));
+                break;
+            }
+            case "thread/tokenUsage/updated":
+                if (Get(p, "tokenUsage", out var tokenUsage)) UpdateUsage(tokenUsage, record, effects);
+                break;
+            case "account/rateLimits/updated":
+                if (Get(p, "rateLimits", out var rateLimits)) SetRateLimits(rateLimits, effects);
                 break;
             case "item/completed":
                 if (Get(p, "item", out var ended))
@@ -435,6 +477,75 @@ internal sealed class CodexChat : IChatAgent
         effects.Add(Durable(new { type = "system", subtype = "plan_steps", explanation, steps }));
     }
 
+    void UpdateUsage(JsonElement tokenUsage, HostRecord record, List<Effect> effects)
+    {
+        if (tokenUsage.ValueKind != JsonValueKind.Object) return;
+        JsonElement last = Get(tokenUsage, "last", out var l) && l.ValueKind == JsonValueKind.Object ? l : default;
+        JsonElement total = Get(tokenUsage, "total", out var t) && t.ValueKind == JsonValueKind.Object ? t : default;
+        long input = Num(last, "inputTokens");
+        long cached = Num(last, "cachedInputTokens");
+        long output = Num(last, "outputTokens");
+        long reasoning = Num(last, "reasoningOutputTokens");
+        long lastTotal = Num(last, "totalTokens");
+        long threadTotal = Num(total, "totalTokens");
+        long ctx = input > 0 ? input : lastTotal;
+        long window = Num(tokenUsage, "modelContextWindow");
+        if (ctx > 0) record.ContextTokens = ctx;
+        if (window > 0) record.ContextWindow = window;
+        long effectiveWindow = window > 0 ? window : record.ContextWindow;
+        if (ctx <= 0 && effectiveWindow <= 0 && threadTotal <= 0) return;
+        _usageFrame = JsonSerializer.Serialize(new
+        {
+            type = "usage",
+            contextTokens = ctx > 0 ? ctx : record.ContextTokens,
+            contextWindow = effectiveWindow,
+            totalTokens = threadTotal > 0 ? threadTotal : lastTotal,
+            inputTokens = input,
+            cachedInputTokens = cached,
+            outputTokens = output,
+            reasoningOutputTokens = reasoning,
+        });
+        effects.Add(Frame(_usageFrame));
+    }
+
+    void SetRateLimits(JsonElement rl, List<Effect> effects)
+    {
+        if (rl.ValueKind != JsonValueKind.Object) return;
+        static object? Window(JsonElement parent, string name)
+        {
+            if (!Get(parent, name, out var w) || w.ValueKind != JsonValueKind.Object) return null;
+            double? used = Get(w, "usedPercent", out var up) && up.ValueKind == JsonValueKind.Number && up.TryGetDouble(out double d) ? d : null;
+            long? mins = Get(w, "windowDurationMins", out var wd) && wd.ValueKind == JsonValueKind.Number && wd.TryGetInt64(out long m) ? m : null;
+            long? resets = Get(w, "resetsAt", out var ra) && ra.ValueKind == JsonValueKind.Number && ra.TryGetInt64(out long r) ? r : null;
+            if (used == null && mins == null && resets == null) return null;
+            return new { usedPercent = used ?? 0, windowDurationMins = mins ?? 0, resetsAt = resets ?? 0 };
+        }
+        var primary = Window(rl, "primary");
+        var secondary = Window(rl, "secondary");
+        object? credits = null;
+        if (Get(rl, "credits", out var c) && c.ValueKind == JsonValueKind.Object)
+        {
+            bool has = Get(c, "hasCredits", out var hc) && hc.ValueKind == JsonValueKind.True;
+            bool unlimited = Get(c, "unlimited", out var un) && un.ValueKind == JsonValueKind.True;
+            string balance = Text(c, "balance");
+            credits = new { hasCredits = has, unlimited, balance };
+        }
+        if (primary == null && secondary == null && credits == null) return;
+        _rateLimitsFrame = JsonSerializer.Serialize(new
+        {
+            type = "rate_limits",
+            limitId = Text(rl, "limitId"),
+            limitName = Text(rl, "limitName"),
+            primary,
+            secondary,
+            credits,
+        });
+        effects.Add(Frame(_rateLimitsFrame));
+    }
+
+    static long Num(JsonElement e, string name) =>
+        Get(e, name, out var v) && v.ValueKind == JsonValueKind.Number && v.TryGetInt64(out long n) ? n : 0;
+
     /// <summary>Messages typed while there was no turn to add them to: the first starts one, and the rest wait for its id.</summary>
     void Flush(List<Effect> effects)
     {
@@ -484,6 +595,9 @@ internal sealed class CodexChat : IChatAgent
             case "models":
                 if (ok) { _catalog = Catalog(result); effects.Add(Frame(_catalog)); }
                 break;
+            case "rate_limits":
+                if (ok && Get(result, "rateLimits", out var rl)) SetRateLimits(rl, effects);
+                break;
             case "thread":
             case "switch":
                 if (!ok)
@@ -503,6 +617,8 @@ internal sealed class CodexChat : IChatAgent
                 _toolsShown.Clear();
                 _pageBefore.Clear();
                 if (_goal != null || _goalFrame.Length > 0) SetGoal(null, effects);
+                if (_usageFrame.Length > 0) { _usageFrame = ""; effects.Add(Frame(JsonSerializer.Serialize(new { type = "usage", contextTokens = 0, contextWindow = 0 }))); }
+                if (_diffFrame.Length > 0) { _diffFrame = ""; effects.Add(Frame(JsonSerializer.Serialize(new { type = "turn_diff", diff = "" }))); }
                 // A session keeps the model and effort someone picked; otherwise it runs on what the conversation was on.
                 if (_model.Length == 0 || pending.What == "switch") _model = Text(result, "model") is { Length: > 0 } m ? m : _model;
                 if (_effort.Length == 0 || pending.What == "switch") _effort = Text(result, "reasoningEffort") is { Length: > 0 } e ? e : _effort;
@@ -515,6 +631,7 @@ internal sealed class CodexChat : IChatAgent
                 record.PermissionMode = _mode;
                 effects.Add(Frame(SettingsFrame()));
                 effects.Add(Call("thread/goal/get", new { threadId = _thread }, new Pending("goal")));
+                if (_rateLimitsFrame.Length == 0) effects.Add(Call("account/rateLimits/read", new { }, new Pending("rate_limits")));
                 if (resumed) effects.Add(Turns(null, new Pending("seed", pending.Request, pending.Tag, Session: title + "\n" + Text(thread, "path"))));
                 else
                 {

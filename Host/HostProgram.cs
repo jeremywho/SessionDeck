@@ -681,10 +681,12 @@ internal static class HostProgram
             byte[] snapshot = Encoding.UTF8.GetBytes(SnapshotJson(_ringFloor, _ringFloor, seed.Title, 0, 0, ChatStream.Kind, ChatStream.Revision, seed.Session, _chatEarlier, _chatEpoch));
             string goal = _agent?.GoalFrame() ?? "";
             byte[]? goalBytes = goal.Length > 0 ? Encoding.UTF8.GetBytes(goal) : null;
+            var stateBytes = (_agent?.StateFrames() ?? Array.Empty<string>()).Where(f => f.Length > 0).Select(Encoding.UTF8.GetBytes).ToList();
             foreach (var client in Clients)
             {
                 client.Out.Writer.TryWrite((true, snapshot));
                 if (goalBytes != null) client.Out.Writer.TryWrite((true, goalBytes));
+                foreach (var frame in stateBytes) client.Out.Writer.TryWrite((true, frame));
             }
             foreach (var line in seed.Lines) AppendChatLine(line);
         }
@@ -969,10 +971,12 @@ internal static class HostProgram
                 if (_pipe != null)
                 {
                     string catalog, settings, goal;
-                    lock (_record) { catalog = _agent?.CatalogFrame() ?? _chat.CatalogFrame(); settings = _agent?.SettingsFrame() ?? _chat.SettingsFrame(); goal = _agent?.GoalFrame() ?? ""; }
+                    IReadOnlyList<string> states;
+                    lock (_record) { catalog = _agent?.CatalogFrame() ?? _chat.CatalogFrame(); settings = _agent?.SettingsFrame() ?? _chat.SettingsFrame(); goal = _agent?.GoalFrame() ?? ""; states = _agent?.StateFrames() ?? Array.Empty<string>(); }
                     if (catalog.Length > 0) client.Out.Writer.TryWrite((true, Encoding.UTF8.GetBytes(catalog)));
                     client.Out.Writer.TryWrite((true, Encoding.UTF8.GetBytes(settings)));
                     if (goal.Length > 0) client.Out.Writer.TryWrite((true, Encoding.UTF8.GetBytes(goal)));
+                    foreach (var state in states) if (state.Length > 0) client.Out.Writer.TryWrite((true, Encoding.UTF8.GetBytes(state)));
                     // After the scrollback, what is being said right now: this viewer then shows what the others do.
                     foreach (var said in _live?.Now() ?? new List<byte[]>()) client.Out.Writer.TryWrite((true, ChatStream.LiveFrame(said)));
                 }

@@ -123,6 +123,9 @@
       this.catalog = { models: [], commands: [], modes: MODES, agent: 'Claude', reload: false, audio: false };
       this.settings = { mode: '', model: '', effort: '', resume: '' };
       this.goal = null;
+      this.usage = null;
+      this.rateLimits = null;
+      this.turnDiff = '';
       this.reset();
     }
 
@@ -153,6 +156,8 @@
       this.steps = null;
       this.stepsRev = 0;
       this._taskSeq = 0;
+      this.usage = null;
+      this.turnDiff = '';
     }
 
     // Something was said at `at`. Times that go backwards (a queued message, results of calls made together) are
@@ -286,6 +291,38 @@
       };
     }
 
+    setUsage(frame) {
+      if (!frame || typeof frame !== 'object') { this.usage = null; return; }
+      const contextTokens = typeof frame.contextTokens === 'number' && frame.contextTokens > 0 ? frame.contextTokens : 0;
+      const contextWindow = typeof frame.contextWindow === 'number' && frame.contextWindow > 0 ? frame.contextWindow : 0;
+      const totalTokens = typeof frame.totalTokens === 'number' && frame.totalTokens > 0 ? frame.totalTokens : 0;
+      if (!contextTokens && !contextWindow && !totalTokens) { this.usage = null; return; }
+      this.usage = {
+        contextTokens,
+        contextWindow,
+        totalTokens,
+        inputTokens: typeof frame.inputTokens === 'number' ? frame.inputTokens : 0,
+        cachedInputTokens: typeof frame.cachedInputTokens === 'number' ? frame.cachedInputTokens : 0,
+        outputTokens: typeof frame.outputTokens === 'number' ? frame.outputTokens : 0,
+        reasoningOutputTokens: typeof frame.reasoningOutputTokens === 'number' ? frame.reasoningOutputTokens : 0,
+      };
+    }
+
+    setRateLimits(frame) {
+      if (!frame || typeof frame !== 'object' || (!frame.primary && !frame.secondary && !frame.credits)) { this.rateLimits = null; return; }
+      this.rateLimits = {
+        limitId: String(frame.limitId || ''),
+        limitName: String(frame.limitName || ''),
+        primary: frame.primary && typeof frame.primary === 'object' ? frame.primary : null,
+        secondary: frame.secondary && typeof frame.secondary === 'object' ? frame.secondary : null,
+        credits: frame.credits && typeof frame.credits === 'object' ? frame.credits : null,
+      };
+    }
+
+    setTurnDiff(frame) {
+      this.turnDiff = frame && typeof frame.diff === 'string' ? frame.diff : '';
+    }
+
     // A line kept in the host's scrollback: the conversation itself.
     durable(line) {
       if (!line || typeof line !== 'object') return;
@@ -311,6 +348,10 @@
       if (line.type === 'system' && line.subtype === 'init') {
         if (line.model) this.model = line.model;
         this.busy = true;
+        return;
+      }
+      if (line.type === 'system' && (line.subtype === 'tool_output_delta' || line.subtype === 'tool_progress')) {
+        this.system(line);
         return;
       }
       if (line.type === 'control_response') {
@@ -597,6 +638,25 @@
 
     system(line) {
       if (line.subtype === 'plan_steps') { this.setSteps(line.steps, line.explanation); return; }
+      if (line.subtype === 'tool_output_delta') {
+        const tool = this.tools.get(line.tool_use_id);
+        if (!tool || tool.result) return;
+        const delta = String(line.delta || '');
+        if (!delta) return;
+        const next = (tool.liveOutput || '') + delta;
+        tool.liveOutput = next.length > 16000 ? next.slice(next.length - 16000) : next;
+        this.touch(tool);
+        return;
+      }
+      if (line.subtype === 'tool_progress') {
+        const tool = this.tools.get(line.tool_use_id);
+        if (!tool || tool.result) return;
+        const msg = String(line.message || '').trim();
+        if (!msg) return;
+        tool.liveProgress = msg;
+        this.touch(tool);
+        return;
+      }
       if (line.subtype === 'swarm_roster') { this.roster(line); return; }
       if (line.subtype === 'swarm_post') { this.post(line); return; }
       if (line.subtype === 'task_started' || line.subtype === 'task_progress' || line.subtype === 'task_notification') {
@@ -1187,8 +1247,9 @@
   // not said. It is its own line under the call, so a narrow screen that cuts the call's line short still shows it.
   function liveStep(tool) {
     const task = tool.task;
-    if (!taskRunning(tool) || !task.last) return '';
-    return task.last + (task.uses > 1 ? `, ${task.uses} tool uses` : '');
+    if (taskRunning(tool) && task.last) return task.last + (task.uses > 1 ? `, ${task.uses} tool uses` : '');
+    if (!tool.result && !tool.stopped && tool.liveProgress) return tool.liveProgress;
+    return '';
   }
 
   // Whether the task a call started is still at work. One that runs in the foreground is over when its call has
@@ -1377,7 +1438,71 @@
     return { slice: items.slice(start, start + maxVisible), before: start, after: items.length - (start + maxVisible) };
   }
 
-  const api = { HOST_REPLAYS, emptyBox, briefIsProse, thoughtGist, postFolds, swarmWord, swarmBoardAsked, isBoardShortcut, isOpenBoardHint, filterBoardPosts, sortBoardMembers, boardMemberState, boardOverview, parseShellArgs, mcpAsked, mcpStatusInfo, mcpSummaryNote, goalStatusInfo, formatGoalMeta, normalizeStepStatus, normalizeSteps, stepsSummary, stepWindow, workingText, cellKind, mathAt, ChatModel, timeLabel, since, pauseBefore, PAUSE_MS, LineReader, Wire, toolBrief, textOf, commandQuery, matchCommands, modelInForce, shortModel, lineDiff, runOverview, alwaysOffer, planExits, planText, liveStep, taskRunning, asks, offeredCommands, renameAsked, skillsAsked, skillsNote, reloadNote, modelLabel, Recall, filterSessions, ago, startsOver, clampWide, diffKind };
+  function diffSummary(diff) {
+    if (typeof diff !== 'string' || !diff.trim()) return null;
+    let files = 0, added = 0, removed = 0;
+    const seen = new Set();
+    for (const raw of diff.split('\n')) {
+      const line = raw.replace(/\r$/, '');
+      if (line.startsWith('diff --git ')) {
+        const parts = line.slice(11).split(' ');
+        const name = parts[parts.length - 1] || line;
+        if (!seen.has(name)) { seen.add(name); files++; }
+      } else if (line.startsWith('+++ ') && !seen.size) {
+        const name = line.slice(4).trim();
+        if (name && name !== '/dev/null' && !seen.has(name)) { seen.add(name); files++; }
+      } else if (line.startsWith('+') && !line.startsWith('+++')) {
+        added++;
+      } else if (line.startsWith('-') && !line.startsWith('---')) {
+        removed++;
+      }
+    }
+    if (!files && !added && !removed) return null;
+    return { files: Math.max(files, 1), added, removed };
+  }
+
+  function formatContextPill(usage) {
+    if (!usage || !usage.contextTokens) return null;
+    const used = formatGoalTokens(usage.contextTokens);
+    if (usage.contextWindow > 0) {
+      const pct = Math.min(100, Math.round((usage.contextTokens * 100) / usage.contextWindow));
+      const win = formatGoalTokens(usage.contextWindow);
+      const tone = pct >= 90 ? 'bad' : pct >= 75 ? 'warn' : 'muted';
+      const parts = [`Context: ${pct}% (${used} / ${win})`];
+      if (usage.cachedInputTokens > 0) parts.push(`Cached: ${formatGoalTokens(usage.cachedInputTokens)}`);
+      if (usage.totalTokens > 0) parts.push(`Session total: ${formatGoalTokens(usage.totalTokens)}`);
+      return { text: `${pct}% ctx`, title: parts.join(' · '), tone };
+    }
+    return { text: `${used} ctx`, title: `Context tokens: ${used}`, tone: 'muted' };
+  }
+
+  function formatWindowSpan(mins) {
+    if (!Number.isFinite(mins) || mins <= 0) return '';
+    if (mins >= 1440 && mins % 1440 === 0) return `${mins / 1440}d`;
+    if (mins >= 60 && mins % 60 === 0) return `${mins / 60}h`;
+    return `${mins}m`;
+  }
+
+  function formatRateLimitsPill(rl) {
+    if (!rl) return null;
+    const windows = [];
+    for (const w of [rl.primary, rl.secondary]) {
+      if (!w || typeof w.usedPercent !== 'number') continue;
+      const pct = Math.max(0, Math.min(100, Math.round(w.usedPercent)));
+      const span = formatWindowSpan(w.windowDurationMins) || (windows.length === 0 ? '5h' : '7d');
+      windows.push({ pct, span, resetsAt: w.resetsAt || 0 });
+    }
+    if (!windows.length) return null;
+    const top = windows.reduce((best, w) => w.pct > best.pct ? w : best, windows[0]);
+    const tone = top.pct >= 90 ? 'bad' : top.pct >= 75 ? 'warn' : 'muted';
+    const title = windows.map(w => {
+      const reset = w.resetsAt > 0 ? ` (resets ${new Date(w.resetsAt * 1000).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })})` : '';
+      return `${w.span}: ${w.pct}% used${reset}`;
+    }).join(' · ');
+    return { text: `${top.span} ${top.pct}%`, title: (rl.limitName ? rl.limitName + ' — ' : '') + title, tone };
+  }
+
+  const api = { HOST_REPLAYS, emptyBox, briefIsProse, thoughtGist, postFolds, swarmWord, swarmBoardAsked, isBoardShortcut, isOpenBoardHint, filterBoardPosts, sortBoardMembers, boardMemberState, boardOverview, parseShellArgs, mcpAsked, mcpStatusInfo, mcpSummaryNote, goalStatusInfo, formatGoalMeta, normalizeStepStatus, normalizeSteps, stepsSummary, stepWindow, diffSummary, formatContextPill, formatRateLimitsPill, workingText, cellKind, mathAt, ChatModel, timeLabel, since, pauseBefore, PAUSE_MS, LineReader, Wire, toolBrief, textOf, commandQuery, matchCommands, modelInForce, shortModel, lineDiff, runOverview, alwaysOffer, planExits, planText, liveStep, taskRunning, asks, offeredCommands, renameAsked, skillsAsked, skillsNote, reloadNote, modelLabel, Recall, filterSessions, ago, startsOver, clampWide, diffKind };
   if (typeof module !== 'undefined' && module.exports) { module.exports = api; return; }
 
   // ================= the page side =================
@@ -1591,6 +1716,8 @@
 
     // The composer is one card: what is attached, the message, and under it the session's settings and the send button.
     const compose = h('div', 'chat-compose');
+    const diffBar = h('div', 'diff-bar');
+    diffBar.hidden = true;
     const stepsBar = h('div', 'steps-bar');
     stepsBar.hidden = true;
     const goalBar = h('div', 'goal-bar');
@@ -1609,6 +1736,13 @@
     const row = h('div', 'composer-row');
     const pick = label => { const s = document.createElement('select'); s.className = 'pick'; s.title = label; s.setAttribute('aria-label', label); s.hidden = true; return s; };
     const modelPick = pick('Model'), effortPick = pick('Effort'), modePick = pick('Permission mode');
+    const ctxPill = h('span', 'meta-pill');
+    ctxPill.hidden = true;
+    const ratePill = h('span', 'meta-pill');
+    ratePill.hidden = true;
+    const diffPill = h('button', 'meta-pill diff-pill');
+    diffPill.type = 'button';
+    diffPill.hidden = true;
     const stateText = h('span', 'composer-state');
     const action = h('button', 'chat-send');
     action.type = 'button';
@@ -1624,7 +1758,7 @@
     addImage.title = 'Attach image or PDF';
     addImage.innerHTML = '<svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path d="M8 3v10M3 8h10" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>';
     addImage.hidden = true;
-    row.append(addImage, picker, modelPick, effortPick, modePick, stateText, action);
+    row.append(addImage, picker, modelPick, effortPick, modePick, diffPill, ctxPill, ratePill, stateText, action);
     card.append(menu, shelf, input, row);
     // Back to the latest message, for a reader who has scrolled up; it carries a dot once something new has come below.
     const toLatest = h('button', 'chat-to-latest');
@@ -1633,12 +1767,13 @@
     toLatest.setAttribute('aria-label', 'Jump to the latest message');
     toLatest.innerHTML = '<svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path d="M8 3v10M3.5 8.5 8 13l4.5-4.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>';
     toLatest.hidden = true;
-    compose.append(toLatest, stepsBar, goalBar, card);
+    compose.append(toLatest, diffBar, stepsBar, goalBar, card);
     el.append(scroll, compose);
 
     const ARROW = '<svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path d="M8 13V3.5M3.5 8 8 3.5 12.5 8" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>';
     const SQUARE = '<svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><rect x="4" y="4" width="8" height="8" rx="1.5" fill="currentColor"/></svg>';
-    let shots = [], nextShot = 1, preparing = false, hostTakesImages = false, pickedModel = '', drawnCatalog = null, menuItems = [], menuActive = 0, menuClosedFor = null, goalExpanded = false, goalBusy = false, goalClearArmed = false, goalClearTimer = 0, stepsExpanded = !opts.touch, stepsDismissedRev = -1;
+    let shots = [], nextShot = 1, preparing = false, hostTakesImages = false, pickedModel = '', drawnCatalog = null, menuItems = [], menuActive = 0, menuClosedFor = null, goalExpanded = false, goalBusy = false, goalClearArmed = false, goalClearTimer = 0, stepsExpanded = !opts.touch, stepsDismissedRev = -1, diffExpanded = false;
+    diffPill.addEventListener('click', () => { diffExpanded = !diffExpanded; paintMeta(); });
 
     const sendLine = line => { if (ws && ws.readyState === WebSocket.OPEN) { ws.send(JSON.stringify({ type: 'input', data: line + '\n' })); return true; } return false; };
 
@@ -1907,9 +2042,60 @@
       input.disabled = state === 'ended';
       input.placeholder = !choosing ? 'Message ' + model.catalog.agent : opts.touch ? 'Type to filter' : 'Type to filter, Enter to open, Esc to close';
       paintPickers(state);
+      paintMeta();
       paintSteps();
       paintGoal();
       if (mcpOpen) syncMcpTurnState();
+    }
+
+    function paintMeta() {
+      const ctx = formatContextPill(model.usage);
+      if (ctx) {
+        ctxPill.hidden = false;
+        ctxPill.textContent = ctx.text;
+        ctxPill.title = ctx.title;
+        ctxPill.className = 'meta-pill ' + ctx.tone;
+      } else {
+        ctxPill.hidden = true;
+      }
+      const rl = formatRateLimitsPill(model.rateLimits);
+      if (rl) {
+        ratePill.hidden = false;
+        ratePill.textContent = rl.text;
+        ratePill.title = rl.title;
+        ratePill.className = 'meta-pill ' + rl.tone;
+      } else {
+        ratePill.hidden = true;
+      }
+      const ds = diffSummary(model.turnDiff);
+      if (ds) {
+        diffPill.hidden = false;
+        diffPill.textContent = `+${ds.added} -${ds.removed} · ${ds.files} ${ds.files === 1 ? 'file' : 'files'}`;
+        diffPill.title = diffExpanded ? 'Hide turn diff' : 'Show turn diff';
+        diffPill.classList.toggle('open', diffExpanded);
+      } else {
+        diffPill.hidden = true;
+        diffExpanded = false;
+      }
+      diffBar.textContent = '';
+      if (!ds || !diffExpanded) {
+        diffBar.hidden = true;
+        return;
+      }
+      diffBar.hidden = false;
+      const head = h('div', 'diff-bar-head');
+      head.append(h('span', 'diff-bar-title', `Turn diff · ${ds.files} ${ds.files === 1 ? 'file' : 'files'} (+${ds.added} -${ds.removed})`));
+      const close = h('button', 'steps-dismiss', '×');
+      close.type = 'button';
+      close.title = 'Close diff';
+      close.setAttribute('aria-label', 'Close diff');
+      close.addEventListener('click', () => { diffExpanded = false; paintMeta(); });
+      head.appendChild(close);
+      const box = h('div', 'diff diff-bar-body');
+      const lines = model.turnDiff.split('\n');
+      for (const line of lines.slice(0, 400)) box.appendChild(h('div', 'diff-line ' + diffKind(line), line));
+      if (lines.length > 400) box.appendChild(h('div', 'diff-line same', `… ${lines.length - 400} more lines`));
+      diffBar.append(head, box);
     }
 
     function disarmGoalClear() {
@@ -2369,6 +2555,8 @@
         const text = item.result.text.trim();
         if (!item.result.error && text.length <= 160 && !text.includes('\n')) { if (text) body.appendChild(h('div', 'tool-verdict', text)); }
         else body.appendChild(h('pre', 'tool-result' + (item.result.error ? ' error' : ''), clip(item.result.text, 12000)));
+      } else if (item.liveOutput) {
+        body.appendChild(h('pre', 'tool-result tool-live-out', clip(item.liveOutput, 12000)));
       }
       if (!body.firstChild) fresh.classList.add('bare');
       fresh.appendChild(body);
@@ -4621,6 +4809,9 @@
           }
           else if (msg.type === 'settings') { hostTakesImages = true; model.setSettings(msg); }
           else if (msg.type === 'goal') { goalBusy = false; disarmGoalClear(); model.setGoal(msg); }
+          else if (msg.type === 'usage') { model.setUsage(msg); }
+          else if (msg.type === 'rate_limits') { model.setRateLimits(msg); }
+          else if (msg.type === 'turn_diff') { model.setTurnDiff(msg); }
           else if (msg.type === 'title') post({ type: 'title', id, title: msg.title });
           else if (msg.type === 'exit') { model.exited(msg.code); closed = true; if (boardOpen) renderBoard(); post({ type: 'exit', id, code: msg.code }); }
           schedule();
