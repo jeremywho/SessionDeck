@@ -50,6 +50,101 @@ internal sealed class ChatStream
     /// <summary>The host's requests to reload skills and plugins carry this prefix: each is answered to the viewer that asked.</summary>
     public const string ReloadPrefix = "sd-reload-";
 
+    /// <summary>The host's live MCP control requests carry this prefix: each is answered to the viewer that asked.</summary>
+    public const string McpPrefix = "sd-mcp-";
+
+    public static string McpStatusLine(string id) =>
+        JsonSerializer.Serialize(new { type = "control_request", request_id = id, request = new { subtype = "mcp_status" } });
+
+    public static string McpToggleLine(string id, string serverName, bool enabled) =>
+        JsonSerializer.Serialize(new { type = "control_request", request_id = id, request = new { subtype = "mcp_toggle", serverName, enabled } });
+
+    public static string McpReconnectLine(string id, string serverName) =>
+        JsonSerializer.Serialize(new { type = "control_request", request_id = id, request = new { subtype = "mcp_reconnect", serverName } });
+
+    public static bool McpAnswer(JsonElement line, out string id, out string error, out JsonElement answer)
+    {
+        id = error = "";
+        answer = default;
+        if (Text(line, "type") != "control_response" || !line.TryGetProperty("response", out var response)) return false;
+        id = Text(response, "request_id");
+        if (!id.StartsWith(McpPrefix, StringComparison.Ordinal)) return false;
+        if (Text(response, "subtype") != "success")
+            error = Text(response, "error") is { Length: > 0 } why ? why : "MCP request failed.";
+        else
+            response.TryGetProperty("response", out answer);
+        return true;
+    }
+
+    public static byte[] ClaudeMcpFrame(string request, JsonElement answer)
+    {
+        var servers = new List<object>();
+        JsonElement list = default;
+        if (answer.ValueKind == JsonValueKind.Object)
+        {
+            if (answer.TryGetProperty("mcpServers", out var s1) && s1.ValueKind == JsonValueKind.Array) list = s1;
+            else if (answer.TryGetProperty("servers", out var s2) && s2.ValueKind == JsonValueKind.Array) list = s2;
+        }
+        else if (answer.ValueKind == JsonValueKind.Array) list = answer;
+
+        if (list.ValueKind == JsonValueKind.Array)
+            foreach (var s in list.EnumerateArray())
+            {
+                string name = Text(s, "name");
+                if (name.Length == 0) continue;
+                string status = Text(s, "status");
+                bool disabled = string.Equals(status, "disabled", StringComparison.OrdinalIgnoreCase);
+                bool needsAuth = string.Equals(status, "needs-auth", StringComparison.OrdinalIgnoreCase) || string.Equals(status, "needs_auth", StringComparison.OrdinalIgnoreCase);
+                bool connected = string.Equals(status, "connected", StringComparison.OrdinalIgnoreCase);
+                string err = Text(s, "error");
+                string transport = "stdio", url = "", command = "", scope = Text(s, "scope");
+                if (scope.Length == 0) scope = "session";
+                if (s.TryGetProperty("config", out var cfg) && cfg.ValueKind == JsonValueKind.Object)
+                {
+                    string t = Text(cfg, "type");
+                    if (t.Length > 0) transport = t;
+                    url = Text(cfg, "url");
+                    command = Text(cfg, "command");
+                    if (url.Length > 0 && t.Length == 0) transport = "http";
+                }
+                var tools = new List<object>();
+                if (s.TryGetProperty("tools", out var ts) && ts.ValueKind == JsonValueKind.Array)
+                    foreach (var t in ts.EnumerateArray())
+                    {
+                        string tn = t.ValueKind == JsonValueKind.String ? (t.GetString() ?? "") : Text(t, "name");
+                        if (tn.Length > 0) tools.Add(new { name = tn, description = t.ValueKind == JsonValueKind.Object ? Text(t, "description") : "" });
+                    }
+                servers.Add(new
+                {
+                    name,
+                    scope,
+                    transport,
+                    url,
+                    command,
+                    disabled,
+                    needsAuth,
+                    connected,
+                    status,
+                    error = err,
+                    editable = false,
+                    canToggle = true,
+                    canReconnect = true,
+                    tools,
+                });
+            }
+        return Encoding.UTF8.GetBytes(JsonSerializer.Serialize(new
+        {
+            type = "mcp",
+            request,
+            ok = true,
+            agent = "Claude",
+            live = true,
+            canToggle = true,
+            canReconnect = true,
+            servers,
+        }));
+    }
+
     public static string ReloadPluginsLine(string id) =>
         JsonSerializer.Serialize(new { type = "control_request", request_id = id, request = new { subtype = "reload_plugins" } });
 
@@ -176,10 +271,13 @@ internal sealed class ChatStream
                 if (_openRequests.Count == 0) Status(record, "busy", now);
                 break;
             case "control_request":
-                if (line.TryGetProperty("request", out var request) && Text(request, "subtype") == "can_use_tool")
+                if (line.TryGetProperty("request", out var request) && Text(request, "subtype") is "can_use_tool" or "elicitation")
                 {
                     _openRequests.Add(Text(line, "request_id"));
-                    if (Text(request, "tool_name") is { Length: > 0 } asked) record.LastTool = asked;
+                    string asked = Text(request, "subtype") == "elicitation"
+                        ? (Text(request, "mcp_server_name") is { Length: > 0 } srv ? $"MCP:{srv}" : "MCP")
+                        : Text(request, "tool_name");
+                    if (asked.Length > 0) record.LastTool = asked;
                     record.LastEvent = "PermissionRequest";
                     Status(record, "waiting", now);
                 }
@@ -286,6 +384,7 @@ internal sealed class ChatStream
             w.WriteStartObject();
             w.WriteString("type", "catalog");
             w.WriteBoolean("reload", true);
+            w.WriteBoolean("mcp", true);
             w.WriteStartArray("models");
             foreach (var m in _models)
             {
@@ -492,7 +591,7 @@ internal sealed class ChatStream
     {
         if (Text(line, "type") != "control_request" || !line.TryGetProperty("request", out var request)) return null;
         string subtype = Text(request, "subtype");
-        if (subtype == "can_use_tool") return null;
+        if (subtype is "can_use_tool" or "elicitation") return null;
         return JsonSerializer.Serialize(new
         {
             type = "control_response",

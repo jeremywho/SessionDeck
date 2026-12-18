@@ -803,6 +803,7 @@ internal static class HostProgram
             else if (unproven) return;
             if (ChatStream.RenameAnswer(root, out string renameId, out string renameError)) { Renamed(renameId, renameError); return; }
             if (ChatStream.ReloadAnswer(root, out string reloadId, out string reloadError, out var reloadAnswer)) { Reloaded(reloadId, reloadError, reloadAnswer); return; }
+            if (ChatStream.McpAnswer(root, out string mcpId, out string mcpError, out var mcpAnswer)) { McpAnswered(mcpId, mcpError, mcpAnswer); return; }
             lock (_record)
             {
                 string title = _record.Title;
@@ -1060,6 +1061,19 @@ internal static class HostProgram
                     else ReloadCommands(client, request);
                     break;
                 }
+                case "mcp":
+                {
+                    if (_pipe == null) return;
+                    string request = Text(root, "request");
+                    if (_exited)
+                    {
+                        client.Out.Writer.TryWrite((true, Encoding.UTF8.GetBytes(JsonSerializer.Serialize(new { type = "mcp", request, ok = false, error = "The session has ended." }))));
+                        break;
+                    }
+                    if (_agent != null) Agent(c => c.Mcp(request, root, client.Tag));
+                    else ClaudeMcp(client, request, root);
+                    break;
+                }
                 case "input":
                     if (_exited) return;
                     if (_pipe != null)
@@ -1189,6 +1203,8 @@ internal static class HostProgram
     static int _renameCount;
     static readonly Dictionary<string, (Client Client, string Request, Dictionary<string, string> Before)> Reloads = new(StringComparer.Ordinal);
     static int _reloadCount;
+    static readonly Dictionary<string, (Client Client, string Request, bool FollowWithStatus)> McpCalls = new(StringComparer.Ordinal);
+    static int _mcpCount;
 
     /// <summary>
     /// <c>{"type":"rename","request":"…","name":"…"}</c>: name the session, answered to the asking
@@ -1252,6 +1268,59 @@ internal static class HostProgram
             after.Keys.Where(k => !asked.Before.ContainsKey(k)).OrderBy(k => k, StringComparer.Ordinal),
             asked.Before.Keys.Where(k => !after.ContainsKey(k)).OrderBy(k => k, StringComparer.Ordinal),
             after.Where(kv => asked.Before.TryGetValue(kv.Key, out var prev) && prev != kv.Value).Select(kv => kv.Key).OrderBy(k => k, StringComparer.Ordinal))));
+    }
+
+    static void ClaudeMcp(Client client, string request, JsonElement ask)
+    {
+        string action = Text(ask, "action");
+        string name = Text(ask, "name") is { Length: > 0 } n ? n : Text(ask, "serverName");
+        string id, line;
+        bool follow = false;
+        if (action == "toggle" && name.Length > 0)
+        {
+            bool enabled = !(ask.TryGetProperty("disabled", out var d) && d.ValueKind == JsonValueKind.True);
+            if (ask.TryGetProperty("enabled", out var e) && e.ValueKind is JsonValueKind.True or JsonValueKind.False) enabled = e.GetBoolean();
+            lock (McpCalls) { id = ChatStream.McpPrefix + ++_mcpCount; McpCalls[id] = (client, request, true); }
+            line = ChatStream.McpToggleLine(id, name, enabled);
+            follow = true;
+        }
+        else if (action == "reconnect" && name.Length > 0)
+        {
+            lock (McpCalls) { id = ChatStream.McpPrefix + ++_mcpCount; McpCalls[id] = (client, request, true); }
+            line = ChatStream.McpReconnectLine(id, name);
+            follow = true;
+        }
+        else if (action is "" or "status" or "list")
+        {
+            lock (McpCalls) { id = ChatStream.McpPrefix + ++_mcpCount; McpCalls[id] = (client, request, false); }
+            line = ChatStream.McpStatusLine(id);
+        }
+        else
+        {
+            client.Out.Writer.TryWrite((true, Encoding.UTF8.GetBytes(JsonSerializer.Serialize(new { type = "mcp", request, ok = false, error = $"Unsupported MCP action: {action}" }))));
+            return;
+        }
+        _ = follow;
+        WriteChatInput(line);
+    }
+
+    static void McpAnswered(string id, string error, JsonElement answer)
+    {
+        (Client Client, string Request, bool FollowWithStatus) asked;
+        lock (McpCalls) if (!McpCalls.Remove(id, out asked)) return;
+        if (error.Length > 0)
+        {
+            asked.Client.Out.Writer.TryWrite((true, Encoding.UTF8.GetBytes(JsonSerializer.Serialize(new { type = "mcp", request = asked.Request, ok = false, error }))));
+            return;
+        }
+        if (asked.FollowWithStatus)
+        {
+            string statusId;
+            lock (McpCalls) { statusId = ChatStream.McpPrefix + ++_mcpCount; McpCalls[statusId] = (asked.Client, asked.Request, false); }
+            WriteChatInput(ChatStream.McpStatusLine(statusId));
+            return;
+        }
+        asked.Client.Out.Writer.TryWrite((true, ChatStream.ClaudeMcpFrame(asked.Request, answer)));
     }
 
     /// <summary>

@@ -637,4 +637,30 @@ public class ChatStreamTests : IDisposable
         Assert.True(ChatStream.ReloadAnswer(Line("""{"type":"control_response","response":{"subtype":"error","request_id":"sd-reload-2","error":"busy"}}"""), out string id2, out string err2, out _));
         Assert.Equal(("sd-reload-2", "busy"), (id2, err2));
     }
+
+    [Fact]
+    public void Claude_mcp_requests_and_elicitation_requests_are_handled_and_never_auto_declined()
+    {
+        var chat = new ChatStream();
+        var record = new HostRecord();
+
+        // Elicitation control_request is NOT auto-declined and moves session to waiting
+        var elicit = Line("""{"type":"control_request","request_id":"req-e1","request":{"subtype":"elicitation","mcp_server_name":"github","message":"Pick repo","mode":"form","requested_schema":{"type":"object","properties":{"repo":{"type":"string","enum":["a","b"]}}}}}""");
+        Assert.Null(ChatStream.Decline(elicit));
+        chat.Apply(elicit, record, T0);
+        Assert.Equal(("waiting", "MCP:github"), (record.AgentStatus, record.LastTool));
+
+        // MCP status / toggle / reconnect builders & frame normalizer
+        var st = Line(ChatStream.McpStatusLine("sd-mcp-1"));
+        Assert.Equal("mcp_status", st.GetProperty("request").GetProperty("subtype").GetString());
+        var tg = Line(ChatStream.McpToggleLine("sd-mcp-2", "github", false));
+        Assert.Equal(("mcp_toggle", "github", false), (tg.GetProperty("request").GetProperty("subtype").GetString(), tg.GetProperty("request").GetProperty("serverName").GetString(), tg.GetProperty("request").GetProperty("enabled").GetBoolean()));
+
+        Assert.True(ChatStream.McpAnswer(Line("""{"type":"control_response","response":{"subtype":"success","request_id":"sd-mcp-1","response":{"mcpServers":[{"name":"github","status":"connected","config":{"type":"http","url":"https://api.github.com/mcp"},"tools":[{"name":"search","description":"Search"}]}]}}}"""), out string id, out string err, out var ans));
+        Assert.Equal(("sd-mcp-1", ""), (id, err));
+        var frame = Line(Encoding.UTF8.GetString(ChatStream.ClaudeMcpFrame("m1", ans)));
+        Assert.Equal(("mcp", "m1", true, "Claude"), (frame.GetProperty("type").GetString(), frame.GetProperty("request").GetString(), frame.GetProperty("ok").GetBoolean(), frame.GetProperty("agent").GetString()));
+        var srv = frame.GetProperty("servers")[0];
+        Assert.Equal(("github", "http", true, true), (srv.GetProperty("name").GetString(), srv.GetProperty("transport").GetString(), srv.GetProperty("canToggle").GetBoolean(), srv.GetProperty("canReconnect").GetBoolean()));
+    }
 }

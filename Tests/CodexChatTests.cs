@@ -780,4 +780,33 @@ public class CodexChatTests
         var qFx = chat.FromCli(J(Note("thread/queue/changed", """{"threadId":"THREAD","queuedSubmissions":[{"id":"q1"},{"id":"q2"}]}""".Replace("THREAD", Thread))), record, T0);
         Assert.Equal(("queue", 2), (Type(Of(qFx.Single(e => e.Kind == ChatEffectKind.Frame))), Of(qFx.Single(e => e.Kind == ChatEffectKind.Frame)).GetProperty("count").GetInt32()));
     }
+
+    [Fact]
+    public void Codex_mcp_status_reload_and_mcp_elicitation_round_trip_cleanly()
+    {
+        var (chat, record) = Open();
+
+        // Reload chains config/mcpServer/reload -> mcpServerStatus/list -> mcp reply frame
+        var reloadReq = Sent(chat.Mcp("m1", J("""{"type":"mcp","request":"m1","action":"reload"}"""), "v1")).Single();
+        Assert.Equal("config/mcpServer/reload", Method(reloadReq));
+        var listReq = Sent(chat.FromCli(J(Response(Id(reloadReq), "{}")), record, T0)).Single();
+        Assert.Equal("mcpServerStatus/list", Method(listReq));
+        var listed = chat.FromCli(J(Response(Id(listReq), """{"data":[{"name":"linear","authStatus":"loggedIn","tools":{"list_issues":{"description":"List issues"}}}]}""")), record, T0);
+        var reply = listed.Single(e => e.Kind == ChatEffectKind.Reply);
+        var mcpFrame = J(Encoding.UTF8.GetString(reply.Data));
+        Assert.Equal(("v1", "mcp", "m1", true, "Codex"), (reply.Tag, Type(mcpFrame), mcpFrame.GetProperty("request").GetString(), mcpFrame.GetProperty("ok").GetBoolean(), mcpFrame.GetProperty("agent").GetString()));
+        Assert.Equal("linear", mcpFrame.GetProperty("servers")[0].GetProperty("name").GetString());
+
+        // MCP elicitation request becomes AskUserQuestion and answers with { action: "accept", content: { env: "prod" } }
+        var asked = chat.FromCli(J("""{"id":99,"method":"mcpServer/elicitation/request","params":{"serverName":"deploy","message":"Choose target","requestedSchema":{"type":"object","properties":{"env":{"type":"string","title":"Environment","enum":["beta","prod"]}}}}}"""), record, T0);
+        var card = Kept(asked).Single();
+        Assert.Equal(("control_request", "AskUserQuestion"), (Type(card), card.GetProperty("request").GetProperty("tool_name").GetString()));
+        string reqId = card.GetProperty("request_id").GetString()!;
+        Assert.Equal("waiting", record.AgentStatus);
+
+        var answered = chat.FromViewer(J("""{"type":"control_response","response":{"subtype":"success","request_id":"REQ","response":{"behavior":"allow","updatedInput":{"answers":{"Environment":"prod"},"elicit":{"env":"prod"}}}}}""".Replace("REQ", reqId)), record, T0);
+        var cliRes = Sent(answered).Single();
+        Assert.Equal(99, cliRes.GetProperty("id").GetInt32());
+        Assert.Equal(("accept", "prod"), (cliRes.GetProperty("result").GetProperty("action").GetString(), cliRes.GetProperty("result").GetProperty("content").GetProperty("env").GetString()));
+    }
 }

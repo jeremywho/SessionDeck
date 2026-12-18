@@ -34,8 +34,8 @@ internal sealed class CodexChat : IChatAgent
     readonly string? _attachmentsDir;
     readonly int _budget;
     readonly Dictionary<long, Pending> _pending = new();
-    /// <summary>Requests for approval the app server is waiting on, by the id a viewer answers with: the JSON-RPC id, and whether it is for a file change.</summary>
-    readonly Dictionary<string, (JsonElement Id, bool File)> _open = new(StringComparer.Ordinal);
+    /// <summary>Requests for approval or elicitation the app server is waiting on, by the id a viewer answers with.</summary>
+    readonly Dictionary<string, (JsonElement Id, bool File, bool Elicit)> _open = new(StringComparer.Ordinal);
     readonly HashSet<string> _toolsShown = new(StringComparer.Ordinal);
     /// <summary>For the first message of a page already given out: the cursor of the page before it (null when there is none).</summary>
     readonly Dictionary<string, string?> _pageBefore = new(StringComparer.Ordinal);
@@ -161,12 +161,17 @@ internal sealed class CodexChat : IChatAgent
                 string key = Text(response, "request_id");
                 if (!_open.Remove(key, out var asked)) break;
                 bool allow = false, always = false;
-                if (Get(response, "response", out var answer) && answer.ValueKind == JsonValueKind.Object)
+                JsonElement answer = default;
+                if (Get(response, "response", out var ans) && ans.ValueKind == JsonValueKind.Object)
                 {
-                    allow = Text(answer, "behavior") == "allow";
+                    answer = ans;
+                    allow = Text(answer, "behavior") == "allow" || Text(answer, "action") == "accept";
                     always = Get(answer, "updatedPermissions", out var kept) && kept.ValueKind == JsonValueKind.Array && kept.GetArrayLength() > 0;
                 }
-                effects.Add(new Effect(Kind.ToCli, JsonSerializer.SerializeToUtf8Bytes(new { id = asked.Id, result = new { decision = allow ? always ? "acceptForSession" : "accept" : "decline" } })));
+                object cliResult = asked.Elicit
+                    ? (allow ? (object)new { action = "accept", content = ExtractElicitContent(answer) } : new { action = "decline" })
+                    : new { decision = allow ? always ? "acceptForSession" : "accept" : "decline" };
+                effects.Add(new Effect(Kind.ToCli, JsonSerializer.SerializeToUtf8Bytes(new { id = asked.Id, result = cliResult })));
                 effects.Add(new Effect(Kind.Durable, Encoding.UTF8.GetBytes(line.GetRawText())));
                 if (_open.Count == 0) Status(record, "busy", now);
                 break;
@@ -264,6 +269,19 @@ internal sealed class CodexChat : IChatAgent
     {
         Call("skills/list", new { cwds = new[] { _cwd }, forceReload = true }, new Pending("skills_reload", request, tag, Before: new Dictionary<string, string>(_skills, StringComparer.Ordinal))),
     };
+
+    public List<Effect> Mcp(string request, JsonElement ask, string tag)
+    {
+        string action = Text(ask, "action");
+        if (action is "reconnect" or "reload")
+            return new() { Call("config/mcpServer/reload", new { }, new Pending("mcp_reload", request, tag)) };
+        if (action is "" or "status" or "list")
+            return new() { Call("mcpServerStatus/list", new { }, new Pending("mcp_status", request, tag)) };
+        return new()
+        {
+            new Effect(Kind.Reply, Encoding.UTF8.GetBytes(JsonSerializer.Serialize(new { type = "mcp", request, ok = false, error = $"Codex MCP supports status and reload (not {action})." })), tag),
+        };
+    }
 
     bool TrySlashCommand(JsonElement content, HostRecord record, DateTime now, List<Effect> effects)
     {
@@ -476,6 +494,14 @@ internal sealed class CodexChat : IChatAgent
             case "skills/changed":
                 effects.Add(Call("skills/list", new { cwds = new[] { _cwd }, forceReload = true }, new Pending("skills")));
                 break;
+            case "mcpServer/startupStatus/updated":
+            {
+                string srv = Text(p, "name"), st = Text(p, "status");
+                string err = Text(p, "error") is { Length: > 0 } e1 ? e1 : Text(p, "failureReason");
+                if (srv.Length > 0 && st is "failed" or "errored" && err.Length > 0)
+                    effects.Add(Durable(new { type = "host", subtype = "stderr", text = $"MCP server {srv} failed: {err}" }));
+                break;
+            }
             case "item/autoApprovalReview/started":
             {
                 string targetId = Text(p, "targetItemId");
@@ -663,9 +689,14 @@ internal sealed class CodexChat : IChatAgent
         _waiting.RemoveAt(0);
     }
 
-    /// <summary>The app server asks something of its client. An approval goes to the viewers; anything else is declined, because an unanswered request holds the turn for good.</summary>
+    /// <summary>The app server asks something of its client. Approvals and MCP elicitations go to viewers; anything else is declined, because an unanswered request holds the turn for good.</summary>
     void Asked(JsonElement id, string method, JsonElement p, HostRecord record, DateTime now, List<Effect> effects)
     {
+        if (method == "mcpServer/elicitation/request")
+        {
+            Elicited(id, p, record, now, effects);
+            return;
+        }
         bool file = method == "item/fileChange/requestApproval";
         if (!file && method != "item/commandExecution/requestApproval")
         {
@@ -674,7 +705,7 @@ internal sealed class CodexChat : IChatAgent
         }
         string key = RequestPrefix + id.GetRawText().Trim('"');
         string item = Text(p, "itemId"), command = Command(p);
-        _open[key] = (id.Clone(), file);
+        _open[key] = (id.Clone(), file, false);
         // What "always" means is Codex's own: the same command again, or any file change, for the rest of the session.
         object remember = file
             ? new[] { (object)new { type = "setMode", mode = "acceptEdits", destination = "session" } }
@@ -687,6 +718,72 @@ internal sealed class CodexChat : IChatAgent
         record.LastTool = file ? "Edit" : "Shell";
         record.LastEvent = "PermissionRequest";
         Status(record, "waiting", now);
+    }
+
+    void Elicited(JsonElement id, JsonElement p, HostRecord record, DateTime now, List<Effect> effects)
+    {
+        string key = RequestPrefix + "e-" + id.GetRawText().Trim('"');
+        string server = Text(p, "serverName");
+        string message = Text(p, "message");
+        string url = Text(p, "url");
+        var questions = new List<object>();
+        if (Get(p, "requestedSchema", out var schema) && schema.ValueKind == JsonValueKind.Object && Get(schema, "properties", out var props) && props.ValueKind == JsonValueKind.Object)
+        {
+            foreach (var prop in props.EnumerateObject())
+            {
+                if (prop.Value.ValueKind != JsonValueKind.Object) continue;
+                string label = Text(prop.Value, "title") is { Length: > 0 } t ? t : Text(prop.Value, "description") is { Length: > 0 } d ? d : prop.Name;
+                var options = new List<object>();
+                if (Get(prop.Value, "enum", out var en) && en.ValueKind == JsonValueKind.Array)
+                    foreach (var v in en.EnumerateArray())
+                        if (v.ValueKind == JsonValueKind.String && v.GetString() is { Length: > 0 } s) options.Add(new { id = s, label = s });
+                if (options.Count == 0 && Text(prop.Value, "type") == "boolean")
+                {
+                    options.Add(new { id = "true", label = "Yes" });
+                    options.Add(new { id = "false", label = "No" });
+                }
+                questions.Add(new { key = prop.Name, header = server.Length > 0 ? $"MCP: {server}" : "MCP", question = label, options, multiSelect = false });
+            }
+        }
+        if (questions.Count == 0)
+        {
+            string prompt = message.Length > 0 ? message : $"MCP server {server} requests confirmation.";
+            if (url.Length > 0) prompt += $"\n{url}";
+            questions.Add(new { key = "confirm", header = server.Length > 0 ? $"MCP: {server}" : "MCP", question = prompt, options = new[] { new { id = "accept", label = "Accept" } }, multiSelect = false });
+        }
+        _open[key] = (id.Clone(), false, true);
+        var input = new { questions };
+        effects.Add(Durable(new
+        {
+            type = "control_request",
+            request_id = key,
+            request = new { subtype = "can_use_tool", tool_name = "AskUserQuestion", tool_use_id = key, description = message, input, permission_suggestions = Array.Empty<object>() },
+        }));
+        record.LastTool = "AskUserQuestion";
+        record.LastEvent = "PermissionRequest";
+        Status(record, "waiting", now);
+    }
+
+    static Dictionary<string, object?> ExtractElicitContent(JsonElement answer)
+    {
+        var content = new Dictionary<string, object?>(StringComparer.Ordinal);
+        if (answer.ValueKind != JsonValueKind.Object) return content;
+        if (Get(answer, "content", out var direct) && direct.ValueKind == JsonValueKind.Object)
+        {
+            foreach (var prop in direct.EnumerateObject()) content[prop.Name] = prop.Value.Clone();
+            return content;
+        }
+        if (Get(answer, "updatedInput", out var updated) && updated.ValueKind == JsonValueKind.Object)
+        {
+            if (Get(updated, "elicit", out var elicit) && elicit.ValueKind == JsonValueKind.Object)
+            {
+                foreach (var prop in elicit.EnumerateObject()) content[prop.Name] = prop.Value.Clone();
+                return content;
+            }
+            if (Get(updated, "answers", out var answers) && answers.ValueKind == JsonValueKind.Object)
+                foreach (var prop in answers.EnumerateObject()) content[prop.Name] = prop.Value.Clone();
+        }
+        return content;
     }
 
     void Answered(Pending pending, JsonElement msg, HostRecord record, DateTime now, List<Effect> effects)
@@ -752,6 +849,22 @@ internal sealed class CodexChat : IChatAgent
                 break;
             case "rate_limits":
                 if (ok && Get(result, "rateLimits", out var rl)) SetRateLimits(rl, effects);
+                break;
+            case "mcp_reload":
+                if (!ok)
+                {
+                    effects.Add(new Effect(Kind.Reply, Encoding.UTF8.GetBytes(JsonSerializer.Serialize(new { type = "mcp", request = pending.Request, ok = false, error = why.Length > 0 ? why : "Codex did not reload MCP servers." })), pending.Tag));
+                    break;
+                }
+                effects.Add(Call("mcpServerStatus/list", new { }, new Pending("mcp_status", pending.Request, pending.Tag)));
+                break;
+            case "mcp_status":
+                if (!ok)
+                {
+                    effects.Add(new Effect(Kind.Reply, Encoding.UTF8.GetBytes(JsonSerializer.Serialize(new { type = "mcp", request = pending.Request, ok = false, error = why.Length > 0 ? why : "Codex did not list MCP servers." })), pending.Tag));
+                    break;
+                }
+                effects.Add(new Effect(Kind.Reply, CodexMcpFrame(pending.Request, result), pending.Tag));
                 break;
             case "thread":
             case "switch":
@@ -950,9 +1063,60 @@ internal sealed class CodexChat : IChatAgent
                 commands.Add(new { name = kv.Key, description = kv.Value, argumentHint = "" });
         return JsonSerializer.Serialize(new
         {
-            type = "catalog", agent = "Codex", models = _models, commands, reload = true,
+            type = "catalog", agent = "Codex", models = _models, commands, reload = true, mcp = true,
             modes = new[] { new[] { Ask, "Ask before acting", "Ask" }, new[] { Full, "Full access", "Full" }, new[] { Plan, "Plan mode", "Plan" } },
         });
+    }
+
+    static byte[] CodexMcpFrame(string request, JsonElement result)
+    {
+        var servers = new List<object>();
+        if (Get(result, "data", out var data) && data.ValueKind == JsonValueKind.Array)
+            foreach (var s in data.EnumerateArray())
+            {
+                string name = Text(s, "name");
+                if (name.Length == 0) continue;
+                string auth = Text(s, "authStatus");
+                bool needsAuth = string.Equals(auth, "notLoggedIn", StringComparison.OrdinalIgnoreCase) || string.Equals(auth, "expired", StringComparison.OrdinalIgnoreCase);
+                var tools = new List<object>();
+                if (Get(s, "tools", out var ts))
+                {
+                    if (ts.ValueKind == JsonValueKind.Object)
+                        foreach (var prop in ts.EnumerateObject())
+                            tools.Add(new { name = prop.Name, description = prop.Value.ValueKind == JsonValueKind.Object ? Text(prop.Value, "description") : "" });
+                    else if (ts.ValueKind == JsonValueKind.Array)
+                        foreach (var t in ts.EnumerateArray())
+                            if (Text(t, "name") is { Length: > 0 } tn) tools.Add(new { name = tn, description = Text(t, "description") });
+                }
+                servers.Add(new
+                {
+                    name,
+                    scope = "codex",
+                    transport = "mcp",
+                    url = "",
+                    command = "",
+                    disabled = false,
+                    needsAuth,
+                    connected = !needsAuth,
+                    status = auth.Length > 0 ? auth : "connected",
+                    error = "",
+                    editable = false,
+                    canToggle = false,
+                    canReconnect = false,
+                    tools,
+                });
+            }
+        return Encoding.UTF8.GetBytes(JsonSerializer.Serialize(new
+        {
+            type = "mcp",
+            request,
+            ok = true,
+            agent = "Codex",
+            live = true,
+            canToggle = false,
+            canReconnect = true,
+            servers,
+        }));
     }
 
     // ---- items as lines ----

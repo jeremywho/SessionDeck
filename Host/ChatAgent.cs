@@ -98,4 +98,9 @@ internal interface IChatAgent
     string GoalFrame() => "";
     /// <summary>Additional latest-state frames (usage, rate limits, live diff) sent to newly attached viewers.</summary>
     IReadOnlyList<string> StateFrames() => Array.Empty<string>();
+    /// <summary>Live MCP server status and control (toggle/reconnect/reload), where the agent exposes it.</summary>
+    List<ChatEffect> Mcp(string request, JsonElement ask, string tag) => new()
+    {
+        new ChatEffect(ChatEffectKind.Reply, System.Text.Encoding.UTF8.GetBytes(JsonSerializer.Serialize(new { type = "mcp", request, ok = false, error = "This session does not support live MCP control." })), tag),
+    };
 }

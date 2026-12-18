@@ -2101,3 +2101,34 @@ test('ChatModel tracks Guardian denied/approved reviews and server queue counts'
   m.setQueue({ count: 0 });
   assert.equal(m.queueCount, 0);
 });
+
+test('ChatModel and Wire handle Claude MCP elicitation requests and live MCP catalog flag', () => {
+  const m = new ChatModel();
+  m.setCatalog({ agent: 'Claude', models: [], commands: [], modes: [], mcp: true });
+  assert.equal(m.catalog.mcp, true);
+
+  m.durable({
+    type: 'control_request',
+    request_id: 'req-e1',
+    request: {
+      subtype: 'elicitation',
+      mcp_server_name: 'github',
+      elicitation_id: 'el-1',
+      message: 'Pick repository',
+      requested_schema: { type: 'object', properties: { repo: { type: 'string', title: 'Repo', enum: ['a', 'b'] } } },
+    },
+  });
+  const tool = m.tools.get('el-1');
+  assert.equal(tool.name, 'AskUserQuestion');
+  assert.equal(tool.request.kind, 'elicitation');
+  assert.equal(tool.input.questions[0].key, 'repo');
+
+  const acceptWire = JSON.parse(Wire.allow(tool.request, { Repo: 'b' }, null, { repo: 'b' }));
+  assert.deepEqual(acceptWire.response.response, { action: 'accept', content: { repo: 'b' } });
+  const declineWire = JSON.parse(Wire.deny(tool.request));
+  assert.deepEqual(declineWire.response.response, { action: 'decline' });
+
+  m.durable(acceptWire);
+  assert.equal(tool.request.open, false);
+  assert.equal(tool.request.decision, 'allow');
+});

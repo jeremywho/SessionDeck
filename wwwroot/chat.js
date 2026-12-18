@@ -120,7 +120,7 @@
     // Without one, times come from the session's lines alone.
     constructor(now) {
       this.now = typeof now === 'function' ? now : null;
-      this.catalog = { models: [], commands: [], modes: MODES, agent: 'Claude', reload: false, audio: false };
+      this.catalog = { models: [], commands: [], modes: MODES, agent: 'Claude', reload: false, audio: false, mcp: false };
       this.settings = { mode: '', model: '', effort: '', resume: '' };
       this.goal = null;
       this.usage = null;
@@ -272,6 +272,7 @@
         // Whether this host can have the agent read its commands and skills from disk again (`/skills reload`).
         reload: frame.reload === true,
         audio: frame.audio === true,
+        mcp: frame.mcp === true,
       };
     }
 
@@ -563,6 +564,48 @@
 
     request(line) {
       const req = line.request || {};
+      if (req.subtype === 'elicitation') {
+        const server = String(req.mcp_server_name || 'MCP');
+        const message = String(req.message || '');
+        const url = String(req.url || '');
+        const questions = [];
+        const schema = req.requested_schema && typeof req.requested_schema === 'object' ? req.requested_schema : null;
+        const props = schema && schema.properties && typeof schema.properties === 'object' ? schema.properties : null;
+        const order = Array.isArray(req.property_order) && req.property_order.length ? req.property_order : props ? Object.keys(props) : [];
+        if (props) {
+          for (const key of order) {
+            const prop = props[key];
+            if (!prop || typeof prop !== 'object') continue;
+            const label = String(prop.title || prop.description || key);
+            const options = [];
+            if (Array.isArray(prop.enum)) {
+              for (const v of prop.enum) if (typeof v === 'string' && v) options.push({ id: v, label: v });
+            } else if (prop.type === 'boolean') {
+              options.push({ id: 'true', label: 'Yes' }, { id: 'false', label: 'No' });
+            }
+            questions.push({ key, header: `MCP: ${server}`, question: label, options, multiSelect: false });
+          }
+        }
+        if (!questions.length) {
+          const prompt = (message || `MCP server ${server} requests input.`) + (url ? `\n${url}` : '');
+          questions.push({ key: 'confirm', header: `MCP: ${server}`, question: prompt, options: [{ id: 'accept', label: 'Accept' }], multiSelect: false });
+        }
+        const input = { questions };
+        const toolId = req.elicitation_id || line.request_id;
+        let tool = this.tools.get(toolId);
+        if (!tool) {
+          tool = this.add({ kind: 'tool', id: toolId, name: 'AskUserQuestion', input, result: null, request: null });
+          this.tools.set(tool.id, tool);
+        }
+        tool.request = {
+          id: line.request_id, kind: 'elicitation', elicitationId: req.elicitation_id || '',
+          input, description: message, open: true, decision: '', answers: null, suggestions: [], granted: [],
+        };
+        this.requests.set(line.request_id, tool.request);
+        tool.request.tool = tool;
+        this.touch(tool);
+        return;
+      }
       if (req.subtype !== 'can_use_tool') return;
       let tool = this.tools.get(req.tool_use_id);
       if (!tool) {
@@ -585,8 +628,13 @@
       const req = this.requests.get(r.request_id);
       if (!req) return;
       req.open = false;
-      req.decision = r.subtype === 'error' ? 'deny' : inner.behavior || 'allow';
-      req.answers = inner.updatedInput && inner.updatedInput.answers ? inner.updatedInput.answers : null;
+      if (typeof inner.action === 'string') {
+        req.decision = inner.action === 'accept' ? 'allow' : 'deny';
+        req.answers = inner.content && typeof inner.content === 'object' ? inner.content : null;
+      } else {
+        req.decision = r.subtype === 'error' ? 'deny' : inner.behavior || 'allow';
+        req.answers = inner.updatedInput && inner.updatedInput.answers ? inner.updatedInput.answers : null;
+      }
       req.granted = Array.isArray(inner.updatedPermissions) ? inner.updatedPermissions : [];
       this.touch(req.tool);
     }
@@ -686,6 +734,13 @@
         this.touch(tool);
         return;
       }
+      if (line.subtype === 'elicitation_complete') {
+        const eid = String(line.elicitation_id || '');
+        for (const [rid, req] of this.requests) {
+          if (req.open && req.kind === 'elicitation' && (!eid || req.elicitationId === eid)) this.close(rid, 'cancelled');
+        }
+        return;
+      }
       if (line.subtype === 'swarm_roster') { this.roster(line); return; }
       if (line.subtype === 'swarm_post') { this.post(line); return; }
       if (line.subtype === 'task_started' || line.subtype === 'task_progress' || line.subtype === 'task_notification') {
@@ -750,13 +805,25 @@
     // `elicit` carries exact per-field picks for ACP elicitation forms so commas in option labels stay lossless.
     allow: (request, answers, permissions, elicit) => JSON.stringify({
       type: 'control_response',
-      response: { subtype: 'success', request_id: request.id, response: Object.assign(
-        { behavior: 'allow', updatedInput: answers ? Object.assign({}, request.input, { answers }, elicit ? { elicit } : {}) : request.input },
-        permissions && permissions.length ? { updatedPermissions: permissions } : {}) },
+      response: {
+        subtype: 'success',
+        request_id: request.id,
+        response: request.kind === 'elicitation'
+          ? { action: 'accept', content: elicit || answers || {} }
+          : Object.assign(
+            { behavior: 'allow', updatedInput: answers ? Object.assign({}, request.input, { answers }, elicit ? { elicit } : {}) : request.input },
+            permissions && permissions.length ? { updatedPermissions: permissions } : {}),
+      },
     }),
     deny: (request, message) => JSON.stringify({
       type: 'control_response',
-      response: { subtype: 'success', request_id: request.id, response: { behavior: 'deny', message: message || 'The user declined this.' } },
+      response: {
+        subtype: 'success',
+        request_id: request.id,
+        response: request.kind === 'elicitation'
+          ? { action: 'decline' }
+          : { behavior: 'deny', message: message || 'The user declined this.' },
+      },
     }),
   };
 
@@ -4284,10 +4351,35 @@
     // ---- MCP server manager overlay (/mcp) ----
 
     let mcpOpen = false, mcpLoading = false, mcpBusy = false, mcpSnap = null, mcpError = '', mcpDirty = false, mcpAuthLaunched = '', mcpAdding = false, mcpConfirmRemove = '', mcpAbort = null;
-    const openedMcpTools = new Set(), mcpToolFilters = new Map();
+    const openedMcpTools = new Set(), mcpToolFilters = new Map(), mcpWaiters = new Map();
+
+    function isLiveMcp() {
+      return Boolean(model.catalog.mcp && !(opts.mcpUrl && model.catalog.agent === 'Antigravity'));
+    }
 
     function canMcp() {
-      return Boolean(opts.mcpUrl && model.catalog.agent === 'Antigravity');
+      return Boolean((opts.mcpUrl && model.catalog.agent === 'Antigravity') || model.catalog.mcp);
+    }
+
+    function sendLiveMcp(payload) {
+      return new Promise((resolve, reject) => {
+        if (!ws || ws.readyState !== WebSocket.OPEN) { reject(new Error('Not connected to session host.')); return; }
+        const request = 'm' + nextAsk++;
+        const timer = setTimeout(() => {
+          if (mcpWaiters.delete(request)) reject(new Error(`${model.catalog.agent} did not answer the MCP request.`));
+        }, 15000);
+        mcpWaiters.set(request, { resolve, reject, timer });
+        ws.send(JSON.stringify(Object.assign({ type: 'mcp', request }, payload)));
+      });
+    }
+
+    function gotMcp(msg) {
+      const waiter = mcpWaiters.get(msg.request);
+      if (!waiter) return;
+      mcpWaiters.delete(msg.request);
+      clearTimeout(waiter.timer);
+      if (msg.ok) waiter.resolve(msg);
+      else waiter.reject(new Error(msg.error || 'MCP request failed.'));
     }
 
     const mcpEl = h('section', 'mcp-panel');
@@ -4473,7 +4565,24 @@
     document.addEventListener('visibilitychange', onMcpVisibility);
 
     async function loadMcp(probe = true) {
-      if (!opts.mcpUrl || disposed) return null;
+      if (disposed) return null;
+      if (isLiveMcp()) {
+        mcpLoading = true;
+        mcpError = '';
+        renderMcp();
+        try {
+          const data = await sendLiveMcp({ action: 'status' });
+          mcpSnap = data;
+          return data;
+        } catch (err) {
+          mcpError = err && err.message ? err.message : 'Could not read MCP servers.';
+          return null;
+        } finally {
+          mcpLoading = false;
+          renderMcp();
+        }
+      }
+      if (!opts.mcpUrl) return null;
       if (mcpAbort) { try { mcpAbort.abort(); } catch { } }
       const ac = new AbortController();
       mcpAbort = ac;
@@ -4503,7 +4612,27 @@
     }
 
     async function mutateMcp(payload, onOk, onErr) {
-      if (!opts.mcpUrl || mcpBusy) return false;
+      if (mcpBusy) return false;
+      if (isLiveMcp()) {
+        mcpBusy = true;
+        mcpError = '';
+        renderMcp();
+        try {
+          const data = await sendLiveMcp(payload);
+          mcpSnap = data;
+          mcpConfirmRemove = '';
+          if (onOk) onOk(data);
+          return true;
+        } catch (err) {
+          const msg = err && err.message ? err.message : 'MCP update failed.';
+          if (onErr) onErr(msg); else mcpError = msg;
+          return false;
+        } finally {
+          mcpBusy = false;
+          renderMcp();
+        }
+      }
+      if (!opts.mcpUrl) return false;
       mcpBusy = true;
       mcpError = '';
       renderMcp();
@@ -4536,6 +4665,10 @@
     }
 
     function triggerMcpReconnect() {
+      if (isLiveMcp()) {
+        mutateMcp({ action: 'reload' });
+        return;
+      }
       if (!opts.canReconnectHost) return;
       if (model.state === 'busy' || model.state === 'waiting') {
         mcpError = 'Finish or stop the current turn before reconnecting this session.';
@@ -4582,13 +4715,24 @@
     }
 
     function syncMcpTurnState() {
+      const live = isLiveMcp();
       const busyTurn = model.state === 'busy' || model.state === 'waiting';
-      mcpReconnectBtn.hidden = !opts.canReconnectHost;
-      mcpReconnectBtn.disabled = mcpBusy || busyTurn;
-      mcpReconnectBtn.classList.toggle('primary', mcpDirty && !busyTurn);
-      mcpReconnectBtn.title = busyTurn
-        ? 'Finish or stop the current turn before reconnecting'
-        : 'Restart this Antigravity session to reload MCP configs and OAuth tokens';
+      mcpAddBtn.hidden = live;
+      if (live) {
+        mcpReconnectBtn.hidden = !(mcpSnap && mcpSnap.canReconnect && !mcpSnap.canToggle);
+        mcpReconnectBtn.textContent = 'Reload MCP';
+        mcpReconnectBtn.disabled = mcpBusy;
+        mcpReconnectBtn.classList.remove('primary');
+        mcpReconnectBtn.title = `Reload MCP servers in this ${model.catalog.agent} session`;
+      } else {
+        mcpReconnectBtn.hidden = !opts.canReconnectHost;
+        mcpReconnectBtn.textContent = 'Reconnect';
+        mcpReconnectBtn.disabled = mcpBusy || busyTurn;
+        mcpReconnectBtn.classList.toggle('primary', mcpDirty && !busyTurn);
+        mcpReconnectBtn.title = busyTurn
+          ? 'Finish or stop the current turn before reconnecting'
+          : 'Restart this Antigravity session to reload MCP configs and OAuth tokens';
+      }
       const bannerBtn = mcpBanner.querySelector('button.mcp-btn');
       if (bannerBtn) bannerBtn.disabled = mcpBusy || busyTurn;
     }
@@ -4667,18 +4811,23 @@
       mcpSaveBtn.disabled = mcpBusy;
 
       mcpListEl.textContent = '';
+      const agentLabel = model.catalog.agent || 'Agent';
       if (!mcpSnap && mcpLoading) {
-        mcpListEl.appendChild(h('div', 'sb-empty', 'Loading Antigravity MCP servers…'));
+        mcpListEl.appendChild(h('div', 'sb-empty', `Loading ${agentLabel} MCP servers…`));
       } else if (!servers.length) {
         const empty = h('div', 'sb-empty');
         empty.append(
           h('div', 'sb-empty-title', 'No MCP servers configured'),
-          h('div', 'sb-empty-body', 'Add a Streamable HTTP or local stdio MCP server to expose external tools to Antigravity.'),
+          h('div', 'sb-empty-body', isLiveMcp()
+            ? `No active MCP servers reported by this ${agentLabel} session.`
+            : 'Add a Streamable HTTP or local stdio MCP server to expose external tools to Antigravity.'),
         );
-        const addNow = h('button', 'mcp-btn primary', '+ Add MCP server');
-        addNow.type = 'button';
-        addNow.addEventListener('click', () => { mcpAdding = true; renderMcp(); mcpNameIn.focus({ preventScroll: true }); });
-        empty.appendChild(addNow);
+        if (!isLiveMcp()) {
+          const addNow = h('button', 'mcp-btn primary', '+ Add MCP server');
+          addNow.type = 'button';
+          addNow.addEventListener('click', () => { mcpAdding = true; renderMcp(); mcpNameIn.focus({ preventScroll: true }); });
+          empty.appendChild(addNow);
+        }
         mcpListEl.appendChild(empty);
       } else {
         for (const srv of servers) {
@@ -4709,6 +4858,20 @@
               renderMcp();
             });
             actions.appendChild(authBtn);
+          }
+          if (srv.canToggle && !srv.editable) {
+            const tog = h('button', 'mcp-btn', srv.disabled ? 'Enable' : 'Disable');
+            tog.type = 'button';
+            tog.disabled = mcpBusy;
+            tog.addEventListener('click', () => mutateMcp({ action: 'toggle', name: srv.name, enabled: !!srv.disabled }));
+            actions.appendChild(tog);
+          }
+          if (srv.canReconnect && !srv.editable) {
+            const rec = h('button', 'mcp-btn', 'Reconnect');
+            rec.type = 'button';
+            rec.disabled = mcpBusy;
+            rec.addEventListener('click', () => mutateMcp({ action: 'reconnect', name: srv.name }));
+            actions.appendChild(rec);
           }
           if (srv.editable) {
             const tog = h('button', 'mcp-btn', srv.disabled ? 'Enable' : 'Disable');
@@ -4769,7 +4932,21 @@
                 infoBox.appendChild(h('span', 'mcp-tool-name', t.name));
                 if (t.summary) infoBox.appendChild(h('span', 'mcp-tool-desc', t.summary));
                 row.appendChild(infoBox);
-                if (srv.editable) {
+                if (srv.canToggle && !srv.editable) {
+            const tog = h('button', 'mcp-btn', srv.disabled ? 'Enable' : 'Disable');
+            tog.type = 'button';
+            tog.disabled = mcpBusy;
+            tog.addEventListener('click', () => mutateMcp({ action: 'toggle', name: srv.name, enabled: !!srv.disabled }));
+            actions.appendChild(tog);
+          }
+          if (srv.canReconnect && !srv.editable) {
+            const rec = h('button', 'mcp-btn', 'Reconnect');
+            rec.type = 'button';
+            rec.disabled = mcpBusy;
+            rec.addEventListener('click', () => mutateMcp({ action: 'reconnect', name: srv.name }));
+            actions.appendChild(rec);
+          }
+          if (srv.editable) {
                   const chips = h('div', 'mcp-tool-chips');
                   const eagerBtn = h('button', 'mcp-chip' + (t.eager ? ' on' : ''), t.eager ? 'Eager' : 'Lazy');
                   eagerBtn.type = 'button';
@@ -4855,6 +5032,7 @@
           else if (msg.type === 'resumed') notResumed(msg);
           else if (msg.type === 'renamed') gotRenamed(msg);
           else if (msg.type === 'commands') gotCommands(msg);
+          else if (msg.type === 'mcp') { gotMcp(msg); return; }
           else if (msg.type === 'catalog') {
             model.setCatalog(msg);
             picker.accept = model.catalog.audio
