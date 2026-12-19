@@ -85,6 +85,15 @@ async fn stopped(stop: &mut watch::Receiver<bool>) {
     let _ = stop.wait_for(|s| *s).await;
 }
 
+/// Sends unless stopped first, so `stop()` is not held up by a full bounded channel.
+async fn emit(events: &async_channel::Sender<DaemonStreamEvent>, event: DaemonStreamEvent, stop: &mut watch::Receiver<bool>) -> Result<(), End> {
+    tokio::select! {
+        biased;
+        _ = stopped(stop) => Err(End::Stopped),
+        sent = events.send(event) => sent.map_err(|_| End::ReceiverGone),
+    }
+}
+
 async fn run(source: EndpointSource, events: async_channel::Sender<DaemonStreamEvent>, mut stop: watch::Receiver<bool>) {
     let mut backoff = EVENTS_MIN_BACKOFF;
     let mut reported_down = false;
@@ -101,7 +110,7 @@ async fn run(source: EndpointSource, events: async_channel::Sender<DaemonStreamE
                     reported_down = false;
                 }
                 if !reported_down {
-                    if events.send(DaemonStreamEvent::Disconnected(reason)).await.is_err() {
+                    if emit(&events, DaemonStreamEvent::Disconnected(reason), &mut stop).await.is_err() {
                         return;
                     }
                     reported_down = true;
@@ -129,8 +138,8 @@ async fn session(endpoint: &DaemonEndpoint, events: &async_channel::Sender<Daemo
             Err(_) => return End::Dropped { connected: false, reason: "timed out connecting".into() },
         },
     };
-    if events.send(DaemonStreamEvent::Connected).await.is_err() {
-        return End::ReceiverGone;
+    if let Err(end) = emit(events, DaemonStreamEvent::Connected, stop).await {
+        return end;
     }
     loop {
         tokio::select! {
@@ -144,9 +153,12 @@ async fn session(endpoint: &DaemonEndpoint, events: &async_channel::Sender<Daemo
                     // A frame that does not parse is dropped: the daemon resends the same frames on every
                     // connect, so reconnecting over one would loop.
                     if let Ok(event) = parse_desktop_event(text.as_str())
-                        && events.send(DaemonStreamEvent::Event(Box::new(event))).await.is_err()
+                        && let Err(end) = emit(events, DaemonStreamEvent::Event(Box::new(event)), stop).await
                     {
-                        return End::ReceiverGone;
+                        if matches!(end, End::Stopped) {
+                            let _ = ws.close(None).await;
+                        }
+                        return end;
                     }
                 }
                 Some(Ok(Message::Close(frame))) => {

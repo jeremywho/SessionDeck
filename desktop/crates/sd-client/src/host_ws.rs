@@ -12,7 +12,7 @@ use serde_json::json;
 use tokio::runtime::Handle;
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
-use tokio_tungstenite::connect_async;
+use tokio_tungstenite::connect_async_with_config;
 use tokio_tungstenite::tungstenite::{self, Message};
 
 use crate::rest::build_url;
@@ -24,8 +24,9 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HostStreamEvent {
     Connected,
-    /// Said once when a connection ends or the first attempt fails, and once more when the connection stops for
-    /// good (`exit`, `closed`, or a refused token).
+    /// Said once when a connection ends or the first attempt fails, and once more when the host stops it for good
+    /// (`exit`, or a refused token). Never said for a connection this side closed or dropped: a stale one could
+    /// otherwise land after a new connection to the same host id said `Connected`.
     Disconnected { reason: String },
     /// A text frame from the host, as sent (`snapshot`, `live`, `catalog`, `settings`, `title`, `size`, `exit`, ...).
     TextFrame(String),
@@ -206,10 +207,7 @@ impl Run {
         loop {
             let reason = match self.session().await {
                 End::ReceiverGone => return,
-                End::Closed => {
-                    let _ = self.events.try_send(self.event(HostStreamEvent::Disconnected { reason: "closed".into() }));
-                    return;
-                }
+                End::Closed => return,
                 End::Exited => {
                     let _ = self.emit(HostStreamEvent::Disconnected { reason: "exit".into() }).await;
                     return;
@@ -234,10 +232,7 @@ impl Run {
             }
             tokio::select! {
                 biased;
-                _ = closed(&mut self.closed) => {
-                    let _ = self.events.try_send(self.event(HostStreamEvent::Disconnected { reason: "closed".into() }));
-                    return;
-                }
+                _ = closed(&mut self.closed) => return,
                 _ = tokio::time::sleep(backoff) => {}
             }
             backoff = (backoff * 2).min(HOST_MAX_BACKOFF);
@@ -263,7 +258,7 @@ impl Run {
         let mut ws = tokio::select! {
             biased;
             _ = closed(&mut self.closed) => return End::Closed,
-            attempt = tokio::time::timeout(CONNECT_TIMEOUT, connect_async(url)) => match attempt {
+            attempt = tokio::time::timeout(CONNECT_TIMEOUT, connect_async_with_config(url, None, true)) => match attempt {
                 Ok(Ok((ws, _))) => ws,
                 // A host's token never changes, so a refused one will be refused again.
                 Ok(Err(tungstenite::Error::Http(response))) if response.status().is_client_error() => {

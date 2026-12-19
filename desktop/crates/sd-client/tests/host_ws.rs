@@ -35,6 +35,14 @@ async fn client_frame(server: &mut Accepted) -> Value {
     }
 }
 
+/// The task ended without another event: it held the only sender, so the channel closes empty.
+async fn assert_ends_silently(rx: &async_channel::Receiver<HostEvent>) {
+    match tokio::time::timeout(common::WAIT, rx.recv()).await.expect("channel still open") {
+        Err(_) => {}
+        Ok(e) => panic!("unexpected event after close: {e:?}"),
+    }
+}
+
 async fn wait_finished(connection: &HostConnection) {
     tokio::time::timeout(common::WAIT, async {
         while !connection.is_finished() {
@@ -153,7 +161,7 @@ async fn close_stops_the_connection_and_its_reconnects() {
     sender.close();
     let closing = tokio::time::timeout(common::WAIT, server.ws.next()).await.expect("socket not closed");
     assert!(matches!(closing, Some(Ok(Message::Close(_))) | None));
-    assert_eq!(event(&rx).await, HostStreamEvent::Disconnected { reason: "closed".into() });
+    assert_ends_silently(&rx).await;
     wait_finished(&connection).await;
     assert!(sender.is_closed());
     assert!(!connection.sender().send_kill());
@@ -171,7 +179,7 @@ async fn close_during_backoff_stops_the_retry() {
     drop(server);
     assert!(matches!(event(&rx).await, HostStreamEvent::Disconnected { .. }));
     connection.close();
-    assert_eq!(event(&rx).await, HostStreamEvent::Disconnected { reason: "closed".into() });
+    assert_ends_silently(&rx).await;
     wait_finished(&connection).await;
     assert_no_accept(&mut accepts, QUIET).await;
 }
@@ -232,16 +240,17 @@ async fn pool_reuses_detaches_and_replaces_connections() {
     assert!(sender.is_closed());
     let second = next_accept(&mut accepts).await;
     assert_eq!(second.uri, "/attach?token=tok2&after=0");
-    let pair = [event(&rx).await, event(&rx).await];
-    assert!(pair.contains(&HostStreamEvent::Disconnected { reason: "closed".into() }), "{pair:?}");
-    assert!(pair.contains(&HostStreamEvent::Connected), "{pair:?}");
+    // Only the new connection speaks: the replaced one says nothing a pane could mistake for the new one.
+    assert_eq!(event(&rx).await, HostStreamEvent::Connected);
     assert_eq!(pool.len(), 1);
 
     assert!(pool.detach("h1"));
     assert!(!pool.detach("h1"));
     assert!(replaced.is_closed());
     assert!(pool.sender("h1").is_none());
-    assert_eq!(event(&rx).await, HostStreamEvent::Disconnected { reason: "closed".into() });
+    let second_end = tokio::time::timeout(common::WAIT, async { let mut s = second; s.ws.next().await }).await.expect("detached socket left open");
+    assert!(!matches!(second_end, Some(Ok(Message::Text(_)))));
+    assert!(rx.is_empty(), "a detached connection spoke: {:?}", rx.try_recv());
 
     pool.attach("h1", port, "tok", tx.clone());
     pool.attach("h2", port, "tok", tx);

@@ -147,3 +147,32 @@ async fn data_dir_source_follows_gateway_json() {
     assert_eq!(server.uri, "/desktop/events?adminToken=fromfile");
     assert_eq!(recv(&rx).await, DaemonStreamEvent::Connected);
 }
+
+#[tokio::test]
+async fn stop_is_not_held_up_by_a_full_channel() {
+    let (port, mut accepts) = ws_server(false).await;
+    let (tx, rx) = async_channel::bounded(1);
+    let stream = DaemonEventStream::start(&Handle::current(), EndpointSource::Fixed(endpoint(port)), tx);
+    let mut server = next_accept(&mut accepts).await;
+    for _ in 0..3 {
+        server.ws.send(Message::text(r#"{"type":"relay","relay":null}"#)).await.unwrap();
+    }
+    tokio::time::timeout(common::WAIT, async {
+        while !rx.is_full() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("channel never filled");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    stream.stop();
+    tokio::time::timeout(common::WAIT, async {
+        while !stream.is_finished() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("stop() waited on the full channel");
+    assert_eq!(rx.len(), 1);
+}
