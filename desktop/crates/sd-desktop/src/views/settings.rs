@@ -593,7 +593,7 @@ impl SettingsView {
         let mut qr = None;
         match &state.pair_code {
             Some(code) => {
-                pair = pair.child(div().text_sm().font_family(crate::theme::MONO_FONT).child(pair_text(code)));
+                pair = pair.child(div().text_sm().font_family(crate::theme::mono_font()).child(pair_text(code)));
                 let until = code.expires_at_utc.as_deref().and_then(local_clock);
                 let note = match (&code.qr_payload, until) {
                     (Some(_), Some(t)) => format!("Scan with each device's Session Deck app, or type the address and code. Good until {t}."),

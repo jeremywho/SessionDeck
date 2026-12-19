@@ -11,9 +11,10 @@ use sd_chat_core::display::{DisplayBlock, Interaction, RunOverview, RunState, Su
 use sd_chat_core::model::{ARMED_REWIND_MS, ItemKey, Note, NoteKind, SwarmPost, SwarmRoster, TextBlock, Tone, UserMessage, swarm_word};
 use sd_chat_core::slash::is_open_board_hint;
 
+use super::transcript::CODE_LINE_HEIGHT;
 use super::{ChatView, copy_text, now_ms, was_copied};
 use crate::state::AppCommand;
-use crate::theme::{DeckPalette, MONO_FONT};
+use crate::theme::{DeckPalette, mono_font};
 
 const BOX_MOST: f32 = 340.0;
 
@@ -137,8 +138,9 @@ fn mono_box(id: impl Into<SharedString>, text: String, error: bool, p: &DeckPale
         .bg(p.chat_raised)
         .px_2()
         .py_1()
-        .font_family(MONO_FONT)
-        .text_xs()
+        .font_family(mono_font())
+        .text_sm()
+        .line_height(relative(CODE_LINE_HEIGHT))
         .text_color(if error { p.chat_red } else { p.chat_fg2 })
         .child(text)
 }
@@ -169,8 +171,9 @@ pub(super) fn diff_box(id: impl Into<SharedString>, lines: &[DiffLine], truncate
                 .border_color(p.chat_line)
                 .bg(p.chat_raised)
                 .py_1()
-                .font_family(MONO_FONT)
-                .text_xs()
+                .font_family(mono_font())
+                .text_sm()
+                .line_height(relative(CODE_LINE_HEIGHT))
                 .child(div().flex().flex_col().min_w_full().children(rows)),
         )
         .when(truncated > 0, |d| d.child(div().text_xs().text_color(p.chat_fg3).child(format!("… {truncated} more lines not shown"))))
@@ -329,7 +332,6 @@ impl ChatView {
                                 .border_1()
                                 .when(message.pending, |d| d.border_dashed().border_color(p.chat_edge))
                                 .when(!message.pending, |d| d.border_color(p.chat_tint))
-                                .text_sm()
                                 .text_color(p.chat_fg)
                                 .child(text),
                         )
@@ -366,7 +368,6 @@ impl ChatView {
             .flex()
             .flex_col()
             .gap_1()
-            .text_sm()
             .text_color(p.chat_fg)
             .child(self.markdown_view(format!("md-{key}"), &block.text, p))
             .when(hint, |d| {
@@ -401,7 +402,7 @@ impl ChatView {
                     .flex()
                     .items_center()
                     .gap_2()
-                    .text_xs()
+                    .text_sm()
                     .text_color(p.chat_fg3)
                     .cursor_pointer()
                     .hover(|s| s.text_color(p.chat_fg2))
@@ -416,8 +417,9 @@ impl ChatView {
                         .pl_4()
                         .border_l_1()
                         .border_color(p.chat_line)
-                        .font_family(MONO_FONT)
-                        .text_xs()
+                        .font_family(mono_font())
+                        .text_sm()
+                        .line_height(relative(CODE_LINE_HEIGHT))
                         .text_color(p.chat_fg2)
                         .child(block.text.clone()),
                 )
@@ -441,7 +443,7 @@ impl ChatView {
             .px_2()
             .py_1()
             .rounded_md()
-            .text_xs()
+            .text_sm()
             .when(error, |d| d.bg(p.chat_red.opacity(0.1)).border_1().border_color(p.chat_red.opacity(0.4)).text_color(p.chat_red))
             .when(!error, |d| d.text_color(p.chat_fg3))
             .when(boundary, |d| d.border_t_1().border_color(p.chat_line))
@@ -509,7 +511,7 @@ impl ChatView {
                     .flex()
                     .items_center()
                     .gap_2()
-                    .text_xs()
+                    .text_sm()
                     .text_color(p.chat_fg2)
                     .cursor_pointer()
                     .hover(|s| s.text_color(p.chat_fg))
@@ -547,18 +549,18 @@ impl ChatView {
             .flex()
             .items_center()
             .gap_2()
-            .text_xs()
+            .text_sm()
             .text_color(p.chat_fg2)
             .when(has_body, |d| d.cursor_pointer().hover(|s| s.text_color(p.chat_fg)))
             .child(div().w(px(10.)).child(if has_body { chevron(open) } else { "·" }))
-            .child(div().font_weight(FontWeight::MEDIUM).font_family(MONO_FONT).child(name))
+            .child(div().font_weight(FontWeight::MEDIUM).font_family(mono_font()).child(name))
             .child(
                 div()
                     .min_w_0()
                     .flex_1()
                     .truncate()
                     .text_color(if tool.brief_is_prose { p.chat_fg2 } else { p.chat_fg3 })
-                    .when(!tool.brief_is_prose, |d| d.font_family(MONO_FONT))
+                    .when(!tool.brief_is_prose, |d| d.font_family(mono_font()))
                     .child(tool.brief.clone()),
             )
             .when_some(word, |d, w| d.child(div().text_color(color).child(w)))

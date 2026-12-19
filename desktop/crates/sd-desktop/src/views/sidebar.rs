@@ -3,7 +3,6 @@ use std::collections::BTreeMap;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use chrono::{DateTime, Local, Utc};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::menu::{ContextMenuExt, PopupMenu, PopupMenuItem};
 use gpui_kit::component::scroll::Scrollbar;
@@ -14,20 +13,19 @@ use gpui_kit::{
     AnyElement, App, ClickEvent, Context, DispatchPhase, Entity, FontWeight, HitboxBehavior, Hsla, MouseButton,
     Pixels, Point, ScrollEvent, SharedString, Size, Subscription, Window, canvas, div, px, relative, size, white,
 };
-use sd_protocol::{DesktopSessionEntry, ROW_ORDER_NAME, ROW_ORDER_STATE, SessionGroup, Settings, UsageMeterDto};
+use sd_protocol::{DesktopSessionEntry, ROW_ORDER_NAME, ROW_ORDER_STATE, SessionGroup, Settings};
 
 use crate::state::{AppActionSink, AppCommand, AppState, SidebarSection};
-use crate::theme::{DeckPalette, MONO_FONT};
+use crate::theme::DeckPalette;
 
 pub const ROW_HEIGHT: f32 = 46.0;
 pub const GROUP_HEADER_HEIGHT: f32 = 30.0;
-pub const COLUMN_BAR_HEIGHT: f32 = 34.0;
+pub const NAME_LINE_HEIGHT: f32 = 1.3;
 pub const ZOOM_STEP: f32 = 0.1;
 pub const DRAG_MIN_DISTANCE: f32 = 14.0;
 pub const DRAG_MIN_HOLD: Duration = Duration::from_millis(180);
 
 const GLYPH_WIDTH: f32 = 40.0;
-const CTX_WIDTH: f32 = 48.0;
 const END_WIDTH: f32 = 44.0;
 const ROW_GROUP: &str = "sd-sidebar-row";
 
@@ -66,6 +64,11 @@ pub fn item_sizes(items: &[FlatItem], zoom: f32) -> Vec<Size<Pixels>> {
             size(px(0.), px(height * zoom))
         })
         .collect()
+}
+
+/// The app header's bottom border is the rule above the first item; a second one there would be a 2px line.
+pub fn draws_top_rule(ix: usize) -> bool {
+    ix > 0
 }
 
 /// The key a group stores for a row: the CLI's session id, or the host id before one is reported.
@@ -175,18 +178,6 @@ impl OptionalColumn {
         }
     }
 
-    pub fn header(self) -> &'static str {
-        match self {
-            Self::Status => "STATUS",
-            Self::Pid => "PID",
-            Self::Id => "ID",
-            Self::ContextTokens => "CTX TOKENS",
-            Self::LastTool => "LAST TOOL",
-            Self::Cwd => "CWD",
-            Self::Version => "VERSION",
-        }
-    }
-
     pub fn default_width(self) -> f32 {
         match self {
             Self::Status => 90.0,
@@ -272,10 +263,6 @@ pub fn glyph_kind(state: &str, is_unread: bool) -> GlyphKind {
     }
 }
 
-pub fn context_text(percent: i32) -> String {
-    if percent > 0 { format!("{percent}%") } else { String::new() }
-}
-
 pub fn tokens_text(tokens: i64) -> String {
     match tokens {
         t if t <= 0 => String::new(),
@@ -310,68 +297,6 @@ pub fn restart_label(row: &DesktopSessionEntry) -> String {
     }
 }
 
-pub fn footer_label(live: usize, external: usize, status: Option<&str>, connected: bool) -> String {
-    match (status, connected) {
-        (Some(message), _) => message.to_string(),
-        (None, false) => "Disconnected".to_string(),
-        (None, true) if external > 0 => format!("{live} in deck · {external} elsewhere"),
-        (None, true) => format!("{live} in deck"),
-    }
-}
-
-fn age_text(age: chrono::Duration) -> String {
-    if age.num_hours() >= 24 {
-        format!("{}d", age.num_days())
-    } else if age.num_minutes() >= 60 {
-        format!("{}h", age.num_hours())
-    } else {
-        format!("{}m", age.num_minutes().max(0))
-    }
-}
-
-fn parse_utc(value: Option<&str>) -> Option<DateTime<Utc>> {
-    DateTime::parse_from_rfc3339(value?).ok().map(|t| t.with_timezone(&Utc))
-}
-
-/// `UsageMeter.Tooltip`, worked out when the tooltip opens so the countdown is current.
-pub fn meter_tooltip(meter: &UsageMeterDto, now: DateTime<Utc>) -> String {
-    let resets = parse_utc(meter.resets_at_utc.as_deref());
-    let read = parse_utc(meter.read_at_utc.as_deref());
-    if resets.is_none() && read.is_none() && meter.note.is_empty() && !meter.tooltip.is_empty() {
-        return meter.tooltip.clone();
-    }
-    let mut text = format!("{} — {}% used", meter.label, meter.percent);
-    if let Some(at) = resets {
-        let left = at - now;
-        let local = at.with_timezone(&Local);
-        if left.num_seconds() <= 0 {
-            text.push_str("\nResetting now");
-        } else if left.num_hours() < 24 {
-            text.push_str(&format!(
-                "\nResets in {}h {}m ({})",
-                left.num_hours(),
-                left.num_minutes() % 60,
-                local.format("%-I:%M %p")
-            ));
-        } else {
-            text.push_str(&format!(
-                "\nResets in {}d {}h ({})",
-                left.num_days(),
-                left.num_hours() % 24,
-                local.format("%a %-I:%M %p")
-            ));
-        }
-    }
-    if !meter.note.is_empty() {
-        text.push('\n');
-        text.push_str(&meter.note);
-    }
-    if let Some(at) = read {
-        text.push_str(&format!("\nAs of your last Codex turn, {} ago", age_text(now - at)));
-    }
-    text
-}
-
 /// A twitch on a click is not a drag: the pointer must travel well past a click's wobble and the
 /// button must have been held a moment, or the drop moves sessions between groups unasked.
 pub fn drag_meant(distance: f32, held: Duration) -> bool {
@@ -385,15 +310,6 @@ pub fn wheel_zoom(zoom: f32, delta_y: f32) -> Option<f32> {
     let step = if delta_y > 0.0 { ZOOM_STEP } else { -ZOOM_STEP };
     let next = (crate::state::clamp_zoom(zoom + step) * 100.0).round() / 100.0;
     ((next - zoom).abs() > f32::EPSILON).then_some(next)
-}
-
-fn severity_color(severity: &str, p: &DeckPalette, text: bool) -> Hsla {
-    match severity {
-        "critical" => p.red,
-        "warning" => p.amber,
-        _ if text => p.fg,
-        _ => p.bar,
-    }
 }
 
 #[derive(Clone, Debug)]
@@ -495,9 +411,12 @@ fn row_menu(
         menu = menu.item(PopupMenuItem::new("Mark all as read").on_click(send(sink, AppCommand::MarkAllRead)));
     }
     let (sub_state, sub_sink, sub_host) = (state.clone(), sink.clone(), host.clone());
-    menu.submenu("Group", window, cx, move |sub, _window, cx| group_submenu(sub, &sub_state, &sub_sink, &sub_host, cx))
+    let menu = menu
+        .submenu("Group", window, cx, move |sub, _window, cx| group_submenu(sub, &sub_state, &sub_sink, &sub_host, cx))
         .item(PopupMenuItem::new("Copy session id").on_click(send(sink, AppCommand::CopyText(row.session_id.clone()))))
         .item(PopupMenuItem::new("Copy folder").on_click(send(sink, AppCommand::CopyText(row.cwd.clone()))))
+        .separator();
+    sort_submenu(menu, state, sink, window, cx)
 }
 
 fn group_submenu(
@@ -530,17 +449,53 @@ fn group_submenu(
     sub
 }
 
-fn group_menu(menu: PopupMenu, state: &Entity<AppState>, sink: &AppActionSink, name: &str) -> PopupMenu {
-    let (state, ungroup_sink, ungroup_name) = (state.clone(), sink.clone(), name.to_string());
-    menu.item(PopupMenuItem::new("Rename…").on_click(send(sink, AppCommand::OpenRenameGroupPrompt(name.to_string()))))
+fn group_menu(
+    menu: PopupMenu,
+    state: &Entity<AppState>,
+    sink: &AppActionSink,
+    name: &str,
+    window: &mut Window,
+    cx: &mut Context<PopupMenu>,
+) -> PopupMenu {
+    let (ungroup_state, ungroup_sink, ungroup_name) = (state.clone(), sink.clone(), name.to_string());
+    let menu = menu
+        .item(PopupMenuItem::new("Rename…").on_click(send(sink, AppCommand::OpenRenameGroupPrompt(name.to_string()))))
         .item(PopupMenuItem::new("Ungroup (keep the sessions)").on_click(move |_, _, cx| {
-            if let Some(groups) = remove_group(&state.read(cx).groups, &ungroup_name) {
+            if let Some(groups) = remove_group(&ungroup_state.read(cx).groups, &ungroup_name) {
                 ungroup_sink(AppCommand::UpdateGroups(groups));
             }
         }))
+        .separator();
+    sort_submenu(menu, state, sink, window, cx)
 }
 
-fn column_menu(menu: PopupMenu, state: &Entity<AppState>, sink: &AppActionSink, cx: &mut Context<PopupMenu>) -> PopupMenu {
+fn sort_items(menu: PopupMenu, by_name: bool, sink: &AppActionSink) -> PopupMenu {
+    menu.item(
+        PopupMenuItem::new("By state")
+            .checked(!by_name)
+            .on_click(send(sink, AppCommand::SetRowOrder(ROW_ORDER_STATE.to_string()))),
+    )
+    .item(
+        PopupMenuItem::new("By name")
+            .checked(by_name)
+            .on_click(send(sink, AppCommand::SetRowOrder(ROW_ORDER_NAME.to_string()))),
+    )
+}
+
+/// A full list has no empty area to right-click, so rows and group headers offer the sort order too.
+fn sort_submenu(
+    menu: PopupMenu,
+    state: &Entity<AppState>,
+    sink: &AppActionSink,
+    window: &mut Window,
+    cx: &mut Context<PopupMenu>,
+) -> PopupMenu {
+    let by_name = state.read(cx).is_name_order();
+    let sink = sink.clone();
+    menu.submenu("Sort rows", window, cx, move |sub, _, _| sort_items(sub, by_name, &sink))
+}
+
+fn list_menu(menu: PopupMenu, state: &Entity<AppState>, sink: &AppActionSink, cx: &mut Context<PopupMenu>) -> PopupMenu {
     let s = state.read(cx);
     let by_name = s.is_name_order();
     let shown: Vec<bool> = OptionalColumn::ALL.iter().map(|c| is_column_visible(&s.settings, *c)).collect();
@@ -551,18 +506,7 @@ fn column_menu(menu: PopupMenu, state: &Entity<AppState>, sink: &AppActionSink, 
             sink(toggle_column(&state.read(cx).settings, column));
         }));
     }
-    menu.separator()
-        .item(PopupMenuItem::label("Sort rows"))
-        .item(
-            PopupMenuItem::new("By state")
-                .checked(!by_name)
-                .on_click(send(sink, AppCommand::SetRowOrder(ROW_ORDER_STATE.to_string()))),
-        )
-        .item(
-            PopupMenuItem::new("By name")
-                .checked(by_name)
-                .on_click(send(sink, AppCommand::SetRowOrder(ROW_ORDER_NAME.to_string()))),
-        )
+    sort_items(menu.separator().item(PopupMenuItem::label("Sort rows")), by_name, sink)
 }
 
 type Press = (Point<Pixels>, Instant);
@@ -681,9 +625,12 @@ impl SidebarView {
     fn render_item(&mut self, ix: usize, cx: &mut Context<Self>) -> AnyElement {
         let p = DeckPalette::get(cx);
         let items = self.items.clone();
+        let rule = draws_top_rule(ix);
         match items.get(ix) {
-            Some(FlatItem::GroupHeader { name, count, collapsed }) => self.render_group_header(name, *count, *collapsed, &p, cx),
-            Some(FlatItem::SessionRow(row)) => self.render_row(row, &p, cx),
+            Some(FlatItem::GroupHeader { name, count, collapsed }) => {
+                self.render_group_header(name, *count, *collapsed, rule, &p, cx)
+            }
+            Some(FlatItem::SessionRow(row)) => self.render_row(row, rule, &p, cx),
             None => div().into_any_element(),
         }
     }
@@ -707,6 +654,7 @@ impl SidebarView {
         name: &str,
         count: usize,
         collapsed: bool,
+        rule: bool,
         p: &DeckPalette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -722,8 +670,7 @@ impl SidebarView {
             .pl(self.z(14.))
             .pr(self.z(12.))
             .bg(p.titlebar_bg)
-            .border_t_1()
-            .border_color(p.border2)
+            .when(rule, |d| d.border_t_1().border_color(p.border2))
             .cursor_pointer()
             .child(
                 Icon::new(if collapsed { IconName::ChevronRight } else { IconName::ChevronDown })
@@ -736,6 +683,7 @@ impl SidebarView {
                     .min_w_0()
                     .truncate()
                     .text_size(self.z(12.))
+                    .line_height(relative(NAME_LINE_HEIGHT))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(p.fg2)
                     .child(name.to_string()),
@@ -748,7 +696,7 @@ impl SidebarView {
                 cx.new(|_| DragPreview { label, p })
             });
         self.with_drop_targets(header, DropOn::Header(name.to_string()), &p, cx)
-            .context_menu(move |menu, _, _| group_menu(menu, &menu_state, &menu_sink, &menu_name))
+            .context_menu(move |menu, window, cx| group_menu(menu, &menu_state, &menu_sink, &menu_name, window, cx))
             .into_any_element()
     }
 
@@ -824,6 +772,7 @@ impl SidebarView {
                     .min_w_0()
                     .truncate()
                     .text_size(self.z(14.5))
+                    .line_height(relative(NAME_LINE_HEIGHT))
                     .text_color(if row.is_unread { p.unread } else { p.fg })
                     .when(row.is_unread, |d| d.font_weight(FontWeight::SEMIBOLD))
                     .child(row.name.clone()),
@@ -845,6 +794,7 @@ impl SidebarView {
             .when(!row.model_chip.is_empty(), |d| {
                 d.child(
                     pill(4.)
+                        .debug_selector(|| "sd-row-model".into())
                         .bg(p.track_bg)
                         .border_1()
                         .border_color(p.border2)
@@ -873,7 +823,7 @@ impl SidebarView {
         let exited = row.host_exited;
         let sink = self.sink.clone();
         let red = p.red;
-        div().w(self.z(END_WIDTH)).h_full().flex_none().flex().items_center().justify_center().child(
+        div().debug_selector(|| "sd-row-end".into()).w(self.z(END_WIDTH)).h_full().flex_none().flex().items_center().justify_center().child(
             div()
                 .id(SharedString::from(format!("sd-end-{host}")))
                 .size(self.z(26.))
@@ -897,7 +847,7 @@ impl SidebarView {
         )
     }
 
-    fn render_row(&self, row: &DesktopSessionEntry, p: &DeckPalette, cx: &mut Context<Self>) -> AnyElement {
+    fn render_row(&self, row: &DesktopSessionEntry, rule: bool, p: &DeckPalette, cx: &mut Context<Self>) -> AnyElement {
         let p = *p;
         let is_front = self.front.as_deref() == Some(row.host_id.as_str());
         let tint = if is_front {
@@ -916,25 +866,12 @@ impl SidebarView {
             .w_full()
             .flex()
             .items_center()
-            .border_t_1()
-            .border_color(p.border2)
+            .when(rule, |d| d.border_t_1().border_color(p.border2))
             .cursor_pointer()
             .when_some(tint, |d, c| d.bg(c))
             .hover(move |s| s.bg(hover))
             .child(self.render_glyph(row, is_front, &p))
             .child(self.render_session_cell(row, &p))
-            .child(
-                div()
-                    .w(self.z(CTX_WIDTH))
-                    .flex_none()
-                    .flex()
-                    .justify_end()
-                    .font_family(MONO_FONT)
-                    .text_size(self.z(13.5))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(p.context_color(row.context_pct))
-                    .child(context_text(row.context_pct)),
-            )
             .child(self.render_end_cell(row, &p))
             .children(columns.iter().map(|(column, width)| {
                 div()
@@ -975,29 +912,6 @@ impl SidebarView {
             .into_any_element()
     }
 
-    fn render_column_bar(&self, p: &DeckPalette) -> impl IntoElement {
-        let (menu_state, menu_sink) = (self.state.clone(), self.sink.clone());
-        let label = |text: &'static str| div().text_size(self.z(10.)).font_weight(FontWeight::SEMIBOLD).child(text);
-        div()
-            .id("sd-sidebar-columns")
-            .h(self.z(COLUMN_BAR_HEIGHT))
-            .w_full()
-            .flex_none()
-            .flex()
-            .items_center()
-            .border_b_1()
-            .border_color(p.border)
-            .text_color(p.fg3)
-            .child(div().w(self.z(GLYPH_WIDTH)).flex_none())
-            .child(div().flex_1().min_w_0().child(label("SESSION")))
-            .child(div().w(self.z(CTX_WIDTH)).flex_none().flex().justify_end().child(label("CONTEXT")))
-            .child(div().w(self.z(END_WIDTH)).flex_none())
-            .children(self.columns.iter().map(|(column, width)| {
-                div().w(self.z(*width)).flex_none().px(self.z(6.)).truncate().child(label(column.header()))
-            }))
-            .context_menu(move |menu, _, cx| column_menu(menu, &menu_state, &menu_sink, cx))
-    }
-
     fn render_zoom_layer(&self) -> impl IntoElement {
         let (sink, zoom) = (self.sink.clone(), self.zoom);
         canvas(
@@ -1020,86 +934,6 @@ impl SidebarView {
         .left_0()
         .size_full()
     }
-
-    fn render_footer(&self, s: &AppState, p: &DeckPalette) -> impl IntoElement {
-        let usage = &s.usage;
-        let warn = s.status_message.is_some() || !s.daemon_connected;
-        let label = footer_label(s.live_count(), s.external_count, s.status_message.as_deref(), s.daemon_connected);
-        let account = if usage.email.is_empty() { usage.organization.clone() } else { usage.email.clone() };
-        let meters = usage.meters.clone();
-        let bar = || {
-            div()
-                .w_full()
-                .flex()
-                .items_center()
-                .px(self.z(18.))
-                .bg(p.titlebar_bg)
-                .border_t_1()
-                .border_color(p.border2)
-                .text_size(self.z(11.5))
-                .text_color(p.fg3)
-        };
-        div()
-            .flex_none()
-            .flex()
-            .flex_col()
-            .child(
-                bar()
-                    .py(self.z(9.))
-                    .child(div().flex_none().mr(self.z(12.)).when(warn, |d| d.text_color(p.amber)).child(label))
-                    .child(div().flex_1().min_w_0().flex().justify_end().truncate().child(account))
-                    .when(!usage.state_label.is_empty(), |d| {
-                        d.child(
-                            div()
-                                .flex_none()
-                                .ml(self.z(6.))
-                                .when(usage.is_stale, |d| d.text_color(p.amber))
-                                .child(usage.state_label.clone()),
-                        )
-                    }),
-            )
-            .when(!meters.is_empty(), |d| {
-                d.child(bar().py(self.z(7.)).children(meters.into_iter().enumerate().map(|(i, meter)| {
-                    let fill = severity_color(&meter.severity, p, false);
-                    let ink = severity_color(&meter.severity, p, true);
-                    let fraction = meter.percent.clamp(0, 100) as f32 / 100.0;
-                    let (label, percent) = (meter.label.clone(), format!("{}%", meter.percent));
-                    div()
-                        .id(SharedString::from(format!("sd-meter-{i}")))
-                        .relative()
-                        .flex_1()
-                        .min_w(self.z(72.))
-                        .h(self.z(21.))
-                        .mx(self.z(3.))
-                        .rounded(self.z(10.))
-                        .overflow_hidden()
-                        .bg(p.track_bg)
-                        .child(
-                            div()
-                                .absolute()
-                                .top_0()
-                                .left_0()
-                                .h_full()
-                                .w(relative(fraction))
-                                .rounded(self.z(10.))
-                                .bg(Hsla { a: 0.32, ..fill }),
-                        )
-                        .child(
-                            div()
-                                .relative()
-                                .size_full()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .gap(self.z(5.))
-                                .text_size(self.z(11.))
-                                .child(div().text_color(p.fg2).child(label))
-                                .child(div().font_weight(FontWeight::SEMIBOLD).text_color(ink).child(percent)),
-                        )
-                        .tooltip(move |window, cx| Tooltip::new(meter_tooltip(&meter, Utc::now())).build(window, cx))
-                })))
-            })
-    }
 }
 
 impl Render for SidebarView {
@@ -1113,8 +947,8 @@ impl Render for SidebarView {
             (None, true) => "No live sessions".to_string(),
             (None, false) => "Waiting for the Session Deck service".to_string(),
         };
-        let footer = self.render_footer(s, &p);
-        let list = div().relative().flex_1().min_h_0().w_full();
+        let (menu_state, menu_sink) = (self.state.clone(), self.sink.clone());
+        let list = div().id("sd-sidebar-list").relative().flex_1().min_h_0().w_full();
         let list = if empty {
             list.child(super::placeholder("Sessions", detail, &p))
         } else {
@@ -1129,6 +963,7 @@ impl Render for SidebarView {
             .on_drop(cx.listener(|this, drag: &DraggedSession, window, cx| this.drop_session(drag, &DropOn::Empty, window, cx)))
             .on_drop(cx.listener(|this, drag: &DraggedGroup, window, cx| this.drop_group(drag, &DropOn::Empty, window, cx)))
         };
+        let list = list.context_menu(move |menu, _, cx| list_menu(menu, &menu_state, &menu_sink, cx));
         div()
             .id("sd-sidebar")
             .relative()
@@ -1137,17 +972,18 @@ impl Render for SidebarView {
             .flex_col()
             .bg(p.sidebar_bg)
             .text_color(p.fg)
-            .child(self.render_column_bar(&p))
             .child(list)
-            .child(footer)
             .child(self.render_zoom_layer())
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
-    use chrono::TimeZone;
+    use gpui_kit::{Bounds, point};
+    use gpui_test::TestAppContext;
     use sd_protocol::DesktopSnapshot;
 
     fn entry(host: &str, session: &str, name: &str) -> DesktopSessionEntry {
@@ -1329,8 +1165,6 @@ mod tests {
         assert_eq!(tokens_text(0), "");
         assert_eq!(tokens_text(950), "950");
         assert_eq!(tokens_text(1_250_000), "1.2M");
-        assert_eq!(context_text(0), "");
-        assert_eq!(context_text(42), "42%");
     }
 
     #[test]
@@ -1347,45 +1181,13 @@ mod tests {
     }
 
     #[test]
-    fn restart_names_the_update_and_footer_counts_sessions() {
+    fn restart_names_the_update() {
         let mut row = entry("h1", "s1", "a");
         assert_eq!(restart_label(&row), "Restart session (resume on the installed CLI)");
         row.update_pending = true;
         row.version = "2.1.3".into();
         row.installed_version = "2.1.4".into();
         assert_eq!(restart_label(&row), "Restart to update (v2.1.3 → v2.1.4)");
-
-        assert_eq!(footer_label(3, 0, None, true), "3 in deck");
-        assert_eq!(footer_label(3, 2, None, true), "3 in deck · 2 elsewhere");
-        assert_eq!(footer_label(3, 2, None, false), "Disconnected");
-        assert_eq!(footer_label(3, 2, Some("restart: busy"), true), "restart: busy");
-    }
-
-    #[test]
-    fn meter_tooltips_count_down_from_the_reset_time() {
-        let now = Utc.with_ymd_and_hms(2026, 12, 18, 8, 45, 0).unwrap();
-        let mut meter = UsageMeterDto {
-            label: "5h".into(),
-            percent: 42,
-            resets_at_utc: Some("2026-12-18T11:00:00Z".into()),
-            tooltip: "stale text".into(),
-            ..Default::default()
-        };
-        let text = meter_tooltip(&meter, now);
-        assert!(text.starts_with("5h — 42% used\nResets in 2h 15m ("), "{text}");
-
-        meter.resets_at_utc = Some("2026-12-21T12:00:00Z".into());
-        assert!(meter_tooltip(&meter, now).contains("\nResets in 3d 3h ("));
-        meter.resets_at_utc = Some("2026-12-18T08:00:00Z".into());
-        assert!(meter_tooltip(&meter, now).ends_with("\nResetting now"));
-
-        meter.resets_at_utc = None;
-        meter.note = "Codex Plus plan".into();
-        meter.read_at_utc = Some("2026-12-18T06:30:00Z".into());
-        assert_eq!(meter_tooltip(&meter, now), "5h — 42% used\nCodex Plus plan\nAs of your last Codex turn, 2h ago");
-
-        let bare = UsageMeterDto { label: "x".into(), tooltip: "from the service".into(), ..Default::default() };
-        assert_eq!(meter_tooltip(&bare, now), "from the service");
     }
 
     #[test]
@@ -1411,5 +1213,45 @@ mod tests {
         assert_eq!(provider_glyph("Codex"), "◆");
         assert_eq!(provider_glyph("Agy"), "◈");
         assert_eq!(provider_glyph("OpenCode"), "◇");
+    }
+
+    #[test]
+    fn only_the_first_item_leaves_its_top_rule_to_the_app_header() {
+        assert!(!draws_top_rule(0));
+        assert!(draws_top_rule(1));
+        assert!(draws_top_rule(40));
+    }
+
+    fn draw_sidebar(row: DesktopSessionEntry) -> (Bounds<Pixels>, Option<Bounds<Pixels>>, Option<Bounds<Pixels>>) {
+        let mut app = TestAppContext::single();
+        app.update(gpui_kit::init);
+        let cx = app.add_empty_window();
+        let sidebar = cx.update(|window, cx| {
+            let state = cx.new(|_| state_with(vec![row], vec![]));
+            let sink: AppActionSink = Arc::new(|_| {});
+            cx.new(|cx| SidebarView::new(state, sink, window, cx))
+        });
+        let area = Bounds { origin: point(px(0.), px(0.)), size: size(px(360.), px(400.)) };
+        cx.draw(area.origin, area.size, |_, _| sidebar.clone().into_any_element());
+        (area, cx.debug_bounds("sd-row-model"), cx.debug_bounds("sd-row-end"))
+    }
+
+    #[test]
+    fn the_model_pill_sits_against_the_end_button_with_no_context_column_between() {
+        let mut row = entry("h1", "s1", "a session");
+        row.model_chip = "Opus 5.5".into();
+        row.effort = "high".into();
+        row.context_pct = 64;
+        let (area, pill, end) = draw_sidebar(row);
+        let (pill, end) = (pill.expect("the model pill is drawn"), end.expect("the end button's cell is drawn"));
+        assert_eq!(end.right(), area.right(), "the end cell is the row's last");
+        assert!(end.left() - pill.right() <= px(4.), "pill ends at {:?}, end cell starts at {:?}", pill.right(), end.left());
+    }
+
+    #[test]
+    fn a_row_without_a_model_draws_no_pill() {
+        let (_, pill, end) = draw_sidebar(entry("h1", "s1", "a session"));
+        assert!(pill.is_none());
+        assert!(end.is_some(), "the control shows the row was drawn");
     }
 }

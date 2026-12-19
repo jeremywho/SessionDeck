@@ -26,9 +26,9 @@ use sd_chat_core::wire::{Attachment, AttachmentKind, ClientMessage, EFFORTS, Wir
 use serde_json::{Map, Value, json};
 
 use super::blocks::{diff_box, small_button};
-use super::transcript::ago;
+use super::transcript::{CHAT_LINE_HEIGHT, CHAT_TEXT_SIZE, ago};
 use super::{ChatView, keep_draft, now_ms};
-use crate::theme::{DeckPalette, MONO_FONT};
+use crate::theme::{DeckPalette, mono_font};
 
 pub const MAX_FILE_BYTES: u64 = 20 * 1024 * 1024;
 /// The chat host revision that first took PDF documents.
@@ -1227,8 +1227,8 @@ impl ChatView {
                     .cursor_pointer()
                     .when(selected, |d| d.bg(p.chat_tint))
                     .hover(|s| s.bg(p.chat_over))
-                    .child(div().text_sm().font_family(MONO_FONT).text_color(p.chat_fg).child(format!("/{}", c.name)))
-                    .when(!c.hint.is_empty(), |d| d.child(div().text_xs().font_family(MONO_FONT).text_color(p.chat_fg3).child(c.hint.clone())))
+                    .child(div().text_sm().font_family(mono_font()).text_color(p.chat_fg).child(format!("/{}", c.name)))
+                    .when(!c.hint.is_empty(), |d| d.child(div().text_xs().font_family(mono_font()).text_color(p.chat_fg3).child(c.hint.clone())))
                     .child(div().min_w_0().flex_1().truncate().text_xs().text_color(p.chat_fg2).child(c.description.clone()))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.composer.slash.selected = i;
@@ -1299,7 +1299,7 @@ impl ChatView {
             .capture_action(cx.listener(Self::on_escape))
             .children(self.render_menu(p, cx))
             .children(self.render_shelf(p, cx))
-            .child(div().w_full().text_sm().child(textarea))
+            .child(div().w_full().text_size(px(CHAT_TEXT_SIZE)).line_height(relative(CHAT_LINE_HEIGHT)).child(textarea))
             .child(self.render_controls(p, window, cx))
             .children(self.render_picker(p, cx))
     }

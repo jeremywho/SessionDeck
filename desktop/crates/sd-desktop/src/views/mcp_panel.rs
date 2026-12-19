@@ -1020,7 +1020,7 @@ impl McpPanelView {
             .border_color(if srv.tone == StatusTone::Warn { p.amber } else if srv.tone == StatusTone::Bad { p.red } else { p.border })
             .child(div().flex().flex_wrap().items_center().gap_2().child(ident).child(actions))
             .when(!srv.target.is_empty(), |d| {
-                d.child(div().text_xs().font_family(crate::theme::MONO_FONT).text_color(p.fg2).child(srv.target.clone()))
+                d.child(div().text_xs().font_family(crate::theme::mono_font()).text_color(p.fg2).child(srv.target.clone()))
             });
         let detail = srv.detail();
         if !detail.is_empty() {
@@ -1078,7 +1078,7 @@ impl McpPanelView {
                                 .min_w_0()
                                 .flex()
                                 .flex_col()
-                                .child(div().text_sm().font_family(crate::theme::MONO_FONT).child(t.name.clone()))
+                                .child(div().text_sm().font_family(crate::theme::mono_font()).child(t.name.clone()))
                                 .when(!t.summary.is_empty(), |d| d.child(div().text_xs().text_color(p.fg3).child(t.summary.clone()))),
                         );
                     if !live && srv.editable {

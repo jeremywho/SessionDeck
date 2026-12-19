@@ -92,6 +92,7 @@ pub fn run_with(connect: Option<DaemonConnector>, live: Option<LiveBridgeHandle>
     gpui_kit::application().with_assets(SessionDeckAssets).run(move |cx: &mut App| {
         gpui_kit::init(cx);
         let _ = cx.text_system().add_fonts(FONTS.iter().map(|f| Cow::Borrowed(*f)).collect());
+        theme::resolve_fonts(cx);
         theme::apply_theme(theme::is_dark_theme(&settings.theme), None, cx);
         let (shell_status, shell_rx, shell_guard) = platform::init_native_shell();
 
@@ -539,7 +540,7 @@ impl Render for SessionDeckApp {
             .flex_col()
             .bg(p.window_bg)
             .text_color(p.fg)
-            .font_family(theme::UI_FONT)
+            .font_family(theme::ui_font())
             .child(self.render_header(&p, cx))
             .child(div().flex_1().min_h_0().child(body))
             .when_some(overlay, |root, card| {

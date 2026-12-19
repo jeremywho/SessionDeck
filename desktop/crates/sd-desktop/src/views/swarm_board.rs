@@ -995,7 +995,7 @@ impl SwarmBoardView {
                 .child(div().font_weight(FontWeight::SEMIBOLD).child(if post.agent.is_empty() { "unnamed".to_string() } else { post.agent.clone() }))
                 .when(!post.channel.is_empty() && post.channel != "main", |d| d.child(pill(format!("#{}", post.channel), p.fg2, p.chat_tint)))
                 .when(!to.is_empty(), |d| d.child(div().text_color(p.fg2).child(format!("→ {}", to.join(" ")))))
-                .child(div().font_family(crate::theme::MONO_FONT).text_xs().text_color(p.fg3).child(format!("#{seq}")));
+                .child(div().font_family(crate::theme::mono_font()).text_xs().text_color(p.fg3).child(format!("#{seq}")));
             if let Some(at) = local_time(post.timestamp.as_deref()) {
                 head = head.child(
                     div()
@@ -1432,7 +1432,7 @@ impl SwarmBoardView {
                         let open = self.opened_details.contains(&key);
                         let failed = c.status.eq_ignore_ascii_case("error");
                         let mut parts = vec![
-                            div().flex_none().font_family(crate::theme::MONO_FONT).text_color(if failed { p.red } else { p.fg }).child(if c.name.is_empty() { "tool".to_string() } else { c.name.clone() }).into_any_element(),
+                            div().flex_none().font_family(crate::theme::mono_font()).text_color(if failed { p.red } else { p.fg }).child(if c.name.is_empty() { "tool".to_string() } else { c.name.clone() }).into_any_element(),
                             div().min_w_0().truncate().text_color(p.fg2).child(c.brief.clone()).into_any_element(),
                         ];
                         if !c.status.is_empty() && !c.status.eq_ignore_ascii_case("done") {
@@ -1446,7 +1446,7 @@ impl SwarmBoardView {
                                     .p_2()
                                     .rounded_md()
                                     .bg(p.chat_tint)
-                                    .font_family(crate::theme::MONO_FONT)
+                                    .font_family(crate::theme::mono_font())
                                     .text_xs()
                                     .text_color(color)
                                     .child(text.to_string())

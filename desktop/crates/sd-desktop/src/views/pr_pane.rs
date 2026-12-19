@@ -238,7 +238,7 @@ impl PrPaneView {
                     .flex_wrap()
                     .gap_1()
                     .child("gh is not signed in. Run")
-                    .child(div().font_family(crate::theme::MONO_FONT).text_xs().child("gh auth login"))
+                    .child(div().font_family(crate::theme::mono_font()).text_xs().child("gh auth login"))
                     .child("in a terminal.")
                     .into_any_element();
                 self.note(body, true, p)

@@ -23,7 +23,7 @@ pub type PaneRenderer = Arc<dyn Fn(&TabItem, &mut Window, &mut App) -> AnyElemen
 pub const EDGE_WIDTH: f32 = 28.0;
 pub const DIVIDER_WIDTH: f32 = 4.0;
 pub const STRIP_HEIGHT: f32 = 36.0;
-pub const FLY_HEAD_HEIGHT: f32 = 30.0;
+pub const FLY_HEAD_HEIGHT: f32 = STRIP_HEIGHT;
 pub const FLYOUT_GRACE: Duration = Duration::from_millis(450);
 pub const FLYOUT_MIN_SHARE: f64 = 0.25;
 pub const FLYOUT_MAX_SHARE: f64 = 0.8;
@@ -1247,7 +1247,7 @@ impl DeckView {
             .px(px(12.))
             .bg(p.titlebar_bg)
             .border_b_1()
-            .border_color(p.border)
+            .border_color(p.border2)
             .text_size(px(13.))
             .text_color(p.fg2);
         if col.kind == ColumnKind::Pr {
@@ -1430,6 +1430,11 @@ impl Render for DeckView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_open_flyout_continues_the_tab_strip_rule() {
+        assert_eq!(FLY_HEAD_HEIGHT, STRIP_HEIGHT);
+    }
 
     fn close(a: f64, b: f64) -> bool {
         (a - b).abs() < 1e-9

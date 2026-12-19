@@ -1,9 +1,50 @@
 
+use std::sync::OnceLock;
+
 use gpui_kit::component::{Theme, ThemeMode};
 use gpui_kit::{App, Global, Hsla, Window, rgb};
 
-pub const UI_FONT: &str = "Inter";
-pub const MONO_FONT: &str = "JetBrains Mono";
+/// The WPF deck's and the WebView chat's families, best first; the last of each is bundled and always loaded.
+pub const UI_FONT_CHAIN: [&str; 3] = ["Segoe UI Variable Text", "Segoe UI", BUNDLED_UI_FONT];
+pub const MONO_FONT_CHAIN: [&str; 4] = ["Cascadia Code", "Cascadia Mono", "Consolas", BUNDLED_MONO_FONT];
+pub const BUNDLED_UI_FONT: &str = "Inter";
+pub const BUNDLED_MONO_FONT: &str = "JetBrains Mono";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DeckFonts {
+    pub ui: &'static str,
+    pub mono: &'static str,
+}
+
+static FONTS: OnceLock<DeckFonts> = OnceLock::new();
+
+/// GPUI panics laying out a family it cannot find, so a family is taken only when the text system lists it.
+pub fn pick_font(chain: &[&'static str], installed: &[String]) -> &'static str {
+    chain
+        .iter()
+        .copied()
+        .find(|family| installed.iter().any(|name| name == family))
+        .or_else(|| chain.last().copied())
+        .unwrap_or(BUNDLED_UI_FONT)
+}
+
+pub fn pick_fonts(installed: &[String]) -> DeckFonts {
+    DeckFonts { ui: pick_font(&UI_FONT_CHAIN, installed), mono: pick_font(&MONO_FONT_CHAIN, installed) }
+}
+
+/// Settles the families once per process, after the bundled fonts are added; the system's fonts do not change
+/// while it runs.
+pub fn resolve_fonts(cx: &App) -> DeckFonts {
+    *FONTS.get_or_init(|| pick_fonts(&cx.text_system().all_font_names()))
+}
+
+pub fn ui_font() -> &'static str {
+    FONTS.get().map_or(BUNDLED_UI_FONT, |f| f.ui)
+}
+
+pub fn mono_font() -> &'static str {
+    FONTS.get().map_or(BUNDLED_MONO_FONT, |f| f.mono)
+}
 
 fn hex(v: u32) -> Hsla {
     rgb(v).into()
@@ -189,16 +230,6 @@ impl DeckPalette {
     pub fn get(cx: &App) -> Self {
         cx.try_global::<DeckPalette>().copied().unwrap_or_else(Self::dark)
     }
-
-    pub fn context_color(&self, percent: i32) -> Hsla {
-        if percent > 85 {
-            self.red
-        } else if percent > 70 {
-            self.amber
-        } else {
-            self.fg2
-        }
-    }
 }
 
 pub fn is_dark_theme(name: &str) -> bool {
@@ -218,8 +249,8 @@ pub fn apply_theme(dark: bool, window: Option<&mut Window>, cx: &mut App) -> Dec
     let p = DeckPalette::for_mode(dark);
     Theme::change(if dark { ThemeMode::Dark } else { ThemeMode::Light }, window, cx);
     Theme::update(cx, |theme| {
-        theme.font_family = UI_FONT.into();
-        theme.mono_font_family = MONO_FONT.into();
+        theme.font_family = ui_font().into();
+        theme.mono_font_family = mono_font().into();
         let c = &mut theme.colors;
         c.background = p.window_bg;
         c.foreground = p.fg;
@@ -362,15 +393,36 @@ mod tests {
     }
 
     #[test]
-    fn theme_names_and_context_bands_follow_the_wpf_app() {
+    fn theme_names_follow_the_wpf_app() {
         assert!(is_dark_theme("Dark"));
         assert!(!is_dark_theme("Light"));
         assert!(is_dark_theme(""));
-        let p = DeckPalette::dark();
-        assert_eq!(p.context_color(70), p.fg2);
-        assert_eq!(p.context_color(71), p.amber);
-        assert_eq!(p.context_color(86), p.red);
         assert_eq!(terminal_scheme_background("Campbell"), hex(0x0c0c0c));
         assert_eq!(terminal_scheme_background("Deck Light"), hex(0xffffff));
+    }
+
+    fn names(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn windows_11_gets_the_wpf_and_webview_families() {
+        let installed = names(&["Cascadia Code", "Cascadia Mono", "Consolas", "Inter", "JetBrains Mono", "Segoe UI", "Segoe UI Variable Text"]);
+        assert_eq!(pick_fonts(&installed), DeckFonts { ui: "Segoe UI Variable Text", mono: "Cascadia Code" });
+    }
+
+    #[test]
+    fn each_family_falls_back_in_chain_order() {
+        let older = names(&["Consolas", "Inter", "JetBrains Mono", "Segoe UI"]);
+        assert_eq!(pick_fonts(&older), DeckFonts { ui: "Segoe UI", mono: "Consolas" });
+        let mono_only = names(&["Cascadia Mono", "Segoe UI Variable Display"]);
+        assert_eq!(pick_fonts(&mono_only), DeckFonts { ui: BUNDLED_UI_FONT, mono: "Cascadia Mono" });
+    }
+
+    #[test]
+    fn nothing_listed_is_the_bundled_pair_never_a_missing_family() {
+        assert_eq!(pick_fonts(&[]), DeckFonts { ui: BUNDLED_UI_FONT, mono: BUNDLED_MONO_FONT });
+        assert_eq!(UI_FONT_CHAIN.last(), Some(&BUNDLED_UI_FONT));
+        assert_eq!(MONO_FONT_CHAIN.last(), Some(&BUNDLED_MONO_FONT));
     }
 }

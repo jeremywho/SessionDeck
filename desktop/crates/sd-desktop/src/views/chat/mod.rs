@@ -399,6 +399,10 @@ impl ChatView {
         let grew_at_end = keys.len() > self.row_keys.len() && keys.last() != self.row_keys.last();
         if let Some(splice) = transcript::key_splice(&self.row_keys, &keys) {
             self.list.splice(splice.old.clone(), splice.count);
+            let after = splice.old.start + splice.count;
+            if after < keys.len() {
+                self.list.remeasure_items(after..after + 1);
+            }
         }
         let dirty = self.model.take_dirty();
         let mut index: HashMap<ItemKey, usize> = HashMap::with_capacity(dirty.changed.len());
