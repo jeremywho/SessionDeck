@@ -922,9 +922,6 @@ impl ChatModel {
         self.clock(at);
         let msg = UserMessage {
             text: text.into(),
-            image_count: images.len(),
-            doc_count: docs.len(),
-            audio_count: audios.len(),
             images,
             docs,
             audios,

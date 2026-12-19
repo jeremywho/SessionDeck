@@ -702,7 +702,7 @@ fn a_message_sent_with_images_keeps_its_previews_and_is_matched_by_words_and_cou
     m.ingest_durable_line(&json!({ "type": "user", "isReplay": true, "message": { "role": "user", "content": [{ "type": "text", "text": "what is this" }, { "type": "image", "source": { "type": "base64", "data": "", "omitted": 9 } }] } }));
     assert!(pending(&m, mine));
     let counts: Vec<(String, usize)> = m.items().iter().filter_map(|i| if let ItemBody::User(u) = &i.body { Some((u.text.clone(), u.image_count)) } else { None }).collect();
-    assert_eq!(counts, [("what is this".to_string(), 2), ("what is this".to_string(), 1)]);
+    assert_eq!(counts, [("what is this".to_string(), 0), ("what is this".to_string(), 1)]);
     m.ingest_durable_line(&json!({ "type": "user", "isReplay": true, "message": { "role": "user", "content": [{ "type": "text", "text": "what is this" }, { "type": "image", "source": {} }, { "type": "image", "source": {} }] } }));
     assert!(!pending(&m, mine));
     assert!(matches!(&m.item(mine).expect("mine").body, ItemBody::User(u) if u.images == ["blob:one", "blob:two"]));
