@@ -111,8 +111,9 @@ internal sealed class DesktopActionService
     /// <summary>
     /// <c>SessionsWindow.RestartSession</c>: end the host's child and start the same session in a new host, which
     /// is spawned before the old record is forgotten. Where the new host's tab and row go is the caller's.
+    /// <paramref name="spawnOverride"/>, when given, is handed the built command and starts the replacement instead of <see cref="Spawn"/>.
     /// </summary>
-    public async Task<HostRestartResult> RestartSessionAsync(HostRecord host, SessionInfo? info, Settings settings)
+    public async Task<HostRestartResult> RestartSessionAsync(HostRecord host, SessionInfo? info, Settings settings, Func<string, HostRecord?>? spawnOverride = null)
     {
         bool shell = string.Equals(host.Provider, "Shell", StringComparison.OrdinalIgnoreCase);
         string sessionId = info is { SessionId.Length: > 0 } ? info.SessionId : host.SessionId;
@@ -154,7 +155,9 @@ internal sealed class DesktopActionService
                 }
             }
 
-            var next = Spawn(plan);
+            var next = spawnOverride == null
+                ? Spawn(plan)
+                : spawnOverride(plan.Command) ?? throw new InvalidOperationException("The replacement host did not start.");
             ForgetHost(host);
             Log($"restart host={host.Id} -> {next.Id} session={sessionId}");
             return new HostRestartResult(host.Id, next.Id, next.Port, next.Token, next.Kind, next.Provider);
@@ -210,7 +213,7 @@ internal sealed class DesktopActionService
         if (req.Pid <= 0) throw new ArgumentException("An external session needs its process id.", nameof(req));
         string sessionId = (req.SessionId ?? "").Trim();
         // The id goes onto a command line: only an id, never text.
-        if (!Guid.TryParse(sessionId, out _)) throw new ArgumentException("Not a session id.", nameof(req));
+        if (!Guid.TryParseExact(sessionId, "D", out _)) throw new ArgumentException("Not a session id.", nameof(req));
         var provider = ParseProvider(req.Provider);
         bool chat = req.Chat, translated = chat && provider != SessionProvider.Claude;
         if (provider == SessionProvider.OpenCode && !chat) throw new InvalidOperationException("OpenCode is a chat only.");

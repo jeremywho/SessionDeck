@@ -434,6 +434,25 @@ public class DesktopActionServiceTests : IDisposable
     }
 
     [Fact]
+    public async Task A_spawn_override_gets_the_built_command_and_replaces_the_default_spawn()
+    {
+        string? given = null;
+        var r = await Service().RestartSessionAsync(LiveHost("Codex"), null, Flags(),
+            cmd => { given = cmd; _calls.Add("override"); return new HostRecord { Id = "ovr", Port = 9, Token = "T", Provider = "Codex" }; });
+        Assert.StartsWith($"codex resume {Id} --codex-flag", given);
+        Assert.Empty(_spawned);
+        Assert.Equal(new[] { "codex-update", "kill:old", "override", "forget-host:old" }, _calls);
+        Assert.Equal(new HostRestartResult("old", "ovr", 9, "T", "", "Codex"), r);
+    }
+
+    [Fact]
+    public async Task A_spawn_override_that_starts_nothing_leaves_the_old_record_in_place()
+    {
+        await Assert.ThrowsAsync<InvalidOperationException>(() => Service().RestartSessionAsync(LiveHost(), null, Flags(), _ => null));
+        Assert.DoesNotContain(_calls, c => c.StartsWith("forget-host"));
+    }
+
+    [Fact]
     public async Task A_second_restart_of_the_same_host_is_refused_while_the_first_runs()
     {
         var gate = new TaskCompletionSource<bool>();
@@ -531,6 +550,9 @@ public class DesktopActionServiceTests : IDisposable
 
     [Theory]
     [InlineData("not-an-id; calc", 5, "Codex")]
+    [InlineData("{" + Id + "}", 5, "Codex")]
+    [InlineData("(" + Id + ")", 5, "Codex")]
+    [InlineData("0b6f1c1e5a534e0b9a0a3f2f8a6f1d11", 5, "Codex")]
     [InlineData(Id, 0, "Codex")]
     [InlineData(Id, 5, "Gemini")]
     [InlineData(Id, 5, "OpenCode")]
