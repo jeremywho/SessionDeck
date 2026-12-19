@@ -229,9 +229,9 @@ pub struct DeckLayout {
     pub columns: Vec<DeckColumn>,
     #[serde(alias = "Focused")]
     pub focused: i32,
-    #[serde(alias = "ClosedHosts")]
+    #[serde(alias = "ClosedHosts", deserialize_with = "nullable_strings")]
     pub closed_hosts: Vec<String>,
-    #[serde(alias = "ClosedSessions")]
+    #[serde(alias = "ClosedSessions", deserialize_with = "nullable_strings")]
     pub closed_sessions: Vec<String>,
     /// -1 once the column a closed tab sat in is gone.
     #[serde(alias = "ClosedColumns")]
@@ -245,12 +245,12 @@ pub struct DeckLayout {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct DeckColumn {
-    #[serde(alias = "Hosts")]
+    #[serde(alias = "Hosts", deserialize_with = "nullable_strings")]
     pub hosts: Vec<String>,
     /// The session each entry of `hosts` runs (same index).
-    #[serde(alias = "Sessions")]
+    #[serde(alias = "Sessions", deserialize_with = "nullable_strings")]
     pub sessions: Vec<String>,
-    #[serde(alias = "Active")]
+    #[serde(alias = "Active", deserialize_with = "nullable_string")]
     pub active: String,
     #[serde(alias = "Fraction")]
     pub fraction: f64,
@@ -258,7 +258,7 @@ pub struct DeckColumn {
     pub spacer: bool,
     /// `"prs"` for the pull requests column, which is also saved with `spacer` set so an older
     /// build keeps the slot.
-    #[serde(alias = "Panel")]
+    #[serde(alias = "Panel", deserialize_with = "nullable_string")]
     pub panel: String,
     #[serde(alias = "Unpinned")]
     pub unpinned: bool,
@@ -266,6 +266,15 @@ pub struct DeckColumn {
     pub unpin_order: i32,
     #[serde(flatten)]
     pub unknown: Map<String, Value>,
+}
+
+fn nullable_string<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    Ok(Option::<String>::deserialize(d)?.unwrap_or_default())
+}
+
+fn nullable_strings<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
+    let items = Option::<Vec<Option<String>>>::deserialize(d)?.unwrap_or_default();
+    Ok(items.into_iter().map(Option::unwrap_or_default).collect())
 }
 
 impl Default for DeckColumn {
@@ -285,6 +294,8 @@ impl Default for DeckColumn {
 }
 
 impl DeckColumn {
+    pub const PR_PANEL: &'static str = PR_PANEL;
+
     pub fn is_pr_panel(&self) -> bool {
         self.panel == PR_PANEL
     }

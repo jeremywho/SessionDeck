@@ -1,0 +1,39 @@
+[package]
+name = "sd-desktop"
+version.workspace = true
+edition.workspace = true
+build = "build.rs"
+
+[[bin]]
+name = "sessiondeck-desktop"
+path = "src/main.rs"
+
+[dependencies]
+sd-protocol = { path = "../sd-protocol" }
+sd-deck = { path = "../sd-deck" }
+sd-chat-core = { path = "../sd-chat-core" }
+sd-client = { path = "../sd-client" }
+sd-terminal = { path = "../sd-terminal" }
+gpui-kit = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+chrono = { workspace = true }
+tokio = { workspace = true }
+async-channel = { workspace = true }
+base64 = { workspace = true }
+sha2 = { workspace = true }
+png = { workspace = true }
+image = { workspace = true }
+tray-icon = { workspace = true }
+global-hotkey = { workspace = true }
+qrcode = { workspace = true }
+rfd = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+windows = { workspace = true }
+
+[target.'cfg(windows)'.build-dependencies]
+embed-resource = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

@@ -1,99 +1,6 @@
-use serde::{Deserialize, Deserializer, Serialize};
-use serde_json::{Map, Value};
+pub use sd_protocol::{DeckColumn, DeckLayout};
 
-/// Written camelCase (`PUT /desktop/layout`), read in camelCase or `settings.json`'s PascalCase. Unknown
-/// keys are kept in `unknown` and written back; a null string reads as "", as the C# restore treats it.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
-pub struct DeckLayout {
-    #[serde(alias = "Columns")]
-    pub columns: Vec<DeckColumn>,
-    #[serde(alias = "Focused")]
-    pub focused: i32,
-    /// Hosts still running whose tab was closed, and their sessions (same index).
-    #[serde(alias = "ClosedHosts", deserialize_with = "strings")]
-    pub closed_hosts: Vec<String>,
-    #[serde(alias = "ClosedSessions", deserialize_with = "strings")]
-    pub closed_sessions: Vec<String>,
-    /// Where each closed tab sat (same index): its column in `columns` (-1 once that column is gone) and its index there.
-    #[serde(alias = "ClosedColumns")]
-    pub closed_columns: Vec<i32>,
-    #[serde(alias = "ClosedIndexes")]
-    pub closed_indexes: Vec<i32>,
-    #[serde(flatten)]
-    pub unknown: Map<String, Value>,
-}
-
-impl Default for DeckLayout {
-    fn default() -> Self {
-        Self {
-            columns: Vec::new(),
-            focused: 0,
-            closed_hosts: Vec::new(),
-            closed_sessions: Vec::new(),
-            closed_columns: Vec::new(),
-            closed_indexes: Vec::new(),
-            unknown: Map::new(),
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
-pub struct DeckColumn {
-    #[serde(alias = "Hosts", deserialize_with = "strings")]
-    pub hosts: Vec<String>,
-    /// The session each host in `hosts` runs (same index), so a slot outlives its host id.
-    #[serde(alias = "Sessions", deserialize_with = "strings")]
-    pub sessions: Vec<String>,
-    #[serde(alias = "Active", deserialize_with = "string")]
-    pub active: String,
-    #[serde(alias = "Fraction")]
-    pub fraction: f64,
-    #[serde(alias = "Spacer")]
-    pub spacer: bool,
-    /// [`DeckColumn::PR_PANEL`] for the pull requests column, which is also saved with `spacer` set so
-    /// a build that predates it keeps the slot.
-    #[serde(alias = "Panel", deserialize_with = "string")]
-    pub panel: String,
-    #[serde(alias = "Unpinned")]
-    pub unpinned: bool,
-    #[serde(alias = "UnpinOrder")]
-    pub unpin_order: i32,
-    #[serde(flatten)]
-    pub unknown: Map<String, Value>,
-}
-
-impl DeckColumn {
-    pub const PR_PANEL: &'static str = PR_PANEL;
-}
-
-pub const PR_PANEL: &str = "prs";
-
-fn string<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
-    Ok(Option::<String>::deserialize(d)?.unwrap_or_default())
-}
-
-fn strings<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
-    let items = Option::<Vec<Option<String>>>::deserialize(d)?.unwrap_or_default();
-    Ok(items.into_iter().map(Option::unwrap_or_default).collect())
-}
-
-impl Default for DeckColumn {
-    fn default() -> Self {
-        Self {
-            hosts: Vec::new(),
-            sessions: Vec::new(),
-            active: String::new(),
-            fraction: 1.0,
-            spacer: false,
-            panel: String::new(),
-            unpinned: false,
-            unpin_order: 0,
-            unknown: Map::new(),
-        }
-    }
-}
+pub const PR_PANEL: &str = DeckColumn::PR_PANEL;
 
 /// A host's session survives a restart under a new host id; restore matches slots by it.
 pub trait HostRef: Clone {
@@ -146,7 +53,7 @@ impl DeckTab for DeckHost {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
+    use serde_json::{Map, json};
 
     fn sample() -> DeckLayout {
         DeckLayout {
