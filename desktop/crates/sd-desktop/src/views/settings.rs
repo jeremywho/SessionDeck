@@ -17,8 +17,8 @@ use crate::theme::DeckPalette;
 
 pub const DEFAULT_TERMINAL_FONT: &str = "CaskaydiaCove NF";
 pub const FONT_SIZE_MIN: f64 = 8.0;
-pub const FONT_SIZE_MAX: f64 = 24.0;
-pub const SCHEMES: [&str; 4] = ["Campbell", "One Half Dark", "Deck", "Deck Light"];
+pub const FONT_SIZE_MAX: f64 = 28.0;
+pub const SCHEMES: [&str; 3] = ["Campbell", "One Half Dark", "Deck"];
 const QR_MODULE_PX: f32 = 4.0;
 const QR_QUIET_MODULES: usize = 4;
 
@@ -518,7 +518,7 @@ impl SettingsView {
                             .flex_none()
                             .items_center()
                             .gap_1()
-                            .tooltip(tip("Font size in points, as in Windows Terminal (8 to 24)"))
+                            .tooltip(tip("Font size in points, as in Windows Terminal (8 to 28)"))
                             .child(button("sd-set-font-down", "−", Tone::Plain, s.terminal_font_size > FONT_SIZE_MIN, {
                                 self.act(cx, |this, w, cx| this.step_font_size(-1.0, w, cx))
                             }))

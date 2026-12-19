@@ -11,7 +11,7 @@ use gpui_kit::component::{Selectable as _, Sizable as _};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, App, Context, Div, Entity, FocusHandle, FontWeight, Hsla, KeyDownEvent, ScrollHandle,
-    ScrollEvent, SharedString, Subscription, Task, WeakEntity, Window, div, px, relative,
+    ScrollEvent, SharedString, Subscription, Task, WeakEntity, Window, div, point, px, relative,
 };
 use sd_chat_core::gist::{post_folds, short_model, thought_gist};
 use sd_protocol::{
@@ -452,7 +452,7 @@ impl SwarmBoardView {
             }
         });
         let observe = cx.observe(&state, |_, _, cx| cx.notify());
-        let _poll = cx.spawn(async move |this: WeakEntity<Self>, cx| {
+        let _poll = cx.spawn_in(window, async move |this: WeakEntity<Self>, cx| {
             loop {
                 cx.background_executor().timer(POLL).await;
                 if this.upgrade().is_none() {
@@ -567,6 +567,7 @@ impl SwarmBoardView {
         }
         if first_plan && has_plan(&snapshot) {
             self.tab = BoardTab::Overview;
+            self.to_top_unless_feed();
         }
         self.snap = Some(snapshot);
         if self.tab == BoardTab::Overview && !self.snap.as_ref().is_some_and(has_plan) {
@@ -657,12 +658,19 @@ impl SwarmBoardView {
         self.member_etag.clear();
     }
 
+    fn to_top_unless_feed(&self) {
+        if self.tab != BoardTab::Feed {
+            self.scroll.set_offset(point(px(0.), px(0.)));
+        }
+    }
+
     fn pick_tab(&mut self, tab: BoardTab, cx: &mut Context<Self>) {
         self.tab = tab;
         self.tab_picked = true;
         self.leave_member();
         self.in_flight = None;
         self.stick = tab == BoardTab::Feed && self.follow;
+        self.to_top_unless_feed();
         self.poll_now(cx);
         cx.notify();
     }
@@ -686,6 +694,7 @@ impl SwarmBoardView {
         self.tab = self.member_back;
         self.in_flight = None;
         self.stick = self.tab == BoardTab::Feed && self.follow;
+        self.to_top_unless_feed();
         self.poll_now(cx);
         cx.notify();
     }
@@ -1509,6 +1518,10 @@ impl Render for SwarmBoardView {
                 BoardTab::Members => self.members_tab(ended, &p, cx),
             }
         };
+        let sticks = self.member.is_some() || self.tab == BoardTab::Feed;
+        if self.stick && !sticks {
+            self.stick = false;
+        }
         if self.stick && !children.is_empty() {
             self.stick = false;
             self.scroll.scroll_to_item(children.len() - 1);
