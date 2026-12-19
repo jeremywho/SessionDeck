@@ -1,10 +1,8 @@
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
 
-/// The deck's columns as last laid out: which hosts each held, which was showing, its share of the width.
-///
-/// Written camelCase (the daemon's `PUT /desktop/layout` shape) and read in either camelCase or the
-/// PascalCase `settings.json` uses. Keys this build does not know are kept in `unknown` and written back.
+/// Written camelCase (`PUT /desktop/layout`), read in camelCase or `settings.json`'s PascalCase. Unknown
+/// keys are kept in `unknown` and written back; a null string reads as "", as the C# restore treats it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct DeckLayout {
@@ -13,9 +11,9 @@ pub struct DeckLayout {
     #[serde(alias = "Focused")]
     pub focused: i32,
     /// Hosts still running whose tab was closed, and their sessions (same index).
-    #[serde(alias = "ClosedHosts")]
+    #[serde(alias = "ClosedHosts", deserialize_with = "strings")]
     pub closed_hosts: Vec<String>,
-    #[serde(alias = "ClosedSessions")]
+    #[serde(alias = "ClosedSessions", deserialize_with = "strings")]
     pub closed_sessions: Vec<String>,
     /// Where each closed tab sat (same index): its column in `columns` (-1 once that column is gone) and its index there.
     #[serde(alias = "ClosedColumns")]
@@ -43,12 +41,12 @@ impl Default for DeckLayout {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct DeckColumn {
-    #[serde(alias = "Hosts")]
+    #[serde(alias = "Hosts", deserialize_with = "strings")]
     pub hosts: Vec<String>,
     /// The session each host in `hosts` runs (same index), so a slot outlives its host id.
-    #[serde(alias = "Sessions")]
+    #[serde(alias = "Sessions", deserialize_with = "strings")]
     pub sessions: Vec<String>,
-    #[serde(alias = "Active")]
+    #[serde(alias = "Active", deserialize_with = "string")]
     pub active: String,
     #[serde(alias = "Fraction")]
     pub fraction: f64,
@@ -56,7 +54,7 @@ pub struct DeckColumn {
     pub spacer: bool,
     /// [`DeckColumn::PR_PANEL`] for the pull requests column, which is also saved with `spacer` set so
     /// a build that predates it keeps the slot.
-    #[serde(alias = "Panel")]
+    #[serde(alias = "Panel", deserialize_with = "string")]
     pub panel: String,
     #[serde(alias = "Unpinned")]
     pub unpinned: bool,
@@ -71,6 +69,15 @@ impl DeckColumn {
 }
 
 pub const PR_PANEL: &str = "prs";
+
+fn string<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    Ok(Option::<String>::deserialize(d)?.unwrap_or_default())
+}
+
+fn strings<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
+    let items = Option::<Vec<Option<String>>>::deserialize(d)?.unwrap_or_default();
+    Ok(items.into_iter().map(Option::unwrap_or_default).collect())
+}
 
 impl Default for DeckColumn {
     fn default() -> Self {
@@ -88,14 +95,12 @@ impl Default for DeckColumn {
     }
 }
 
-/// What the deck needs of a host: the id its tab is keyed by, and the session it runs, which
-/// survives a restart under a new host id.
+/// A host's session survives a restart under a new host id; restore matches slots by it.
 pub trait HostRef: Clone {
     fn host_id(&self) -> &str;
     fn session_id(&self) -> &str;
 }
 
-/// The plain host the deck works with when the caller has nothing richer.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
 pub struct DeckHost {
     pub id: String,
@@ -244,6 +249,24 @@ mod tests {
         assert_eq!(v["LaterField"], json!([1, 2]));
         assert_eq!(v["columns"][0]["Future"], json!({ "x": 1 }));
         assert_eq!(v["columns"][0]["fraction"], json!(1.0));
+    }
+
+    #[test]
+    fn null_strings_read_as_empty_as_the_csharp_restore_treats_them() {
+        let raw = json!({
+            "Columns": [{ "Hosts": ["a", null], "Sessions": [null, "s-b"], "Active": null, "Panel": null }],
+            "ClosedHosts": ["c"],
+            "ClosedSessions": [null]
+        });
+        let layout: DeckLayout = serde_json::from_value(raw).unwrap();
+        let col = &layout.columns[0];
+        assert_eq!(col.hosts, vec!["a".to_string(), String::new()]);
+        assert_eq!(col.sessions, vec![String::new(), "s-b".to_string()]);
+        assert_eq!(col.active, "");
+        assert_eq!(col.panel, "");
+        assert_eq!(layout.closed_sessions, vec![String::new()]);
+        let nulled: DeckLayout = serde_json::from_value(json!({ "columns": [{ "hosts": null }], "closedHosts": null })).unwrap();
+        assert!(nulled.columns[0].hosts.is_empty() && nulled.closed_hosts.is_empty());
     }
 
     #[test]

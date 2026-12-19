@@ -377,8 +377,6 @@ fn a_layout_saved_before_sessions_were_recorded_still_restores_by_host() {
     assert_eq!("a* b | c* @1 0.60/0.40", describe(&m));
 }
 
-// ---------------- spacer columns ----------------
-
 fn with_spacer() -> (DeckModel<Tab>, Vec<DeckHost>) {
     let (mut m, hosts) = arranged();
     m.add_spacer(1);
@@ -747,8 +745,6 @@ fn hosts_nothing_claims_on_restore_join_the_last_pinned_column() {
     m.restore(&layout, &hosts, tab);
     assert_eq!("a b* c | d e* g | ~f* @1 0.50/0.30/0.20", describe(&m));
 }
-
-// ---------------- beyond DeckModelTests.cs ----------------
 
 #[test]
 fn replacing_a_host_hands_back_the_old_tab_and_keeps_the_shown_tab() {

@@ -7,7 +7,6 @@ use crate::layout::{DeckColumn, DeckLayout, DeckTab, HostRef, PR_PANEL};
 /// this does not.
 pub type GroupId = u64;
 
-/// A column: its tabs, the one it shows, and its share of the width.
 #[derive(Debug, Clone)]
 pub struct DeckGroup<T> {
     id: GroupId,
@@ -42,7 +41,6 @@ impl<T: DeckTab> DeckGroup<T> {
         &self.tabs
     }
 
-    /// The host id of the tab this column shows.
     pub fn active_id(&self) -> Option<&str> {
         self.active.as_deref()
     }
@@ -104,9 +102,6 @@ struct ClosedSlot<H> {
     index: i32,
 }
 
-/// The deck's columns with no view attached: which tab sits in which column at which index, which
-/// tab each column shows, which column has focus, and which hosts have had their tab closed.
-///
 /// Every `usize` column argument is an index into [`DeckModel::groups`] unless its name says pinned.
 #[derive(Debug, Clone)]
 pub struct DeckModel<T: DeckTab> {
@@ -170,7 +165,6 @@ impl<T: DeckTab> DeckModel<T> {
         self.focused.min(self.groups.len().saturating_sub(1))
     }
 
-    /// The index of the pull requests column.
     pub fn pr_pane(&self) -> Option<usize> {
         self.groups.iter().position(|g| g.is_pr_pane)
     }
@@ -242,7 +236,6 @@ impl<T: DeckTab> DeckModel<T> {
         i.min(n.saturating_sub(1))
     }
 
-    /// The pinned column to the left of `at`, else the first pinned one from `at` on.
     fn pinned_neighbour(&self, at: usize) -> Option<usize> {
         let n = self.groups.len();
         (0..at.min(n))
@@ -311,7 +304,6 @@ impl<T: DeckTab> DeckModel<T> {
         }
     }
 
-    /// The focused column when it holds tabs, else the first column that does, made if there is none.
     fn landing_group(&mut self) -> usize {
         if let Some(i) = self.focused_index().filter(|&i| self.groups[i].holds_tabs() && !self.groups[i].is_unpinned) {
             return i;
@@ -564,7 +556,6 @@ impl<T: DeckTab> DeckModel<T> {
         Some(old)
     }
 
-    /// The tab `delta` places from the focused column's shown tab, wrapping.
     pub fn cycle_target(&self, delta: isize) -> Option<&T> {
         let g = self.focused_group()?;
         if g.tabs.is_empty() {
@@ -588,7 +579,6 @@ impl<T: DeckTab> DeckModel<T> {
         }
     }
 
-    /// Start dragging the divider right of pinned column `left_pinned`.
     pub fn begin_divider_drag(&self, left_pinned: usize) -> Option<DividerDrag> {
         DividerDrag::begin(&self.pinned_fractions(), left_pinned)
     }
@@ -610,7 +600,6 @@ impl<T: DeckTab> DeckModel<T> {
         self.drag_divider(&drag, drag.boundary() + delta_ratio)
     }
 
-    /// The pinned columns as the drop geometry sees them.
     pub fn drop_columns(&self) -> Vec<DropColumn> {
         self.groups
             .iter()
@@ -775,7 +764,6 @@ impl<T: DeckTab> DeckModel<T> {
     }
 }
 
-/// The host a saved slot names by id, else the next live host running its session.
 fn claim<'h, H: HostRef>(
     by_id: &HashMap<&str, &'h H>,
     by_session: &mut HashMap<String, VecDeque<&'h H>>,

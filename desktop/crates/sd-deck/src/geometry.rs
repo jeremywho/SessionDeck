@@ -1,7 +1,6 @@
 //! Pixel geometry of the pinned columns, as `deck.html` lays them out. Every index here is an index
 //! into the pinned columns (`DeckModel::pinned`), not into all groups.
 
-/// Where a tab or spacer dropped on a column goes: a new column on that side, or into the column.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DropSide {
     Left,
@@ -9,7 +8,7 @@ pub enum DropSide {
     Right,
 }
 
-/// A drop's column (pinned index), side, and the span the drop highlight covers, in pixels.
+/// `group` is a pinned index; `left`..`right` is the highlight span in pixels.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct DropTarget {
     pub group: usize,
@@ -18,7 +17,6 @@ pub struct DropTarget {
     pub right: f64,
 }
 
-/// What the drop geometry needs to know of a pinned column.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct DropColumn {
     pub fraction: f64,
@@ -94,7 +92,6 @@ pub struct DividerDrag {
 }
 
 impl DividerDrag {
-    /// None when there is no column to the right of `left`.
     pub fn begin(fractions: &[f64], left: usize) -> Option<Self> {
         if left + 1 >= fractions.len() {
             return None;
