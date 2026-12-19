@@ -66,12 +66,12 @@ fn strip_inline_marks(s: &str) -> String {
     let mut out = String::with_capacity(bold.len());
     let mut i = 0;
     while i < bold.len() {
-        if bold[i] == '`' {
-            if let Some(off) = bold[i + 1..].iter().position(|&x| x == '`') {
-                out.extend(&bold[i + 1..i + 1 + off]);
-                i += off + 2;
-                continue;
-            }
+        if bold[i] == '`'
+            && let Some(off) = bold[i + 1..].iter().position(|&x| x == '`')
+        {
+            out.extend(&bold[i + 1..i + 1 + off]);
+            i += off + 2;
+            continue;
         }
         out.push(bold[i]);
         i += 1;
@@ -289,7 +289,7 @@ mod tests {
         assert!(!post_folds("on it"));
         assert!(!post_folds(&"x".repeat(700)));
         assert!(post_folds(&"x".repeat(701)));
-        assert!(!post_folds(&vec!["line"; 12].join("\n")));
+        assert!(!post_folds(&["line"; 12].join("\n")));
         assert!(post_folds(&vec!["line"; 13].join("\n")));
     }
 

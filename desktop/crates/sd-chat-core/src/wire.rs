@@ -859,7 +859,8 @@ mod tests {
         assert!(!starts_over(500, 1, &Snapshot { start: 500, epoch: 1, ..Default::default() }));
         assert!(starts_over(0, 0, &Snapshot { start: 0, epoch: 3, ..Default::default() }));
 
-        let cases: Vec<(&str, fn(&HostFrame) -> bool)> = vec![
+        type FrameCheck = fn(&HostFrame) -> bool;
+        let cases: Vec<(&str, FrameCheck)> = vec![
             (r#"{"type":"live","line":{"type":"system"}}"#, |f| matches!(f, HostFrame::Live(_))),
             (r#"{"type":"history","request":"h1","next":null,"lines":[{"a":1}]}"#, |f| matches!(f, HostFrame::History { next: None, lines, .. } if lines.len() == 1)),
             (r#"{"type":"sessions","request":"s","current":"c","sessions":[{"id":"a","title":"t","at":5,"live":true}]}"#, |f| matches!(f, HostFrame::Sessions { sessions, .. } if sessions[0].live)),

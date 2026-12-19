@@ -68,8 +68,11 @@ impl DaemonClient {
     }
 
     pub async fn adopt_session(&self, session_id: &str, chat: bool) -> Result<HostLaunchResult> {
-        let body = AdoptRequest { session_id: session_id.to_owned(), chat, ..Default::default() };
-        self.json(Method::POST, &["desktop", "sessions", "adopt"], &[], Some(&body), None).await
+        self.adopt(&AdoptRequest { session_id: session_id.to_owned(), chat, ..Default::default() }).await
+    }
+
+    pub async fn adopt(&self, request: &AdoptRequest) -> Result<HostLaunchResult> {
+        self.json(Method::POST, &["desktop", "sessions", "adopt"], &[], Some(request), None).await
     }
 
     pub async fn spawn_mcp_auth(&self, host_id: &str, server: &str) -> Result<HostLaunchResult> {

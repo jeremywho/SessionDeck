@@ -1327,7 +1327,8 @@ impl DeckView {
     }
 }
 
-fn fallback_renderer() -> PaneRenderer {
+/// Draws a tab that has no live pane: its provider, kind and whether its host is still running.
+pub fn fallback_renderer() -> PaneRenderer {
     Arc::new(|tab: &TabItem, _: &mut Window, cx: &mut App| {
         let p = DeckPalette::get(cx);
         let (glyph, tone) = provider_mark(&tab.provider);

@@ -29,6 +29,7 @@ pub struct DesktopSnapshot {
 /// frame, so a type added by a newer daemon is reported instead of failing.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase", rename_all_fields = "camelCase")]
+#[allow(clippy::large_enum_variant)]
 pub enum DesktopEvent {
     Sessions(DesktopSessionsPayload),
     Usage {
@@ -72,6 +73,7 @@ impl DesktopEvent {
 
 /// A frame read off `WS /desktop/events`.
 #[derive(Debug, Clone, PartialEq)]
+#[allow(clippy::large_enum_variant)]
 pub enum IncomingDesktopEvent {
     Known(DesktopEvent),
     /// A `type` this build does not know, kept whole.
@@ -226,7 +228,7 @@ mod tests {
     #[test]
     fn known_types_cover_every_variant() {
         let samples = [
-            format!(r#"{{"type":"sessions","sessions":[],"external":[],"externalCount":0}}"#),
+            r#"{"type":"sessions","sessions":[],"external":[],"externalCount":0}"#.to_string(),
             format!(r#"{{"type":"usage","usage":{USAGE_JSON}}}"#),
             format!(r#"{{"type":"prs","board":{BOARD_JSON}}}"#),
             r#"{"type":"prsFetched","fetchedAt":null,"error":""}"#.to_string(),

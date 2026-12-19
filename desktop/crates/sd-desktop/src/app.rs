@@ -14,10 +14,12 @@ use gpui_kit::{
 };
 use sd_protocol::{Settings, SettingsPatch};
 
+use crate::daemon_bridge::LiveBridgeHandle;
+use crate::pane_host::PaneHost;
 use crate::platform::{self, ListNavKey, NativeShellCommand, NativeShellGuard, NativeShellStatus, SingleInstanceGuard, WINDOW_TITLE};
 use crate::state::{self, ActiveOverlay, AppActionSink, AppCommand, AppState, DaemonInbound, DaemonRequest, Effect, PlatformEffect};
 use crate::theme::{self, DeckPalette};
-use crate::views::deck::DeckView;
+use crate::views::deck::{DeckView, fallback_renderer};
 use crate::views::modals::ModalsView;
 use crate::views::settings::SettingsView;
 use crate::views::sidebar::SidebarView;
@@ -72,6 +74,11 @@ pub fn run() {
 }
 
 pub fn run_with_daemon(connect: Option<DaemonConnector>) {
+    run_with(connect, None);
+}
+
+/// `live` gives the deck real panes: each tab attaches to its host's socket through the bridge.
+pub fn run_with(connect: Option<DaemonConnector>, live: Option<LiveBridgeHandle>) {
     platform::configure_process_identity();
     let args: Vec<String> = std::env::args().collect();
     let cutover = platform::cutover_requested(&args, std::env::var(platform::CUTOVER_ENV).ok().as_deref());
@@ -94,7 +101,7 @@ pub fn run_with_daemon(connect: Option<DaemonConnector>) {
             window_min_size: Some(size(px(MIN_WIDTH), px(MIN_HEIGHT))),
             ..Default::default()
         };
-        let init = AppInit { settings, cutover, shell_status, shell_rx, shell_guard, instance, connect };
+        let init = AppInit { settings, cutover, shell_status, shell_rx, shell_guard, instance, connect, live };
         let opened = gpui_kit::open_window(options, cx, move |window, cx| {
             let root = cx.new(|cx| SessionDeckApp::new(init, window, cx));
             let for_close = root.clone();
@@ -149,6 +156,7 @@ struct AppInit {
     shell_guard: NativeShellGuard,
     instance: SingleInstanceGuard,
     connect: Option<DaemonConnector>,
+    live: Option<LiveBridgeHandle>,
 }
 
 pub struct SessionDeckApp {
@@ -162,6 +170,8 @@ pub struct SessionDeckApp {
     split: Entity<ResizableState>,
     sidebar: Entity<SidebarView>,
     deck: Entity<DeckView>,
+    pane_host: Option<Entity<PaneHost>>,
+    reported_active: Option<String>,
     settings_view: Entity<SettingsView>,
     modals: Entity<ModalsView>,
     _subscriptions: Vec<Subscription>,
@@ -172,7 +182,7 @@ pub struct SessionDeckApp {
 
 impl SessionDeckApp {
     fn new(init: AppInit, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let AppInit { settings, cutover, shell_status, shell_rx, shell_guard, instance, connect } = init;
+        let AppInit { settings, cutover, shell_status, shell_rx, shell_guard, instance, connect, live } = init;
         let state = cx.new(|_| AppState::new(settings.clone()));
         let (cmd_tx, cmd_rx) = async_channel::unbounded();
         let sink = state::channel_sink(cmd_tx);
@@ -186,8 +196,11 @@ impl SessionDeckApp {
 
         let main_window = window.window_handle();
         let keys = sink.clone();
-        let subscriptions = vec![
-            cx.observe(&state, |_, _, cx| cx.notify()),
+        let mut subscriptions = vec![
+            cx.observe_in(&state, window, |this, _, window, cx| {
+                this.follow_active_tab(window, cx);
+                cx.notify();
+            }),
             cx.intercept_keystrokes(move |event, window, cx| {
                 if window.window_handle() != main_window {
                     return;
@@ -208,6 +221,13 @@ impl SessionDeckApp {
 
         let sidebar = cx.new(|cx| SidebarView::new(state.clone(), sink.clone(), window, cx));
         let deck = cx.new(|cx| DeckView::new(state.clone(), sink.clone(), window, cx));
+        let pane_host = live.map(|bridge| {
+            let host = cx.new(|cx| PaneHost::new(state.clone(), sink.clone(), bridge, window, cx));
+            let renderer = PaneHost::renderer(&host, fallback_renderer());
+            deck.update(cx, |deck, _| deck.set_pane_renderer(renderer));
+            subscriptions.push(cx.observe(&host, |_, _, cx| cx.notify()));
+            host
+        });
         let settings_view = cx.new(|cx| SettingsView::new(state.clone(), sink.clone(), window, cx));
         let modals = cx.new(|cx| ModalsView::new(state.clone(), sink.clone(), window, cx));
 
@@ -224,6 +244,8 @@ impl SessionDeckApp {
             split: cx.new(|_| ResizableState::default()),
             sidebar,
             deck,
+            pane_host,
+            reported_active: None,
             settings_view,
             modals,
             _subscriptions: subscriptions,
@@ -258,12 +280,28 @@ impl SessionDeckApp {
     }
 
     fn take_inbound(&mut self, inbound: DaemonInbound, window: &mut Window, cx: &mut Context<Self>) {
+        let hydrated = matches!(inbound, DaemonInbound::Snapshot(_));
         let effects = self.state.update(cx, |s, cx| {
             let effects = s.apply_inbound(inbound);
             cx.notify();
             effects
         });
         self.run_effects(effects, window, cx);
+        if hydrated {
+            self.report_visibility(window, cx);
+        }
+    }
+
+    /// The daemon's idle auto-restart skips the tab in front, so it hears whenever that changes.
+    fn follow_active_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let state = self.state.read(cx);
+        if !state.has_snapshot {
+            return;
+        }
+        let active = state.active_host_id().map(str::to_string);
+        if active != self.reported_active {
+            self.report_visibility(window, cx);
+        }
     }
 
     fn take_shell(&mut self, cmd: NativeShellCommand, window: &mut Window, cx: &mut Context<Self>) {
@@ -347,6 +385,7 @@ impl SessionDeckApp {
     fn report_visibility(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let visible = platform::is_main_window_visible(WINDOW_TITLE);
         let request = self.state.read(cx).visibility(visible, visible && window.is_window_active());
+        self.reported_active = Some(request.active_host_id.clone()).filter(|id| !id.is_empty());
         self.send(DaemonRequest::Visibility(request));
     }
 
@@ -441,6 +480,16 @@ impl SessionDeckApp {
     }
 }
 
+impl SessionDeckApp {
+    /// The deck, with a session's swarm board or MCP manager over it while one is open.
+    fn render_deck(&self, cx: &Context<Self>) -> impl IntoElement {
+        let overlay = self.pane_host.as_ref().filter(|host| host.read(cx).overlay().is_some()).cloned();
+        div().relative().size_full().child(self.deck.clone()).when_some(overlay, |deck, host| {
+            deck.child(div().id("sd-pane-overlay").absolute().inset_0().occlude().child(host))
+        })
+    }
+}
+
 fn apply_startup_window(s: &Settings) {
     if s.always_on_top {
         platform::set_always_on_top(WINDOW_TITLE, true);
@@ -475,7 +524,7 @@ impl Render for SessionDeckApp {
                     .size_range(px(SIDEBAR_RANGE.start)..px(SIDEBAR_RANGE.end))
                     .child(self.sidebar.clone()),
             )
-            .child(resizable_panel().child(self.deck.clone()));
+            .child(resizable_panel().child(self.render_deck(cx)));
         let overlay = match overlay {
             ActiveOverlay::None => None,
             ActiveOverlay::Settings => Some(self.settings_view.clone().into_any_element()),

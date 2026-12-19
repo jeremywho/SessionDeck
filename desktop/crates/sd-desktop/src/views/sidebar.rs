@@ -521,7 +521,9 @@ fn group_submenu(
     if !names.is_empty() {
         sub = sub.separator();
     }
-    sub = sub.item(PopupMenuItem::new("New group…").on_click(send(sink, AppCommand::OpenNewGroupPrompt)));
+    sub = sub.item(
+        PopupMenuItem::new("New group…").on_click(send(sink, AppCommand::OpenNewGroupPrompt(Some(host_id.to_string())))),
+    );
     if !current.is_empty() {
         sub = sub.item(PopupMenuItem::new("Remove from group").on_click(move_on_click(state, sink, host_id, None)));
     }

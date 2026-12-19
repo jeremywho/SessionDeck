@@ -77,10 +77,12 @@ impl DeckTab for TabItem {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum GroupPrompt {
-    #[default]
-    New,
+    /// `initial_member` is the host id of a session that joins the group once it is created.
+    New {
+        initial_member: Option<String>,
+    },
     Rename {
         current: String,
     },
@@ -110,7 +112,8 @@ pub enum AppCommand {
     MarkAllRead,
 
     UpdateGroups(Vec<SessionGroup>),
-    OpenNewGroupPrompt,
+    /// The host id of a session to put in the new group, when it was asked for from that session's row.
+    OpenNewGroupPrompt(Option<String>),
     OpenRenameGroupPrompt(String),
     SetRowOrder(String),
     UpdateColumns { visible: BTreeMap<String, bool>, order: BTreeMap<String, i32>, width: BTreeMap<String, f64> },
@@ -135,6 +138,8 @@ pub enum AppCommand {
     ApplyFractions(Vec<f64>),
     CycleTab(i32),
     CloseActiveTab,
+    /// A title the host reported over its socket; empty goes back to the scanned one.
+    SetTabTitle { host_id: String, title: String },
 
     RefreshPrs,
     TogglePrSection(String),
@@ -249,6 +254,9 @@ pub struct AppState {
     pub daemon_connected: bool,
     pub status_message: Option<String>,
     pub pair_code: Option<PairCodeResponse>,
+    /// Titles hosts reported over their sockets (a terminal's OSC title), by host id; they win over the scan's.
+    pub live_titles: BTreeMap<String, String>,
+    pub has_snapshot: bool,
 }
 
 impl Default for AppState {
@@ -274,6 +282,8 @@ impl Default for AppState {
             daemon_connected: false,
             status_message: None,
             pair_code: None,
+            live_titles: BTreeMap::new(),
+            has_snapshot: false,
         }
     }
 }
@@ -406,6 +416,7 @@ impl AppState {
         let hosts: Vec<TabItem> =
             self.sessions.iter().filter(|s| !s.is_background_agent).map(TabItem::from_entry).collect();
         self.deck.restore(&deck, &hosts, |h| h);
+        self.has_snapshot = true;
         self.sync_tabs();
     }
 
@@ -464,7 +475,7 @@ impl AppState {
                         None => self.deck.add(TabItem::from_launch(&result), true),
                     }
                     self.deck.activate(&result.host_id);
-                    return vec![self.persist_layout()];
+                    return self.persist_layout().into_iter().collect();
                 }
             }
             DaemonInbound::Restarted(result) => {
@@ -531,11 +542,42 @@ impl AppState {
         self.settings = settings;
     }
 
+    /// The tab for an entry, carrying the title its host last reported over its socket.
+    fn tab_for(&self, entry: &DesktopSessionEntry) -> TabItem {
+        let mut tab = TabItem::from_entry(entry);
+        if let Some(title) = self.live_titles.get(&entry.host_id) {
+            tab.title = title.clone();
+        }
+        tab
+    }
+
+    fn set_live_title(&mut self, host_id: &str, title: &str) {
+        let title = title.trim();
+        if title.is_empty() {
+            self.live_titles.remove(host_id);
+        } else {
+            self.live_titles.insert(host_id.to_string(), title.to_string());
+        }
+        let fresh = match (self.session(host_id), self.deck.find_by_host(host_id)) {
+            (Some(entry), _) => self.tab_for(entry),
+            (None, Some(tab)) if !title.is_empty() => TabItem { title: title.to_string(), ..tab.clone() },
+            _ => return,
+        };
+        if self.deck.find_by_host(host_id).is_some_and(|t| *t != fresh) {
+            self.deck.replace_host(host_id, fresh, |h| h);
+        }
+    }
+
     fn sync_tabs(&mut self) {
+        let known: Vec<String> =
+            self.live_titles.keys().filter(|id| self.session(id).is_none() && self.deck.find_by_host(id).is_none()).cloned().collect();
+        for id in known {
+            self.live_titles.remove(&id);
+        }
         let held: Vec<String> = self.deck.all_tabs().map(|t| t.host_id.clone()).collect();
         for id in held {
             if let Some(entry) = self.session(&id) {
-                let fresh = TabItem::from_entry(entry);
+                let fresh = self.tab_for(entry);
                 if self.deck.find_by_host(&id) != Some(&fresh) {
                     self.deck.replace_host(&id, fresh, |h| h);
                 }
@@ -546,7 +588,7 @@ impl AppState {
             .iter()
             .filter(|s| !s.host_exited && !s.is_background_agent)
             .filter(|s| self.deck.find_by_host(&s.host_id).is_none() && !self.deck.is_closed(&s.host_id))
-            .map(TabItem::from_entry)
+            .map(|s| self.tab_for(s))
             .collect();
         for tab in joining {
             self.deck.add(tab, false);
@@ -581,13 +623,14 @@ impl AppState {
         }
     }
 
-    fn persist_layout(&self) -> Effect {
-        Effect::Daemon(DaemonRequest::PutLayout(self.layout()))
+    /// `None` until the daemon's layout has been read: one saved from the empty deck before it would replace it.
+    fn persist_layout(&self) -> Option<Effect> {
+        self.has_snapshot.then(|| Effect::Daemon(DaemonRequest::PutLayout(self.layout())))
     }
 
     fn deck_changed(&mut self, changed: bool) -> Vec<Effect> {
         self.check_flyout();
-        if changed { vec![self.persist_layout()] } else { Vec::new() }
+        if changed { self.persist_layout().into_iter().collect() } else { Vec::new() }
     }
 
     fn mark_read(&mut self, session_id: &str) -> Vec<Effect> {
@@ -654,8 +697,8 @@ impl AppState {
                 self.overlay = ActiveOverlay::None;
                 daemon(D::PutGroups(groups))
             }
-            C::OpenNewGroupPrompt => {
-                self.overlay = ActiveOverlay::GroupPrompt(GroupPrompt::New);
+            C::OpenNewGroupPrompt(initial_member) => {
+                self.overlay = ActiveOverlay::GroupPrompt(GroupPrompt::New { initial_member });
                 Vec::new()
             }
             C::OpenRenameGroupPrompt(current) => {
@@ -762,6 +805,9 @@ impl AppState {
             }
             C::OpenFlyout(target) => {
                 self.active_flyout = target.filter(|&i| self.deck.group(i).is_some_and(|g| g.is_unpinned()));
+                if self.active_flyout.is_none() {
+                    self.deck.focus_pinned();
+                }
                 Vec::new()
             }
             C::ApplyFractions(fractions) => {
@@ -778,6 +824,10 @@ impl AppState {
                 Some(id) => self.handle(C::CloseTab(id)),
                 None => Vec::new(),
             },
+            C::SetTabTitle { host_id, title } => {
+                self.set_live_title(&host_id, &title);
+                Vec::new()
+            }
 
             C::RefreshPrs => daemon(D::RefreshPrs),
             C::TogglePrSection(name) => daemon(D::TogglePrSection(name)),
@@ -1326,5 +1376,70 @@ mod tests {
         sink(AppCommand::Quit);
         assert_eq!(rx.try_recv(), Ok(AppCommand::OpenSettings));
         assert_eq!(rx.try_recv(), Ok(AppCommand::Quit));
+    }
+
+    #[test]
+    fn closing_the_flyout_moves_focus_back_to_a_pinned_column() {
+        let mut state = state_with(vec![entry("h1", "s1", "a"), entry("h2", "s2", "b")]);
+        state.handle(AppCommand::SplitTabRight("h2".into()));
+        state.handle(AppCommand::UnpinGroup(1));
+        state.handle(AppCommand::OpenSession("h2".into()));
+        assert_eq!(state.active_flyout, Some(1));
+        assert!(state.deck.focused_group().is_some_and(|g| g.is_unpinned()), "opening the session focused the slide-out");
+
+        state.handle(AppCommand::OpenFlyout(None));
+        assert_eq!(state.active_flyout, None);
+        assert!(state.deck.focused_group().is_some_and(|g| !g.is_unpinned()), "focus never stays on a hidden column");
+        assert_eq!(state.active_host_id(), Some("h1"));
+    }
+
+    #[test]
+    fn a_new_group_prompt_remembers_the_row_it_was_opened_from() {
+        let mut state = AppState::default();
+        state.handle(AppCommand::OpenNewGroupPrompt(Some("h1".into())));
+        assert_eq!(state.overlay, ActiveOverlay::GroupPrompt(GroupPrompt::New { initial_member: Some("h1".into()) }));
+        state.handle(AppCommand::OpenNewGroupPrompt(None));
+        assert_eq!(state.overlay, ActiveOverlay::GroupPrompt(GroupPrompt::New { initial_member: None }));
+    }
+
+    #[test]
+    fn a_title_from_the_host_outlives_the_next_scan_and_empty_restores_the_scanned_one() {
+        let mut state = state_with(vec![entry("h1", "s1", "alpha")]);
+        assert!(state.handle(AppCommand::SetTabTitle { host_id: "h1".into(), title: "vim notes.md".into() }).is_empty());
+        assert_eq!(state.deck.find_by_host("h1").map(|t| t.title.as_str()), Some("vim notes.md"));
+
+        state.apply_event(DesktopEvent::Sessions(DesktopSessionsPayload {
+            sessions: vec![entry("h1", "s1", "alpha")],
+            external: vec![],
+            external_count: 0,
+        }));
+        assert_eq!(state.deck.find_by_host("h1").map(|t| t.title.as_str()), Some("vim notes.md"));
+
+        state.handle(AppCommand::SetTabTitle { host_id: "h1".into(), title: "  ".into() });
+        assert_eq!(state.deck.find_by_host("h1").map(|t| t.title.as_str()), Some("alpha"));
+        assert!(state.live_titles.is_empty());
+
+        state.handle(AppCommand::SetTabTitle { host_id: "h1".into(), title: "top".into() });
+        state.handle(AppCommand::RemoveSession("h1".into()));
+        state.apply_event(DesktopEvent::Sessions(DesktopSessionsPayload::default()));
+        assert!(state.live_titles.is_empty(), "titles of hosts that are gone are dropped");
+    }
+
+    #[test]
+    fn no_layout_is_saved_before_the_daemon_layout_is_read() {
+        let mut state = AppState::new(Settings::default());
+        let effects = state.apply_inbound(DaemonInbound::Launched(HostLaunchResult {
+            host_id: "h7".into(),
+            port: 4200,
+            token: "t".into(),
+            kind: "chat".into(),
+            provider: "Agy".into(),
+        }));
+        assert_eq!(layouts(&effects), 0, "a layout from the empty deck would replace the saved one");
+        assert_eq!(layouts(&state.handle(AppCommand::AddSpacer { at: 0 })), 0);
+
+        state.apply_inbound(DaemonInbound::Snapshot(Box::default()));
+        assert!(state.has_snapshot);
+        assert_eq!(layouts(&state.handle(AppCommand::AddSpacer { at: 0 })), 1);
     }
 }

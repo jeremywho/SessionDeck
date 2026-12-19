@@ -762,10 +762,10 @@ impl ChatModel {
     /// What the subagent a call started is doing now; empty when it is not at work or has not said.
     pub fn live_step(&self, idx: ToolIdx) -> String {
         let tool = &self.tools[idx];
-        if self.task_running(idx) {
-            if let Some(task) = tool.task.as_ref().filter(|t| !t.last.is_empty()) {
-                return if task.uses > 1 { format!("{}, {} tool uses", task.last, task.uses) } else { task.last.clone() };
-            }
+        if self.task_running(idx)
+            && let Some(task) = tool.task.as_ref().filter(|t| !t.last.is_empty())
+        {
+            return if task.uses > 1 { format!("{}, {} tool uses", task.last, task.uses) } else { task.last.clone() };
         }
         if tool.result.is_none() && !tool.stopped && !tool.live_progress.is_empty() {
             return tool.live_progress.clone();
@@ -1785,18 +1785,18 @@ impl ChatModel {
             Some(ChatItem { key, body: ItemBody::ToolRun(_), .. }) => Some(*key),
             _ => None,
         };
-        if let (true, Some(first)) = (seam_is_run, first_run) {
-            if let Some(ChatItem { body: ItemBody::ToolRun(seam), .. }) = older.items.pop() {
-                for &t in &seam {
-                    self.tools[t].holder = Some(first);
-                }
-                if let Some(ChatItem { body: ItemBody::ToolRun(list), .. }) = self.items.first_mut() {
-                    let mut joined = seam;
-                    joined.append(list);
-                    *list = joined;
-                }
-                self.touch_item(first);
+        if let (true, Some(first)) = (seam_is_run, first_run)
+            && let Some(ChatItem { body: ItemBody::ToolRun(seam), .. }) = older.items.pop()
+        {
+            for &t in &seam {
+                self.tools[t].holder = Some(first);
             }
+            if let Some(ChatItem { body: ItemBody::ToolRun(list), .. }) = self.items.first_mut() {
+                let mut joined = seam;
+                joined.append(list);
+                *list = joined;
+            }
+            self.touch_item(first);
         }
         let added = older.items.len();
         for item in &older.items {

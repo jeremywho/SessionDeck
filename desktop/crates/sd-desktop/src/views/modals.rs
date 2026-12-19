@@ -7,10 +7,11 @@ use gpui_kit::{
     AnyView, App, Context, Div, ElementId, Entity, FocusHandle, FontWeight, Hsla, KeyDownEvent, MouseButton,
     SharedString, Subscription, Window, div, px,
 };
-use sd_protocol::SessionGroup;
+use sd_protocol::{DesktopSessionEntry, SessionGroup};
 
 use crate::state::{ActiveOverlay, AppActionSink, AppCommand, AppState, GroupPrompt};
 use crate::theme::DeckPalette;
+use crate::views::sidebar::move_to_group;
 
 pub(crate) fn is_escape(ev: &KeyDownEvent) -> bool {
     ev.keystroke.key == "escape"
@@ -87,7 +88,7 @@ pub fn commit_group(
     }
     let mut next = groups.to_vec();
     match prompt {
-        GroupPrompt::New => {
+        GroupPrompt::New { .. } => {
             if next.iter().any(|g| g.name == name) {
                 return Err(GroupPromptError::Duplicate(name.into()));
             }
@@ -104,6 +105,20 @@ pub fn commit_group(
         }
     }
     Ok(next)
+}
+
+/// [`commit_group`], then a new group asked for from a session's row takes that session out of its old group
+/// and into the new one. A row that has gone since the prompt opened leaves the group empty.
+pub fn commit_prompt(
+    groups: &[SessionGroup],
+    sessions: &[DesktopSessionEntry],
+    prompt: &GroupPrompt,
+    typed: &str,
+) -> Result<Vec<SessionGroup>, GroupPromptError> {
+    let next = commit_group(groups, prompt, typed)?;
+    let GroupPrompt::New { initial_member: Some(host_id) } = prompt else { return Ok(next) };
+    let Some(row) = sessions.iter().find(|s| s.host_id == *host_id) else { return Ok(next) };
+    Ok(move_to_group(&next, row, Some(typed.trim())).unwrap_or(next))
 }
 
 pub struct ModalsView {
@@ -149,7 +164,7 @@ impl ModalsView {
 
     fn open(&mut self, prompt: GroupPrompt, window: &mut Window, cx: &mut Context<Self>) {
         let initial = match &prompt {
-            GroupPrompt::New => String::new(),
+            GroupPrompt::New { .. } => String::new(),
             GroupPrompt::Rename { current } => current.clone(),
         };
         self.input.update(cx, |input, cx| {
@@ -163,7 +178,8 @@ impl ModalsView {
     fn commit(&mut self, cx: &mut Context<Self>) {
         let Some(prompt) = self.shown.clone() else { return };
         let typed = self.input.read(cx).value().to_string();
-        match commit_group(&self.state.read(cx).groups, &prompt, &typed) {
+        let state = self.state.read(cx);
+        match commit_prompt(&state.groups, &state.sessions, &prompt, &typed) {
             Ok(groups) => (self.sink)(AppCommand::UpdateGroups(groups)),
             Err(err) => self.error = Some(err.message()),
         }
@@ -238,6 +254,8 @@ impl Render for ModalsView {
 mod tests {
     use super::*;
 
+    const NEW: GroupPrompt = GroupPrompt::New { initial_member: None };
+
     fn group(name: &str, members: &[&str], collapsed: bool) -> SessionGroup {
         SessionGroup {
             name: name.into(),
@@ -250,7 +268,7 @@ mod tests {
     #[test]
     fn a_new_group_is_trimmed_and_added_last() {
         let groups = vec![group("Work", &["s1"], false)];
-        let next = commit_group(&groups, &GroupPrompt::New, "  Home  ").unwrap();
+        let next = commit_group(&groups, &NEW, "  Home  ").unwrap();
         assert_eq!(next.len(), 2);
         assert_eq!(next[1], SessionGroup { name: "Home".into(), ..SessionGroup::default() });
         assert_eq!(next[0], groups[0]);
@@ -258,8 +276,8 @@ mod tests {
 
     #[test]
     fn an_empty_or_blank_name_is_refused() {
-        assert_eq!(commit_group(&[], &GroupPrompt::New, ""), Err(GroupPromptError::Empty));
-        assert_eq!(commit_group(&[], &GroupPrompt::New, "   \t"), Err(GroupPromptError::Empty));
+        assert_eq!(commit_group(&[], &NEW, ""), Err(GroupPromptError::Empty));
+        assert_eq!(commit_group(&[], &NEW, "   \t"), Err(GroupPromptError::Empty));
         let rename = GroupPrompt::Rename { current: "Work".into() };
         assert_eq!(commit_group(&[group("Work", &[], false)], &rename, " "), Err(GroupPromptError::Empty));
     }
@@ -267,8 +285,8 @@ mod tests {
     #[test]
     fn a_duplicate_name_is_refused_exactly_as_typed() {
         let groups = vec![group("Work", &[], false), group("Home", &[], false)];
-        assert_eq!(commit_group(&groups, &GroupPrompt::New, "Work"), Err(GroupPromptError::Duplicate("Work".into())));
-        assert!(commit_group(&groups, &GroupPrompt::New, "work").is_ok(), "names compare exactly, as in WPF");
+        assert_eq!(commit_group(&groups, &NEW, "Work"), Err(GroupPromptError::Duplicate("Work".into())));
+        assert!(commit_group(&groups, &NEW, "work").is_ok(), "names compare exactly, as in WPF");
         let rename = GroupPrompt::Rename { current: "Home".into() };
         assert_eq!(commit_group(&groups, &rename, "Work"), Err(GroupPromptError::Duplicate("Work".into())));
     }
@@ -288,5 +306,19 @@ mod tests {
         let rename = GroupPrompt::Rename { current: "Gone".into() };
         assert_eq!(commit_group(&[], &rename, "New"), Err(GroupPromptError::Missing("Gone".into())));
         assert!(GroupPromptError::Missing("Gone".into()).message().contains("Gone"));
+    }
+
+    #[test]
+    fn a_new_group_from_a_row_takes_that_session_out_of_its_old_group() {
+        let row = DesktopSessionEntry { host_id: "h1".into(), session_id: "s1".into(), group: "Work".into(), ..Default::default() };
+        let groups = vec![group("Work", &["s1", "s2"], false)];
+        let prompt = GroupPrompt::New { initial_member: Some("h1".into()) };
+        let next = commit_prompt(&groups, std::slice::from_ref(&row), &prompt, " Focus ").unwrap();
+        assert_eq!(next, vec![group("Work", &["s2"], false), group("Focus", &["s1"], false)]);
+
+        let gone = commit_prompt(&groups, &[], &prompt, "Focus").unwrap();
+        assert_eq!(gone, vec![groups[0].clone(), group("Focus", &[], false)], "a row that has gone leaves the group empty");
+        assert_eq!(commit_prompt(&groups, &[row], &prompt, "Work"), Err(GroupPromptError::Duplicate("Work".into())));
+        assert_eq!(commit_prompt(&groups, &[], &NEW, "Home").unwrap(), commit_group(&groups, &NEW, "Home").unwrap());
     }
 }

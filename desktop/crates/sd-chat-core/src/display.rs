@@ -132,6 +132,7 @@ pub struct RunOverview {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+#[allow(clippy::large_enum_variant)]
 pub enum DisplayBlock<'a> {
     TimeDivider { key: ItemKey, at_ms: i64 },
     User { key: ItemKey, rev: u64, message: &'a UserMessage, can_fork: bool, can_rewind: bool, armed_rewind: Option<&'a str> },
@@ -175,15 +176,15 @@ pub fn tool_brief(input: &Value) -> String {
         Some(p) => p.to_string(),
         None => KEYS.iter().find_map(|k| input.get(*k).filter(|v| crate::js::truthy(Some(v)))).and_then(Value::as_str).unwrap_or("").to_string(),
     };
-    if s.is_empty() {
-        if let Some(q) = input.get("questions").and_then(Value::as_array).and_then(|q| q.first()).filter(|q| crate::js::truthy(Some(q))) {
-            s = crate::js::js_text(q.get("question"));
-        }
+    if s.is_empty()
+        && let Some(q) = input.get("questions").and_then(Value::as_array).and_then(|q| q.first()).filter(|q| crate::js::truthy(Some(q)))
+    {
+        s = crate::js::js_text(q.get("question"));
     }
-    if s.is_empty() {
-        if let Some(obj) = input.as_object() {
-            s = obj.values().find_map(|v| v.as_str().filter(|x| !x.is_empty())).unwrap_or("").to_string();
-        }
+    if s.is_empty()
+        && let Some(obj) = input.as_object()
+    {
+        s = obj.values().find_map(|v| v.as_str().filter(|x| !x.is_empty())).unwrap_or("").to_string();
     }
     ellipsize(collapse_ws(&s).trim(), 140, 139)
 }
@@ -260,10 +261,10 @@ fn tool_detail(tool: &ToolCall) -> ToolDetail {
     if let Some(diff) = str_of(input, "diff").filter(|d| !d.is_empty()) {
         return ToolDetail::UnifiedDiff(parse_unified_diff(diff));
     }
-    if let Some(content) = str_of(input, "content") {
-        if crate::js::truthy(input.get("file_path")) || crate::js::truthy(input.get("path")) {
-            return ToolDetail::WriteFile(clip(content, 6000));
-        }
+    if let Some(content) = str_of(input, "content")
+        && (crate::js::truthy(input.get("file_path")) || crate::js::truthy(input.get("path")))
+    {
+        return ToolDetail::WriteFile(clip(content, 6000));
     }
     if let Some(command) = str_of(input, "command") {
         return if tool_brief(input) == command.trim() { ToolDetail::None } else { ToolDetail::ShellCommand(clip(command, 6000)) };

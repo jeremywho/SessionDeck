@@ -1,8 +1,11 @@
 pub mod app;
 pub mod clipboard;
+pub mod daemon_bridge;
+pub mod pane_host;
 pub mod platform;
 pub mod state;
 pub mod theme;
 pub mod views;
 
-pub use app::{DaemonConnector, DaemonLink, run, run_with_daemon};
+pub use app::{DaemonConnector, DaemonLink, run, run_with, run_with_daemon};
+pub use daemon_bridge::{LiveBridgeHandle, run_live};
