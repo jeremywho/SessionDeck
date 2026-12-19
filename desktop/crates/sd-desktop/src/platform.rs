@@ -430,6 +430,25 @@ mod win {
         ex & WS_EX_TOOLWINDOW.0 as isize != 0
     }
 
+    /// Never shown; made on the window's own thread, which pumps its messages.
+    pub fn hidden_owner() -> Option<HWND> {
+        use std::cell::Cell;
+        use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, WINDOW_EX_STYLE, WS_POPUP};
+        use windows::core::w;
+        thread_local! {
+            static OWNER: Cell<isize> = const { Cell::new(0) };
+        }
+        OWNER.with(|owner| {
+            if owner.get() == 0 {
+                let made = unsafe {
+                    CreateWindowExW(WINDOW_EX_STYLE(0), w!("Static"), w!(""), WS_POPUP, 0, 0, 0, 0, None, None, None, None)
+                };
+                owner.set(made.map(|h| h.0 as isize).unwrap_or(0));
+            }
+            (owner.get() != 0).then(|| HWND(owner.get() as *mut _))
+        })
+    }
+
     pub fn rect_size(r: &RECT) -> (i32, i32) {
         (r.right - r.left, r.bottom - r.top)
     }
@@ -497,38 +516,39 @@ pub fn set_always_on_top(title: &str, topmost: bool) -> bool {
     }
 }
 
-/// The taskbar reads a window's extended style only as it is shown, so a visible window is hidden
-/// around the change and shown again without activating it.
+/// As WPF's `ShowInTaskbar=false` does: an owned window gets no taskbar button and keeps its full
+/// caption, which `WS_EX_TOOLWINDOW` would shrink. gpui-pre-windows sets `WS_EX_APPWINDOW`, which
+/// forces a button even on an owned window, so it goes too. The taskbar reads both only as a window
+/// is shown, so a visible window is hidden around the change.
 pub fn set_show_in_taskbar(title: &str, show: bool) -> bool {
     #[cfg(windows)]
     {
         use windows::Win32::UI::WindowsAndMessaging::{
-            GWL_EXSTYLE, GetWindowLongPtrW, IsWindowVisible, SW_HIDE, SW_SHOWNA, SWP_FRAMECHANGED, SWP_NOACTIVATE,
-            SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos, ShowWindow, WS_EX_APPWINDOW,
-            WS_EX_TOOLWINDOW,
+            GWL_EXSTYLE, GWLP_HWNDPARENT, GetWindowLongPtrW, IsWindowVisible, SW_HIDE, SW_SHOWNA, SetWindowLongPtrW,
+            ShowWindow, WS_EX_APPWINDOW,
         };
         let Some(hwnd) = win::find_main_hwnd(title) else { return false };
+        let owner = if show {
+            0
+        } else {
+            match win::hidden_owner() {
+                Some(owner) => owner.0 as isize,
+                None => return false,
+            }
+        };
         unsafe {
             let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-            let (tool, app) = (WS_EX_TOOLWINDOW.0 as isize, WS_EX_APPWINDOW.0 as isize);
-            let next = if show { (ex & !tool) | app } else { (ex & !app) | tool };
-            if next == ex {
+            let app = WS_EX_APPWINDOW.0 as isize;
+            let next_ex = if show { ex | app } else { ex & !app };
+            if GetWindowLongPtrW(hwnd, GWLP_HWNDPARENT) == owner && next_ex == ex {
                 return true;
             }
             let visible = IsWindowVisible(hwnd).as_bool();
             if visible {
                 let _ = ShowWindow(hwnd, SW_HIDE);
             }
-            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next);
-            let _ = SetWindowPos(
-                hwnd,
-                None,
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
-            );
+            SetWindowLongPtrW(hwnd, GWLP_HWNDPARENT, owner);
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next_ex);
             if visible {
                 let _ = ShowWindow(hwnd, SW_SHOWNA);
             }
