@@ -468,7 +468,11 @@ impl TerminalEmulator {
     /// Negative scrolls back into history, as xterm's `scrollLines`.
     pub fn scroll_lines(&mut self, delta: i32) {
         if delta != 0 {
-            self.term.scroll_display(Scroll::Delta(delta.saturating_neg()));
+            // alacritty adds the delta to the display offset as i32; a wheel set to a page at a time reports
+            // u32::MAX lines, so bound it by the history it can scroll through anyway.
+            let history = i32::try_from(self.history_size()).unwrap_or(i32::MAX);
+            let up = delta.saturating_neg().clamp(-history, history);
+            self.term.scroll_display(Scroll::Delta(up));
         }
     }
 
@@ -953,6 +957,10 @@ mod tests {
         assert!(history > 0);
         t.scroll_lines(i32::MIN);
         assert_eq!(t.display_offset(), history);
+        t.scroll_lines(i32::MIN);
+        assert_eq!(t.display_offset(), history, "a second notch at the top stays there");
+        t.scroll_lines(i32::MAX);
+        assert_eq!(t.display_offset(), 0);
         t.scroll_lines(i32::MAX);
         assert_eq!(t.display_offset(), 0);
     }

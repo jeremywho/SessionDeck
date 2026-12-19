@@ -611,6 +611,12 @@ pub fn get_window_placement_rect(title: &str) -> Option<(f64, f64, f64, f64, boo
     }
 }
 
+fn placement_rect(left: f64, top: f64, width: f64, height: f64, scale: f64, (dx, dy): (i32, i32)) -> (i32, i32, i32, i32) {
+    let l = ((left * scale).round() as i32).saturating_sub(dx);
+    let t = ((top * scale).round() as i32).saturating_sub(dy);
+    (l, t, l.saturating_add((width * scale).round() as i32), t.saturating_add((height * scale).round() as i32))
+}
+
 pub fn apply_window_placement(title: &str, left: f64, top: f64, width: f64, height: f64, maximized: bool) -> bool {
     #[cfg(windows)]
     {
@@ -629,9 +635,8 @@ pub fn apply_window_placement(title: &str, left: f64, top: f64, width: f64, heig
         let _ = unsafe { GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) };
         let scale = f64::from(dpi_x.max(1)) / 96.0;
         let (dx, dy) = if win::is_tool_window(hwnd) { (0, 0) } else { win::monitor_offset(monitor) };
-        let l = (left * scale).round() as i32 - dx;
-        let t = (top * scale).round() as i32 - dy;
-        let rect = RECT { left: l, top: t, right: l + (width * scale).round() as i32, bottom: t + (height * scale).round() as i32 };
+        let (l, t, r, b) = placement_rect(left, top, width, height, scale, (dx, dy));
+        let rect = RECT { left: l, top: t, right: r, bottom: b };
         let visible = unsafe { IsWindowVisible(hwnd) }.as_bool();
         let show = if !visible {
             SW_HIDE
@@ -720,6 +725,16 @@ pub fn allow_daemon_foreground(daemon_pid: u32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_window_size_past_what_a_rect_holds_is_held_at_its_edge() {
+        assert_eq!(placement_rect(100.0, 50.0, 800.0, 600.0, 1.5, (0, 0)), (150, 75, 1350, 975));
+        assert_eq!(placement_rect(100.0, 50.0, 800.0, 600.0, 1.0, (-20, 10)), (120, 40, 920, 640));
+        let (l, t, r, b) = placement_rect(100.0, 50.0, 1e39, f64::INFINITY, 1.0, (0, 0));
+        assert_eq!((l, t, r, b), (100, 50, i32::MAX, i32::MAX));
+        let (l, _, r, _) = placement_rect(-1e12, 0.0, 800.0, 600.0, 1.0, (5, 0));
+        assert_eq!((l, r), (i32::MIN, i32::MIN + 800));
+    }
 
     #[test]
     fn the_tray_icon_is_the_32_px_entry_of_app_ico() {
