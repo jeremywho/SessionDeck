@@ -40,7 +40,7 @@ internal static class AttachRelay
         await Task.WhenAny(Task.WhenAll(toPhone, toHost), Task.Delay(TimeSpan.FromSeconds(2), CancellationToken.None));
     }
 
-    /// <summary>Whether a message from the phone may reach the host: only a well-formed <c>input</c>.</summary>
+    /// <summary>Whether a message from the phone may reach the host: a well-formed <c>input</c> or a chat request; never <c>resize</c> or <c>kill</c>.</summary>
     public static bool AllowedTowardHost(ReadOnlySpan<byte> message, WebSocketMessageType type)
     {
         if (type != WebSocketMessageType.Text) return false;
@@ -52,6 +52,7 @@ internal static class AttachRelay
             // Requests a chat pane makes of its host: to read earlier conversation, to list the conversations in the folder, to move to one,
             // to name it, to have the agent read its commands again.
             if (t.GetString() is "history" or "sessions" or "resume" or "rename" or "commands") return true;
+            if (t.GetString() is "mcp" or "fork" or "rewind" or "task_action" or "set_cwd" or "btw") return true;
             return t.GetString() == "input" && doc.RootElement.TryGetProperty("data", out var d) && d.ValueKind == JsonValueKind.String;
         }
         catch (JsonException) { return false; }

@@ -131,12 +131,69 @@ public class AttachRelayTests
     [InlineData("{\"type\":\"resume\",\"request\":\"q4\",\"session\":\"11111111-1111-4111-8111-111111111111\"}", true)]
     [InlineData("{\"type\":\"rename\",\"request\":\"n1\",\"name\":\"named from a phone\"}", true)]
     [InlineData("{\"type\":\"commands\",\"request\":\"c1\"}", true)]
+    [InlineData("{\"type\":\"mcp\",\"request\":\"m1\",\"action\":\"list\"}", true)]
+    [InlineData("{\"type\":\"fork\",\"request\":\"f1\",\"messageId\":\"msg-1\",\"turnId\":\"t-1\"}", true)]
+    [InlineData("{\"type\":\"rewind\",\"request\":\"r1\",\"messageId\":\"msg-1\",\"dryRun\":true}", true)]
+    [InlineData("{\"type\":\"task_action\",\"request\":\"k1\",\"action\":\"stop\",\"taskId\":\"task-1\"}", true)]
+    [InlineData("{\"type\":\"set_cwd\",\"request\":\"d1\",\"path\":\"C:\\\\Repos\"}", true)]
+    [InlineData("{\"type\":\"btw\",\"request\":\"b1\",\"question\":\"what changed?\"}", true)]
+    [InlineData("{\"type\":\"MCP\"}", false)]
+    [InlineData("{\"type\":\"btw \"}", false)]
     [InlineData("{\"type\":\"resize\",\"cols\":80,\"rows\":24}", false)]
+    [InlineData("{\"type\":\"kill\",\"request\":\"x\"}", false)]
+    [InlineData("{\"type\":\"input\",\"data\":7}", false)]
+    [InlineData("{\"type\":\"input\",\"data\":null}", false)]
+    [InlineData("{\"type\":\"btw\"", false)]
+    [InlineData("{\"kind\":\"btw\"}", false)]
+    [InlineData("\"btw\"", false)]
+    [InlineData("", false)]
     [InlineData("{\"type\":7}", false)]
     [InlineData("[]", false)]
     [InlineData("nope", false)]
     public void The_filter_lets_through_only_what_is_typed_and_a_request_to_read_earlier_conversation(string message, bool allowed) =>
         Assert.Equal(allowed, AttachRelay.AllowedTowardHost(Encoding.UTF8.GetBytes(message), WebSocketMessageType.Text));
+
+    [Theory]
+    [InlineData("{\"type\":\"input\",\"data\":\"x\"}")]
+    [InlineData("{\"type\":\"btw\",\"request\":\"b1\",\"question\":\"q\"}")]
+    [InlineData("{\"type\":\"fork\",\"request\":\"f1\"}")]
+    public void A_binary_frame_never_reaches_the_host_whatever_it_holds(string message) =>
+        Assert.False(AttachRelay.AllowedTowardHost(Encoding.UTF8.GetBytes(message), WebSocketMessageType.Binary));
+
+    [Fact]
+    public async Task Rev11_chat_requests_reach_the_host_while_resize_and_kill_do_not()
+    {
+        await using var host = new FakeHost();
+        var (server, phone, listener) = await PhonePair();
+        using var cts = new CancellationTokenSource();
+        var relay = AttachRelay.RunAsync(server, host.Record, 0, cts.Token);
+        await host.Connected.WaitAsync(TimeSpan.FromSeconds(10));
+        await Receive(phone);
+
+        var allowed = new[]
+        {
+            "{\"type\":\"mcp\",\"request\":\"m1\"}",
+            "{\"type\":\"fork\",\"request\":\"f1\",\"messageId\":\"a\"}",
+            "{\"type\":\"rewind\",\"request\":\"r1\",\"messageId\":\"a\",\"dryRun\":true}",
+            "{\"type\":\"task_action\",\"request\":\"k1\",\"action\":\"stop\",\"taskId\":\"t\"}",
+            "{\"type\":\"set_cwd\",\"request\":\"d1\",\"path\":\"C:\\\\x\"}",
+            "{\"type\":\"btw\",\"request\":\"b1\",\"question\":\"q\"}",
+        };
+        await Send(phone, "{\"type\":\"resize\",\"cols\":10,\"rows\":5}");
+        foreach (var m in allowed) await Send(phone, m);
+        await Send(phone, "{\"type\":\"kill\"}");
+        await phone.SendAsync(Encoding.UTF8.GetBytes("{\"type\":\"btw\",\"request\":\"bin\"}"), WebSocketMessageType.Binary, true, CancellationToken.None);
+        await Send(phone, "{\"type\":\"input\",\"data\":\"end\"}");
+
+        var deadline = DateTime.UtcNow.AddSeconds(5);
+        while (host.Received.Count < allowed.Length + 1 && DateTime.UtcNow < deadline) await Task.Delay(20);
+        await Task.Delay(300);
+        Assert.Equal(allowed.Append("{\"type\":\"input\",\"data\":\"end\"}").ToArray(), host.Received.ToArray());
+
+        await phone.CloseAsync(WebSocketCloseStatus.NormalClosure, "", CancellationToken.None);
+        await relay.WaitAsync(TimeSpan.FromSeconds(10));
+        listener.Stop();
+    }
 
     [Fact]
     public void Large_chat_snapshot_trims_to_clean_line_boundary_with_history_anchor_and_exact_seq()
