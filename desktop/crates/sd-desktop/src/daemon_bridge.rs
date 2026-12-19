@@ -38,6 +38,7 @@ pub fn runtime_handle() -> std::io::Result<Handle> {
 
 /// Launches the desktop against the live daemon, starting one when none answers.
 pub fn run_live() {
+    crate::panic_log::install();
     let handle = match runtime_handle() {
         Ok(handle) => handle,
         Err(e) => {

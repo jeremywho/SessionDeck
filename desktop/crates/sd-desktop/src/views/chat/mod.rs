@@ -166,9 +166,12 @@ impl ChatView {
         let list = ListState::new(0, ListAlignment::Bottom, px(600.));
         list.set_follow_mode(FollowMode::Tail);
         let weak = cx.entity().downgrade();
-        list.set_scroll_handler(move |event: &ListScrollEvent, _window, cx| {
-            let following = event.is_following_tail;
-            let _ = weak.update(cx, |this, cx| this.scrolled(following, cx));
+        // gpui calls this while holding the list's state mutably borrowed, so reading the list here panics.
+        list.set_scroll_handler(move |_: &ListScrollEvent, _window, cx| {
+            let weak = weak.clone();
+            cx.defer(move |cx| {
+                let _ = weak.update(cx, |this, cx| this.scrolled(cx));
+            });
         });
 
         let (composer, composer_subs) = Composer::new(&host_id, window, cx);
@@ -444,7 +447,8 @@ impl ChatView {
         }
     }
 
-    fn scrolled(&mut self, following: bool, cx: &mut Context<Self>) {
+    fn scrolled(&mut self, cx: &mut Context<Self>) {
+        let following = self.list.is_following_tail();
         let far = transcript::distance_from_bottom(&self.list) > transcript::JUMP_AFTER;
         let mut changed = far != self.far_from_bottom;
         self.far_from_bottom = far;
@@ -586,5 +590,46 @@ impl Render for ChatView {
             .child(self.render_transcript(&p, window, cx))
             .child(self.render_composer(&p, window, cx))
             .child(self.render_drop_overlay(&p, cx))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui_kit::{ScrollDelta, ScrollEvent, list, point, size};
+    use gpui_test::TestAppContext;
+
+    struct ListOnly(Entity<ChatView>);
+
+    impl Render for ListOnly {
+        fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let rows = self.0.read(cx).list.clone();
+            list(rows, |_, _, _| div().h(px(40.)).w_full().into_any_element()).size_full()
+        }
+    }
+
+    #[test]
+    fn a_wheel_scroll_up_leaves_the_tail_without_reading_the_list_mid_scroll() {
+        let mut app = TestAppContext::single();
+        app.update(gpui_kit::init);
+        let cx = app.add_empty_window();
+        let chat = cx.update(|window, cx| {
+            let state = cx.new(|_| AppState::default());
+            let sink: AppActionSink = Arc::new(|_| {});
+            cx.new(|cx| ChatView::new(state, sink, window, cx))
+        });
+        chat.update(cx, |chat, _| chat.list.splice(0..0, 50));
+        cx.draw(point(px(0.), px(0.)), size(px(400.), px(300.)), |_, cx| cx.new(|_| ListOnly(chat.clone())).into_any_element());
+
+        cx.simulate_event(ScrollEvent {
+            position: point(px(200.), px(150.)),
+            delta: ScrollDelta::Pixels(point(px(0.), px(400.))),
+            ..Default::default()
+        });
+
+        chat.read_with(cx, |chat, _| {
+            assert!(!chat.follow_bottom, "scrolling up stops following the latest message");
+            assert!(chat.far_from_bottom, "400px above the latest message shows the jump button");
+        });
     }
 }

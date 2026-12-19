@@ -79,6 +79,7 @@ pub fn run_with_daemon(connect: Option<DaemonConnector>) {
 
 /// `live` gives the deck real panes: each tab attaches to its host's socket through the bridge.
 pub fn run_with(connect: Option<DaemonConnector>, live: Option<LiveBridgeHandle>) {
+    crate::panic_log::install();
     platform::configure_process_identity();
     let args: Vec<String> = std::env::args().collect();
     let cutover = platform::cutover_requested(&args, std::env::var(platform::CUTOVER_ENV).ok().as_deref());

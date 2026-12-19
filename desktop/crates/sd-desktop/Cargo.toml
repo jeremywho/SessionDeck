@@ -41,3 +41,4 @@ embed-resource = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
+gpui-test = { package = "gpui-pre", version = "=0.3.12", features = ["test-support"] }

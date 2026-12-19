@@ -2,6 +2,7 @@ pub mod app;
 pub mod clipboard;
 pub mod daemon_bridge;
 pub mod pane_host;
+pub mod panic_log;
 pub mod platform;
 pub mod state;
 pub mod theme;
