@@ -1,19 +1,490 @@
-use gpui_kit::prelude::*;
-use gpui_kit::{Context, Entity, SharedString, Subscription, Window, div};
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::Duration;
 
-use crate::state::{AppActionSink, AppCommand, AppState};
+use gpui_kit::component::menu::{ContextMenuExt, PopupMenu, PopupMenuItem};
+use gpui_kit::component::tooltip::Tooltip;
+use gpui_kit::prelude::*;
+use gpui_kit::{
+    AnyElement, App, Bounds, Context, DragMoveEvent, Entity, FontWeight, Hsla, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, Pixels, Point, SharedString, Stateful, Subscription, Task, Window, canvas, div, px,
+    relative,
+};
+use sd_deck::{DividerDrag, DropColumn, DropSide, drop_target, tab_strip_widths};
+use sd_protocol::{ClaudeProfileDto, DesktopStartRequest};
+
+use super::pr_pane::PrPaneView;
+use crate::state::{AppActionSink, AppCommand, AppState, TabItem};
 use crate::theme::DeckPalette;
+
+/// Draws the body of a chat or terminal tab. Installed by whoever owns the live pane views.
+pub type PaneRenderer = Arc<dyn Fn(&TabItem, &mut Window, &mut App) -> AnyElement + Send + Sync>;
+
+pub const EDGE_WIDTH: f32 = 28.0;
+pub const DIVIDER_WIDTH: f32 = 4.0;
+pub const STRIP_HEIGHT: f32 = 36.0;
+pub const FLY_HEAD_HEIGHT: f32 = 30.0;
+pub const FLYOUT_GRACE: Duration = Duration::from_millis(450);
+pub const FLYOUT_MIN_SHARE: f64 = 0.25;
+pub const FLYOUT_MAX_SHARE: f64 = 0.8;
+pub const FLYOUT_DEFAULT_SHARE: f64 = 0.4;
+pub const EMPTY_HINT: &str = "Open a session from the list or click + to start a new one";
+pub const DEFAULT_LAUNCH_PROVIDER: &str = "Agy";
+const EDGE_LABEL_CHARS: usize = 18;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MarkTone {
+    Claude,
+    Codex,
+    Accent,
+    Muted,
+}
+
+pub fn provider_mark(provider: &str) -> (&'static str, MarkTone) {
+    match provider {
+        "Codex" => ("◆", MarkTone::Codex),
+        "Agy" => ("◈", MarkTone::Accent),
+        "OpenCode" => ("◇", MarkTone::Muted),
+        "Shell" => (">", MarkTone::Muted),
+        _ => ("✳", MarkTone::Claude),
+    }
+}
+
+pub fn mark_color(tone: MarkTone, exited: bool, p: &DeckPalette) -> Hsla {
+    if exited {
+        return p.fg3;
+    }
+    match tone {
+        MarkTone::Claude => p.claude_mark,
+        MarkTone::Codex => p.codex_mark,
+        MarkTone::Accent => p.accent,
+        MarkTone::Muted => p.fg2,
+    }
+}
+
+/// A new session in the first offered folder (the daemon lists home first), or wherever the daemon
+/// starts one when it is told none.
+pub fn launch_request(provider: &str, chat: bool, profile: &str, folders: &[String]) -> DesktopStartRequest {
+    DesktopStartRequest {
+        provider: provider.to_string(),
+        chat,
+        profile: profile.to_string(),
+        cwd: folders.first().cloned().unwrap_or_default(),
+        ..DesktopStartRequest::default()
+    }
+}
+
+pub fn default_launch_request(folders: &[String]) -> DesktopStartRequest {
+    launch_request(DEFAULT_LAUNCH_PROVIDER, true, "", folders)
+}
+
+/// A session started from a column's `+` lands in that column: the model adds to the focused column,
+/// so the column's own active tab is brought forward first.
+pub fn launch_commands(column_active: Option<&str>, request: DesktopStartRequest) -> Vec<AppCommand> {
+    let mut commands: Vec<AppCommand> =
+        column_active.map(|id| AppCommand::ActivateTab(id.to_string())).into_iter().collect();
+    commands.push(AppCommand::StartSession(request));
+    commands
+}
+
+pub fn pointer_share(x: f32, left: f32, width: f32) -> f64 {
+    f64::from((x - left) / width.max(1.0))
+}
+
+pub fn dragged_fractions(fractions: &[f64], drag: &DividerDrag, pointer: f64) -> Vec<f64> {
+    let mut out = fractions.to_vec();
+    let left = drag.left();
+    if left + 1 < out.len() {
+        let (a, b) = drag.fractions_at(pointer);
+        out[left] = a;
+        out[left + 1] = b;
+    }
+    out
+}
+
+pub fn divider_positions(fractions: &[f64]) -> Vec<f64> {
+    let shares = tab_strip_widths(fractions, 1.0);
+    let mut at = 0.0;
+    let mut out = Vec::new();
+    for share in shares.iter().take(shares.len().saturating_sub(1)) {
+        at += share;
+        out.push(at);
+    }
+    out
+}
+
+pub fn flyout_share(fraction: f64, pinned_total: f64) -> f64 {
+    let total = pinned_total + fraction;
+    let share = if total > 0.0 { fraction / total } else { FLYOUT_DEFAULT_SHARE };
+    if share.is_nan() { FLYOUT_DEFAULT_SHARE } else { share.clamp(FLYOUT_MIN_SHARE, FLYOUT_MAX_SHARE) }
+}
+
+pub fn edge_label(is_pr_pane: bool, active_title: Option<&str>, tab_count: usize) -> String {
+    if is_pr_pane {
+        return "Pull requests".to_string();
+    }
+    let title = active_title.filter(|t| !t.is_empty()).unwrap_or("Sessions");
+    if tab_count > 1 { format!("{title} ({tab_count})") } else { title.to_string() }
+}
+
+fn clipped_chars(label: &str, most: usize) -> Vec<String> {
+    let chars: Vec<char> = label.chars().collect();
+    if chars.len() <= most {
+        return chars.iter().map(|c| c.to_string()).collect();
+    }
+    let mut out: Vec<String> = chars[..most - 1].iter().map(|c| c.to_string()).collect();
+    out.push("…".to_string());
+    out
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DropHint {
+    pub pinned: usize,
+    pub side: DropSide,
+    pub left: f32,
+    pub right: f32,
+}
+
+pub fn drop_hint(pinned: usize, is_pr_pane: bool, offset: f32, width: f32) -> DropHint {
+    let t = drop_target(&[DropColumn { fraction: 1.0, is_pr_pane }], f64::from(offset), f64::from(width));
+    DropHint { pinned, side: t.side, left: t.left as f32, right: t.right as f32 }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum MenuEntry {
+    Heading(&'static str),
+    Separator,
+    /// An item with no commands is shown disabled.
+    Item { label: SharedString, commands: Vec<AppCommand> },
+}
+
+fn item(label: impl Into<SharedString>, commands: Vec<AppCommand>) -> MenuEntry {
+    MenuEntry::Item { label: label.into(), commands }
+}
+
+fn copy(text: &str) -> Vec<AppCommand> {
+    if text.is_empty() { Vec::new() } else { vec![AppCommand::CopyText(text.to_string())] }
+}
+
+pub fn tab_menu(tab: &TabItem, group_idx: usize, session_id: &str, cwd: &str) -> Vec<MenuEntry> {
+    use AppCommand as C;
+    let h = || tab.host_id.clone();
+    vec![
+        item("Close tab", vec![C::CloseTab(h())]),
+        item("Close & end session", vec![C::CloseTab(h()), C::EndSession(h())]),
+        MenuEntry::Separator,
+        item("Close other tabs", vec![C::CloseOtherTabs(h())]),
+        item("Close all tabs", vec![C::CloseAllTabsInGroup(group_idx)]),
+        item("Restart session (resume on the installed CLI)", vec![C::RestartSession(h())]),
+        MenuEntry::Separator,
+        item("Split right", vec![C::SplitTabRight(h())]),
+        item("Unpin column", vec![C::UnpinGroup(group_idx)]),
+        item("Add spacer column to the left", vec![C::AddSpacer { at: group_idx }]),
+        item("Add spacer column to the right", vec![C::AddSpacer { at: group_idx + 1 }]),
+        MenuEntry::Separator,
+        item("Copy session id", copy(session_id)),
+        item("Copy folder", copy(cwd)),
+    ]
+}
+
+pub struct LaunchMenu<'a> {
+    pub heretic_available: bool,
+    pub accounts: &'a [ClaudeProfileDto],
+    pub folders: &'a [String],
+    pub has_pr_pane: bool,
+    /// The column the `+` belongs to (an index into the deck's groups); none on an empty deck.
+    pub group_idx: Option<usize>,
+    pub column_active: Option<&'a str>,
+}
+
+pub fn launcher_menu(m: &LaunchMenu<'_>) -> Vec<MenuEntry> {
+    let start = |provider: &str, chat: bool, profile: &str| {
+        launch_commands(m.column_active, launch_request(provider, chat, profile, m.folders))
+    };
+    let mut entries = vec![MenuEntry::Heading("Chat"), item("New Claude", start("Claude", true, ""))];
+    if m.heretic_available {
+        entries.push(item("New Claude Heretic", start("Heretic", true, "")));
+    }
+    entries.push(item("New Codex", start("Codex", true, "")));
+    entries.push(item("New AGY", start("Agy", true, "")));
+    entries.push(item("New OpenCode", start("OpenCode", true, "")));
+    entries.push(MenuEntry::Separator);
+    entries.push(MenuEntry::Heading("Terminal"));
+    entries.push(item("New Claude", start("Claude", false, "")));
+    if m.heretic_available {
+        entries.push(item("New Claude Heretic", start("Heretic", false, "")));
+    }
+    entries.push(item("New Codex", start("Codex", false, "")));
+    entries.push(item("New AGY", start("Agy", false, "")));
+    entries.push(item("New shell", start("Shell", false, "")));
+    for account in m.accounts.iter().filter(|a| !a.name.is_empty()) {
+        let label = if account.label.is_empty() { &account.name } else { &account.label };
+        entries.push(item(format!("New Claude ({label})"), start("Claude", false, &account.name)));
+    }
+    let layout = match m.group_idx {
+        Some(gi) => {
+            let mut layout = vec![
+                item("Add spacer column to the left", vec![AppCommand::AddSpacer { at: gi }]),
+                item("Add spacer column to the right", vec![AppCommand::AddSpacer { at: gi + 1 }]),
+            ];
+            if !m.has_pr_pane {
+                layout.push(item("Add pull requests column to the right", vec![AppCommand::AddPrPane { at: gi + 1 }]));
+            }
+            layout.push(MenuEntry::Separator);
+            layout.push(item("Unpin this column", vec![AppCommand::UnpinGroup(gi)]));
+            layout
+        }
+        None if !m.has_pr_pane => vec![item("Add pull requests column", vec![AppCommand::AddPrPane { at: 0 }])],
+        None => Vec::new(),
+    };
+    if !layout.is_empty() {
+        entries.push(MenuEntry::Separator);
+        entries.push(MenuEntry::Heading("Layout"));
+        entries.extend(layout);
+    }
+    entries
+}
+
+pub fn move_column(pinned: usize, pinned_count: usize, delta: isize) -> Vec<AppCommand> {
+    let to = pinned as isize + delta;
+    if delta == 0 || to < 0 || to as usize >= pinned_count {
+        return Vec::new();
+    }
+    let side = if delta < 0 { DropSide::Left } else { DropSide::Right };
+    vec![AppCommand::DropSpacer { group_idx: pinned, pinned_group: to as usize, side }]
+}
+
+pub fn spacer_menu(group_idx: usize, pinned: usize, pinned_count: usize, has_pr_pane: bool) -> Vec<MenuEntry> {
+    let mut entries = vec![
+        item("Move left", move_column(pinned, pinned_count, -1)),
+        item("Move right", move_column(pinned, pinned_count, 1)),
+        MenuEntry::Separator,
+    ];
+    if !has_pr_pane {
+        entries.push(item("Add pull requests column", vec![AppCommand::AddPrPane { at: group_idx + 1 }]));
+    }
+    entries.push(item("Remove spacer", vec![AppCommand::RemoveSpacer(group_idx)]));
+    entries
+}
+
+pub fn pr_menu(group_idx: usize, pinned: usize, pinned_count: usize) -> Vec<MenuEntry> {
+    vec![
+        item("Refresh now", vec![AppCommand::RefreshPrs]),
+        MenuEntry::Separator,
+        item("Move left", move_column(pinned, pinned_count, -1)),
+        item("Move right", move_column(pinned, pinned_count, 1)),
+        MenuEntry::Separator,
+        item("Unpin column", vec![AppCommand::UnpinGroup(group_idx)]),
+        item("Remove pull requests column", vec![AppCommand::RemovePrPane]),
+    ]
+}
+
+fn build_menu(menu: PopupMenu, entries: &[MenuEntry], sink: &AppActionSink) -> PopupMenu {
+    entries.iter().fold(menu, |menu, entry| match entry {
+        MenuEntry::Heading(text) => menu.label(*text),
+        MenuEntry::Separator => menu.separator(),
+        MenuEntry::Item { label, commands } => {
+            let sink = sink.clone();
+            let commands = commands.clone();
+            menu.item(
+                PopupMenuItem::new(label.clone()).disabled(commands.is_empty()).on_click(move |_, _, _| send(&sink, &commands)),
+            )
+        }
+    })
+}
+
+fn menu_of(
+    entries: Vec<MenuEntry>,
+    sink: AppActionSink,
+) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
+    let entries = Rc::new(entries);
+    move |menu, _, _| build_menu(menu, &entries, &sink)
+}
+
+fn send(sink: &AppActionSink, commands: &[AppCommand]) {
+    for command in commands {
+        sink(command.clone());
+    }
+}
+
+fn tip(text: impl Into<SharedString>) -> impl Fn(&mut Window, &mut App) -> gpui_kit::AnyView + 'static {
+    let text: SharedString = text.into();
+    move |window, cx| Tooltip::new(text.clone()).build(window, cx)
+}
+
+#[derive(Clone, Debug)]
+pub struct DraggedTab {
+    pub host_id: String,
+    pub title: SharedString,
+}
+
+/// A spacer or PR column being dragged by its header; `pinned_idx` is its pinned position.
+#[derive(Clone, Debug)]
+pub struct DraggedColumn {
+    pub pinned_idx: usize,
+    pub label: SharedString,
+}
+
+fn drag_chip(label: SharedString, cx: &App) -> impl IntoElement {
+    let p = DeckPalette::get(cx);
+    div()
+        .px_3()
+        .py_1()
+        .rounded(px(6.))
+        .border_1()
+        .border_color(p.blue)
+        .bg(p.chat_raised)
+        .text_color(p.fg)
+        .text_sm()
+        .shadow_lg()
+        .child(label)
+}
+
+impl Render for DraggedTab {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        drag_chip(self.title.clone(), cx)
+    }
+}
+
+impl Render for DraggedColumn {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        drag_chip(self.label.clone(), cx)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ColumnKind {
+    Tabs,
+    Spacer,
+    Pr,
+}
+
+#[derive(Clone, Debug)]
+struct ColumnView {
+    gi: usize,
+    pinned: usize,
+    kind: ColumnKind,
+    tabs: Vec<TabItem>,
+    active: Option<String>,
+    fraction: f64,
+}
+
+impl ColumnView {
+    fn active_tab(&self) -> Option<&TabItem> {
+        self.active.as_deref().and_then(|id| self.tabs.iter().find(|t| t.host_id == id))
+    }
+}
+
+struct DeckSnapshot {
+    pinned: Vec<ColumnView>,
+    unpinned: Vec<ColumnView>,
+    focused: Option<usize>,
+    flyout: Option<usize>,
+    has_pr_pane: bool,
+    pr_total: i32,
+    heretic_available: bool,
+    accounts: Vec<ClaudeProfileDto>,
+    folders: Vec<String>,
+    sessions: Vec<(String, String, String)>,
+}
+
+impl DeckSnapshot {
+    fn of(state: &AppState) -> Self {
+        let column = |pinned: usize, gi: usize, g: &sd_deck::DeckGroup<TabItem>| ColumnView {
+            gi,
+            pinned,
+            kind: if g.is_pr_pane() {
+                ColumnKind::Pr
+            } else if g.is_spacer() {
+                ColumnKind::Spacer
+            } else {
+                ColumnKind::Tabs
+            },
+            tabs: g.tabs().to_vec(),
+            active: g.active_id().map(str::to_string),
+            fraction: g.fraction(),
+        };
+        let pinned: Vec<ColumnView> =
+            state.deck.pinned().into_iter().enumerate().map(|(p, (gi, g))| column(p, gi, g)).collect();
+        let unpinned: Vec<ColumnView> =
+            state.deck.unpinned().into_iter().map(|(gi, g)| column(usize::MAX, gi, g)).collect();
+        let sessions = pinned
+            .iter()
+            .flat_map(|c| c.tabs.iter())
+            .filter_map(|t| state.session(&t.host_id).map(|s| (t.host_id.clone(), s.session_id.clone(), s.cwd.clone())))
+            .collect();
+        Self {
+            pinned,
+            unpinned,
+            focused: state.deck.focused_index(),
+            flyout: state.active_flyout,
+            has_pr_pane: state.deck.pr_pane().is_some(),
+            pr_total: state.prs.total,
+            heretic_available: state.profiles.heretic_available,
+            accounts: state.profiles.accounts.clone(),
+            folders: state.folders.clone(),
+            sessions,
+        }
+    }
+
+    fn session_of(&self, tab: &TabItem) -> (String, String) {
+        self.sessions
+            .iter()
+            .find(|(h, _, _)| *h == tab.host_id)
+            .map(|(_, s, c)| (s.clone(), c.clone()))
+            .unwrap_or_else(|| (tab.session_id.clone(), String::new()))
+    }
+
+    fn launch_menu<'a>(&'a self, group_idx: Option<usize>, column_active: Option<&'a str>) -> LaunchMenu<'a> {
+        LaunchMenu {
+            heretic_available: self.heretic_available,
+            accounts: &self.accounts,
+            folders: &self.folders,
+            has_pr_pane: self.has_pr_pane,
+            group_idx,
+            column_active,
+        }
+    }
+}
+
+struct DividerState {
+    drag: DividerDrag,
+    base: Vec<f64>,
+    fractions: Vec<f64>,
+}
 
 pub struct DeckView {
     state: Entity<AppState>,
     sink: AppActionSink,
+    pr_pane: Entity<PrPaneView>,
+    pane_renderer: PaneRenderer,
+    divider: Option<DividerState>,
+    drop: Option<DropHint>,
+    /// The flyout this view opened on hover; any other open flyout is sticky.
+    hover_flyout: Option<usize>,
+    edge_hovered: bool,
+    flyout_hovered: bool,
+    hide_task: Option<Task<()>>,
     _state_changed: Subscription,
 }
 
 impl DeckView {
-    pub fn new(state: Entity<AppState>, sink: AppActionSink, _window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(state: Entity<AppState>, sink: AppActionSink, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let _state_changed = cx.observe(&state, |_, _, cx| cx.notify());
-        Self { state, sink, _state_changed }
+        let pr_pane = cx.new(|cx| PrPaneView::new(state.clone(), sink.clone(), window, cx));
+        Self {
+            state,
+            sink,
+            pr_pane,
+            pane_renderer: fallback_renderer(),
+            divider: None,
+            drop: None,
+            hover_flyout: None,
+            edge_hovered: false,
+            flyout_hovered: false,
+            hide_task: None,
+            _state_changed,
+        }
     }
 
     pub fn state(&self) -> &Entity<AppState> {
@@ -23,55 +494,1039 @@ impl DeckView {
     pub fn sink(&self) -> &AppActionSink {
         &self.sink
     }
+
+    pub fn pr_pane(&self) -> &Entity<PrPaneView> {
+        &self.pr_pane
+    }
+
+    pub fn set_pane_renderer(&mut self, renderer: PaneRenderer) {
+        self.pane_renderer = renderer;
+    }
+
+    fn begin_divider(&mut self, left: usize, cx: &mut Context<Self>) {
+        let state = self.state.read(cx);
+        let base = state.deck.pinned_fractions();
+        if let Some(drag) = state.deck.begin_divider_drag(left) {
+            self.divider = Some(DividerState { drag, fractions: base.clone(), base });
+            cx.notify();
+        }
+    }
+
+    fn drag_divider_to(&mut self, pointer: f64, cx: &mut Context<Self>) {
+        if let Some(d) = &mut self.divider {
+            let next = dragged_fractions(&d.base, &d.drag, pointer);
+            if next != d.fractions {
+                d.fractions = next;
+                cx.notify();
+            }
+        }
+    }
+
+    fn end_divider(&mut self, cx: &mut Context<Self>) {
+        if let Some(d) = self.divider.take() {
+            if d.fractions != d.base {
+                (self.sink)(AppCommand::ApplyFractions(d.fractions));
+            }
+            cx.notify();
+        }
+    }
+
+    fn track_drop(&mut self, pinned: usize, is_pr_pane: bool, at: Point<Pixels>, bounds: Bounds<Pixels>, cx: &mut Context<Self>) {
+        let next = if bounds.contains(&at) {
+            let offset = f32::from(at.x - bounds.left());
+            Some(drop_hint(pinned, is_pr_pane, offset, f32::from(bounds.size.width)))
+        } else if self.drop.is_some_and(|h| h.pinned == pinned) {
+            None
+        } else {
+            return;
+        };
+        if next != self.drop {
+            self.drop = next;
+            cx.notify();
+        }
+    }
+
+    fn take_side(&mut self, pinned: usize) -> DropSide {
+        let side = self.drop.filter(|h| h.pinned == pinned).map_or(DropSide::Center, |h| h.side);
+        self.drop = None;
+        side
+    }
+
+    fn hover_edge_tab(&mut self, gi: usize, cx: &mut Context<Self>) {
+        self.hide_task = None;
+        let open = self.state.read(cx).active_flyout;
+        if open == Some(gi) {
+            return;
+        }
+        let sticky = open.is_some() && self.hover_flyout != open;
+        self.hover_flyout = if sticky { None } else { Some(gi) };
+        (self.sink)(AppCommand::OpenFlyout(Some(gi)));
+    }
+
+    fn click_edge_tab(&mut self, gi: usize, cx: &mut Context<Self>) {
+        self.hide_task = None;
+        self.hover_flyout = None;
+        if self.state.read(cx).active_flyout != Some(gi) {
+            (self.sink)(AppCommand::OpenFlyout(Some(gi)));
+        }
+        cx.notify();
+    }
+
+    fn set_edge_hover(&mut self, hovered: bool, cx: &mut Context<Self>) {
+        self.edge_hovered = hovered;
+        self.schedule_hide(cx);
+    }
+
+    fn set_flyout_hover(&mut self, hovered: bool, cx: &mut Context<Self>) {
+        self.flyout_hovered = hovered;
+        self.schedule_hide(cx);
+    }
+
+    fn schedule_hide(&mut self, cx: &mut Context<Self>) {
+        if self.edge_hovered || self.flyout_hovered {
+            self.hide_task = None;
+            return;
+        }
+        let open = self.state.read(cx).active_flyout;
+        if open.is_none() || self.hover_flyout != open {
+            return;
+        }
+        self.hide_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(FLYOUT_GRACE).await;
+            this.update(cx, |this, cx| this.hide_if_idle(open, cx)).ok();
+        }));
+    }
+
+    fn hide_if_idle(&mut self, open: Option<usize>, cx: &mut Context<Self>) {
+        self.hide_task = None;
+        if self.edge_hovered || self.flyout_hovered || self.hover_flyout != open {
+            return;
+        }
+        if self.state.read(cx).active_flyout == open {
+            self.hover_flyout = None;
+            (self.sink)(AppCommand::OpenFlyout(None));
+        }
+    }
+
+    fn make_flyout_sticky(&mut self) {
+        self.hover_flyout = None;
+        self.hide_task = None;
+    }
+
+    fn click_outside_flyout(&mut self, cx: &mut Context<Self>) {
+        if self.edge_hovered {
+            return;
+        }
+        self.close_flyout(cx);
+    }
+
+    fn close_flyout(&mut self, cx: &mut Context<Self>) {
+        self.hover_flyout = None;
+        self.hide_task = None;
+        if self.state.read(cx).active_flyout.is_some() {
+            (self.sink)(AppCommand::OpenFlyout(None));
+        }
+    }
+
+    fn render_launcher(&self, id: SharedString, menu: Vec<MenuEntry>, default: Vec<AppCommand>, p: &DeckPalette) -> impl IntoElement {
+        let sink = self.sink.clone();
+        div()
+            .id(id)
+            .flex_none()
+            .w(px(32.))
+            .h(px(26.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(6.))
+            .text_size(px(17.))
+            .text_color(p.fg2)
+            .cursor_pointer()
+            .hover(|s| s.bg(p.row_hover))
+            .tooltip(tip("New AGY chat here — right-click for another agent or a terminal"))
+            .on_click(move |_, _, _| send(&sink, &default))
+            .child("+")
+            .context_menu(menu_of(menu, self.sink.clone()))
+    }
+
+    fn render_tab(&self, col: &ColumnView, index: usize, tab: &TabItem, snap: &DeckSnapshot, p: &DeckPalette) -> AnyElement {
+        let gi = col.gi;
+        let is_active = col.active.as_deref() == Some(tab.host_id.as_str());
+        let foreground = is_active && snap.focused == Some(gi);
+        let (glyph, tone) = provider_mark(&tab.provider);
+        let group: SharedString = format!("sd-tab-group-{}", tab.host_id).into();
+        let (session_id, cwd) = snap.session_of(tab);
+        let title: SharedString = if tab.title.is_empty() { "Session".into() } else { tab.title.clone().into() };
+        let tooltip = format!(
+            "{title}\n{cwd}\n{}{} · session {session_id}",
+            tab.provider,
+            if tab.is_chat() { " chat" } else { "" }
+        );
+        let border = if foreground {
+            p.blue
+        } else if is_active {
+            p.border2
+        } else {
+            gpui_kit::transparent_black()
+        };
+        let (activate, middle, close, moved) = (self.sink.clone(), self.sink.clone(), self.sink.clone(), self.sink.clone());
+        let drop_border = p.blue;
+        let (h1, h2, h3) = (tab.host_id.clone(), tab.host_id.clone(), tab.host_id.clone());
+        let dragged = DraggedTab { host_id: tab.host_id.clone(), title: title.clone() };
+        let close_button = div()
+            .id(SharedString::from(format!("sd-tab-close-{}", tab.host_id)))
+            .flex_none()
+            .w(px(18.))
+            .h(px(18.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(4.))
+            .text_xs()
+            .text_color(if is_active { p.fg2 } else { gpui_kit::transparent_black() })
+            .group_hover(group.clone(), |s| s.text_color(p.fg2))
+            .hover(|s| s.bg(p.chat_tint_strong).text_color(p.fg))
+            .tooltip(tip("Close tab (session keeps running) — middle-click also closes"))
+            .on_click(move |_, _, cx| {
+                cx.stop_propagation();
+                close(AppCommand::CloseTab(h3.clone()));
+            })
+            .child("×");
+        div()
+            .id(SharedString::from(format!("sd-tab-{}", tab.host_id)))
+            .group(group)
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .pl(px(10.))
+            .pr(px(4.))
+            .py(px(3.))
+            .rounded(px(6.))
+            .border_1()
+            .border_color(border)
+            .when(is_active, |d| d.bg(p.surface2))
+            .hover(|s| s.bg(p.row_hover))
+            .cursor_pointer()
+            .child(div().text_size(px(9.5)).text_color(mark_color(tone, tab.exited, p)).child(glyph))
+            .child(
+                div()
+                    .max_w(px(180.))
+                    .truncate()
+                    .text_size(px(12.5))
+                    .text_color(if tab.exited { p.fg3 } else { p.fg })
+                    .child(title.clone()),
+            )
+            .when(tab.exited, |d| d.child(div().text_size(px(10.)).text_color(p.fg3).child("exited")))
+            .child(close_button)
+            .tooltip(tip(tooltip))
+            .on_click(move |_, _, _| activate(AppCommand::ActivateTab(h1.clone())))
+            .on_mouse_down(MouseButton::Middle, move |_, _, cx| {
+                cx.stop_propagation();
+                middle(AppCommand::CloseTab(h2.clone()));
+            })
+            .on_drag(dragged, |drag, _, _, cx| cx.new(|_| drag.clone()))
+            .drag_over::<DraggedTab>(move |s, _, _, _| s.border_color(drop_border))
+            .on_drop(move |drag: &DraggedTab, _, cx| {
+                cx.stop_propagation();
+                moved(AppCommand::MoveTab { host_id: drag.host_id.clone(), group_idx: gi, index });
+            })
+            .context_menu(menu_of(tab_menu(tab, gi, &session_id, &cwd), self.sink.clone()))
+            .into_any_element()
+    }
+
+    fn strip_base(id: SharedString, p: &DeckPalette) -> Stateful<gpui_kit::Div> {
+        div()
+            .id(id)
+            .flex_none()
+            .h(px(STRIP_HEIGHT))
+            .w_full()
+            .flex()
+            .items_center()
+            .bg(p.titlebar_bg)
+            .border_b_1()
+            .border_color(p.border2)
+    }
+
+    fn render_tab_strip(&self, col: &ColumnView, snap: &DeckSnapshot, p: &DeckPalette) -> AnyElement {
+        let gi = col.gi;
+        let tabs: Vec<AnyElement> =
+            col.tabs.iter().enumerate().map(|(i, t)| self.render_tab(col, i, t, snap, p)).collect();
+        let end = col.tabs.len();
+        let moved = self.sink.clone();
+        let menu = launcher_menu(&snap.launch_menu(Some(gi), col.active.as_deref()));
+        let default = launch_commands(col.active.as_deref(), default_launch_request(&snap.folders));
+        Self::strip_base(format!("sd-strip-{gi}").into(), p)
+            .px(px(6.))
+            .gap_1()
+            .child(
+                div()
+                    .id(SharedString::from(format!("sd-strip-scroll-{gi}")))
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .overflow_x_scroll()
+                    .children(tabs),
+            )
+            .child(self.render_launcher(format!("sd-new-{gi}").into(), menu, default, p))
+            .child(div().flex_1().h_full())
+            .on_drop(move |drag: &DraggedTab, _, _| {
+                moved(AppCommand::MoveTab { host_id: drag.host_id.clone(), group_idx: gi, index: end })
+            })
+            .into_any_element()
+    }
+
+    fn render_spacer_strip(&self, col: &ColumnView, snap: &DeckSnapshot, p: &DeckPalette) -> AnyElement {
+        let gi = col.gi;
+        let moved = self.sink.clone();
+        let drop_bg = p.row_hover;
+        let dragged = DraggedColumn { pinned_idx: col.pinned, label: "Spacer".into() };
+        Self::strip_base(format!("sd-spacer-{gi}").into(), p)
+            .cursor_move()
+            .tooltip(tip("Spacer column — drag to move it, drop a tab here to use it, right-click to remove it"))
+            .on_drag(dragged, |drag, _, _, cx| cx.new(|_| drag.clone()))
+            .drag_over::<DraggedTab>(move |s, _, _, _| s.bg(drop_bg))
+            .on_drop(move |drag: &DraggedTab, _, _| {
+                moved(AppCommand::MoveTab { host_id: drag.host_id.clone(), group_idx: gi, index: 0 })
+            })
+            .context_menu(menu_of(spacer_menu(gi, col.pinned, snap.pinned.len(), snap.has_pr_pane), self.sink.clone()))
+            .into_any_element()
+    }
+
+    fn header_button(&self, id: String, label: &'static str, hint: &'static str, command: AppCommand, p: &DeckPalette) -> impl IntoElement {
+        let sink = self.sink.clone();
+        div()
+            .id(SharedString::from(id))
+            .flex_none()
+            .px(px(6.))
+            .h(px(24.))
+            .flex()
+            .items_center()
+            .rounded(px(4.))
+            .text_xs()
+            .text_color(p.fg2)
+            .cursor_pointer()
+            .hover(|s| s.bg(p.row_hover).text_color(p.fg))
+            .tooltip(tip(hint))
+            .on_click(move |_, _, _| sink(command.clone()))
+            .child(label)
+    }
+
+    fn render_pr_strip(&self, col: &ColumnView, snap: &DeckSnapshot, p: &DeckPalette) -> AnyElement {
+        let gi = col.gi;
+        let dragged = DraggedColumn { pinned_idx: col.pinned, label: "Pull requests".into() };
+        Self::strip_base(format!("sd-pr-strip-{gi}").into(), p)
+            .pl(px(12.))
+            .pr(px(6.))
+            .gap_2()
+            .cursor_move()
+            .tooltip(tip("Pull requests: drag to move this column, right-click to refresh or remove it"))
+            .child(div().text_size(px(12.5)).text_color(p.fg2).child("Pull requests"))
+            .child(
+                div()
+                    .px(px(6.))
+                    .rounded(px(8.))
+                    .bg(p.badge_bg)
+                    .text_xs()
+                    .text_color(p.fg2)
+                    .child(snap.pr_total.max(0).to_string()),
+            )
+            .child(div().flex_1())
+            .child(self.header_button(format!("sd-pr-refresh-{gi}"), "↻", "Refresh now", AppCommand::RefreshPrs, p))
+            .child(self.header_button(format!("sd-pr-unpin-{gi}"), "Unpin", "Unpin column", AppCommand::UnpinGroup(gi), p))
+            .child(self.header_button(format!("sd-pr-close-{gi}"), "×", "Remove pull requests column", AppCommand::RemovePrPane, p))
+            .on_drag(dragged, |drag, _, _, cx| cx.new(|_| drag.clone()))
+            .context_menu(menu_of(pr_menu(gi, col.pinned, snap.pinned.len()), self.sink.clone()))
+            .into_any_element()
+    }
+
+    fn render_pane(&self, col: &ColumnView, p: &DeckPalette, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        match col.kind {
+            ColumnKind::Pr => self.pr_pane.clone().into_any_element(),
+            ColumnKind::Spacer => div().size_full().bg(p.window_bg).into_any_element(),
+            ColumnKind::Tabs => match col.active_tab() {
+                Some(tab) => {
+                    let renderer = self.pane_renderer.clone();
+                    renderer(tab, window, cx)
+                }
+                None => div()
+                    .size_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_sm()
+                    .text_color(p.fg3)
+                    .child("Empty column")
+                    .into_any_element(),
+            },
+        }
+    }
+
+    fn render_drop_layer(&self, col: &ColumnView, p: &DeckPalette, cx: &mut Context<Self>) -> AnyElement {
+        let (pinned, is_pr) = (col.pinned, col.kind == ColumnKind::Pr);
+        let hint = self.drop.filter(|h| h.pinned == pinned);
+        div()
+            .id(SharedString::from(format!("sd-drop-{}", col.gi)))
+            .absolute()
+            .inset_0()
+            .on_drag_move::<DraggedTab>(cx.listener(move |this, e: &DragMoveEvent<DraggedTab>, _, cx| {
+                this.track_drop(pinned, is_pr, e.event.position, e.bounds, cx)
+            }))
+            .on_drag_move::<DraggedColumn>(cx.listener(move |this, e: &DragMoveEvent<DraggedColumn>, _, cx| {
+                this.track_drop(pinned, is_pr, e.event.position, e.bounds, cx)
+            }))
+            .on_drop(cx.listener(move |this, drag: &DraggedTab, _, cx| {
+                let side = this.take_side(pinned);
+                (this.sink)(AppCommand::DropTab { host_id: drag.host_id.clone(), pinned_group: pinned, side });
+                cx.notify();
+            }))
+            .on_drop(cx.listener(move |this, drag: &DraggedColumn, _, cx| {
+                let side = this.take_side(pinned);
+                (this.sink)(AppCommand::DropSpacer { group_idx: drag.pinned_idx, pinned_group: pinned, side });
+                cx.notify();
+            }))
+            .when_some(hint, |d, h| {
+                d.child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .bottom_0()
+                        .left(px(h.left))
+                        .w(px((h.right - h.left).max(0.0)))
+                        .rounded(px(4.))
+                        .border_1()
+                        .border_color(p.blue.opacity(0.7))
+                        .bg(p.blue.opacity(0.16)),
+                )
+            })
+            .into_any_element()
+    }
+
+    fn render_column(&self, col: &ColumnView, share: f64, snap: &DeckSnapshot, dragging: bool, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let p = DeckPalette::get(cx);
+        let header = match col.kind {
+            ColumnKind::Tabs => self.render_tab_strip(col, snap, &p),
+            ColumnKind::Spacer => self.render_spacer_strip(col, snap, &p),
+            ColumnKind::Pr => self.render_pr_strip(col, snap, &p),
+        };
+        let focus = (snap.focused != Some(col.gi)).then(|| col.active.clone()).flatten();
+        let sink = self.sink.clone();
+        let pane = self.render_pane(col, &p, window, cx);
+        let drop_layer = dragging.then(|| self.render_drop_layer(col, &p, cx));
+        div()
+            .id(SharedString::from(format!("sd-col-{}", col.gi)))
+            .flex_none()
+            .w(relative(share as f32))
+            .h_full()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .when(col.pinned > 0, |d| d.border_l_1().border_color(p.border))
+            .child(header)
+            .child(
+                div()
+                    .id(SharedString::from(format!("sd-body-{}", col.gi)))
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_hidden()
+                    .when_some(focus, |d, host_id| {
+                        d.capture_any_mouse_down(move |_, _, _| sink(AppCommand::ActivateTab(host_id.clone())))
+                    })
+                    .child(pane)
+                    .children(drop_layer),
+            )
+            .into_any_element()
+    }
+
+    fn render_divider(&self, left: usize, at: f64, p: &DeckPalette, cx: &mut Context<Self>) -> AnyElement {
+        let held = self.divider.as_ref().is_some_and(|d| d.drag.left() == left);
+        div()
+            .id(SharedString::from(format!("sd-divider-{left}")))
+            .absolute()
+            .top_0()
+            .bottom_0()
+            .left(relative(at as f32))
+            .ml(px(-DIVIDER_WIDTH / 2.0))
+            .w(px(DIVIDER_WIDTH))
+            .cursor_col_resize()
+            .occlude()
+            .flex()
+            .justify_center()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _: &MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.begin_divider(left, cx);
+                }),
+            )
+            .child(
+                div()
+                    .w(px(1.))
+                    .h_full()
+                    .bg(if held { p.accent } else { p.fg3.opacity(0.45) }),
+            )
+            .into_any_element()
+    }
+
+    /// The divider follows the pointer anywhere in the window and lets go on any mouse-up, the way
+    /// gpui-base's resizable panels do; element listeners alone miss a release over the sidebar.
+    fn render_divider_tracker(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let tracking = self.divider.is_some();
+        let view = cx.entity().downgrade();
+        canvas(
+            |_, _, _| (),
+            move |bounds, _, window, _| {
+                if !tracking {
+                    return;
+                }
+                let moving = view.clone();
+                window.on_mouse_event(move |e: &MouseMoveEvent, phase, _, cx| {
+                    if phase.bubble() {
+                        let share = pointer_share(f32::from(e.position.x), f32::from(bounds.left()), f32::from(bounds.size.width));
+                        moving.update(cx, |this, cx| this.drag_divider_to(share, cx)).ok();
+                    }
+                });
+                let releasing = view.clone();
+                window.on_mouse_event(move |_: &MouseUpEvent, phase, _, cx| {
+                    if phase.bubble() {
+                        releasing.update(cx, |this, cx| this.end_divider(cx)).ok();
+                    }
+                });
+            },
+        )
+        .absolute()
+        .inset_0()
+    }
+
+    fn render_empty(&self, snap: &DeckSnapshot, p: &DeckPalette) -> AnyElement {
+        let menu = launcher_menu(&snap.launch_menu(None, None));
+        let default = launch_commands(None, default_launch_request(&snap.folders));
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap_3()
+            .bg(p.window_bg)
+            .child(div().text_sm().text_color(p.fg3).child(EMPTY_HINT))
+            .child(
+                div()
+                    .rounded(px(6.))
+                    .border_1()
+                    .border_color(p.border2)
+                    .child(self.render_launcher("sd-new-empty".into(), menu, default, p)),
+            )
+            .into_any_element()
+    }
+
+    fn render_edge(&self, snap: &DeckSnapshot, p: &DeckPalette, cx: &mut Context<Self>) -> AnyElement {
+        let tabs: Vec<AnyElement> = snap
+            .unpinned
+            .iter()
+            .map(|col| {
+                let gi = col.gi;
+                let open = snap.flyout == Some(gi);
+                let label = edge_label(col.kind == ColumnKind::Pr, col.active_tab().map(|t| t.title.as_str()), col.tabs.len());
+                let hint = if col.tabs.len() > 1 {
+                    col.tabs.iter().map(|t| t.title.as_str()).collect::<Vec<_>>().join("\n")
+                } else {
+                    label.clone()
+                };
+                div()
+                    .id(SharedString::from(format!("sd-edge-{gi}")))
+                    .w_full()
+                    .py(px(10.))
+                    .max_h(px(240.))
+                    .overflow_hidden()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .text_size(px(12.))
+                    .line_height(px(14.))
+                    .text_color(if open { p.fg } else { p.fg2 })
+                    .when(open, |d| d.bg(p.row_front))
+                    .hover(|s| s.text_color(p.fg).bg(p.row_hover))
+                    .cursor_pointer()
+                    .tooltip(tip(hint))
+                    .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                        if *hovered {
+                            this.hover_edge_tab(gi, cx);
+                        }
+                    }))
+                    .on_click(cx.listener(move |this, _, _, cx| this.click_edge_tab(gi, cx)))
+                    .children(clipped_chars(&label, EDGE_LABEL_CHARS).into_iter().map(|c| div().child(c)))
+                    .into_any_element()
+            })
+            .collect();
+        div()
+            .id("sd-edge")
+            .flex_none()
+            .w(px(EDGE_WIDTH))
+            .h_full()
+            .flex()
+            .flex_col()
+            .gap(px(2.))
+            .pt(px(6.))
+            .bg(p.window_bg)
+            .border_l_1()
+            .border_color(p.border)
+            .on_hover(cx.listener(|this, hovered: &bool, _, cx| this.set_edge_hover(*hovered, cx)))
+            .children(tabs)
+            .into_any_element()
+    }
+
+    fn render_flyout(&self, col: &ColumnView, pinned_total: f64, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let p = DeckPalette::get(cx);
+        let gi = col.gi;
+        let share = flyout_share(col.fraction, pinned_total);
+        let mut head = div()
+            .flex_none()
+            .h(px(FLY_HEAD_HEIGHT))
+            .w_full()
+            .flex()
+            .items_center()
+            .gap(px(14.))
+            .px(px(12.))
+            .bg(p.titlebar_bg)
+            .border_b_1()
+            .border_color(p.border)
+            .text_size(px(13.))
+            .text_color(p.fg2);
+        if col.kind == ColumnKind::Pr {
+            head = head.child(div().text_color(p.fg).child("Pull requests"));
+        } else {
+            for tab in &col.tabs {
+                let active = col.active.as_deref() == Some(tab.host_id.as_str());
+                let (glyph, tone) = provider_mark(&tab.provider);
+                let host_id = tab.host_id.clone();
+                let title = if tab.title.is_empty() { "Session".to_string() } else { tab.title.clone() };
+                head = head.child(
+                    div()
+                        .id(SharedString::from(format!("sd-fly-tab-{}", tab.host_id)))
+                        .flex()
+                        .items_center()
+                        .gap(px(5.))
+                        .max_w(px(220.))
+                        .cursor_pointer()
+                        .text_color(if active { p.fg } else { p.fg2 })
+                        .hover(|s| s.text_color(p.fg))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.make_flyout_sticky();
+                            (this.sink)(AppCommand::ActivateTab(host_id.clone()));
+                            cx.notify();
+                        }))
+                        .child(div().text_size(px(9.5)).text_color(mark_color(tone, tab.exited, &p)).child(glyph))
+                        .child(div().truncate().child(title)),
+                );
+            }
+        }
+        let pin = self.sink.clone();
+        head = head
+            .child(div().flex_1())
+            .child(
+                div()
+                    .id("sd-fly-pin")
+                    .flex_none()
+                    .cursor_pointer()
+                    .text_color(p.blue)
+                    .hover(|s| s.text_color(p.fg))
+                    .tooltip(tip("Pin this column back into the deck"))
+                    .on_click(move |_, _, _| pin(AppCommand::PinGroup(gi)))
+                    .child("Pin"),
+            )
+            .child(
+                div()
+                    .id("sd-fly-close")
+                    .flex_none()
+                    .px(px(4.))
+                    .cursor_pointer()
+                    .hover(|s| s.text_color(p.fg))
+                    .tooltip(tip("Close flyout"))
+                    .on_click(cx.listener(|this, _, _, cx| this.close_flyout(cx)))
+                    .child("×"),
+            );
+        let pane = self.render_pane(col, &p, window, cx);
+        div()
+            .id("sd-flyout")
+            .absolute()
+            .top_0()
+            .bottom_0()
+            .right_0()
+            .w(relative(share as f32))
+            .flex()
+            .flex_col()
+            .bg(p.window_bg)
+            .border_l_1()
+            .border_color(p.border2)
+            .shadow_lg()
+            .occlude()
+            .on_hover(cx.listener(|this, hovered: &bool, _, cx| this.set_flyout_hover(*hovered, cx)))
+            .capture_any_mouse_down(cx.listener(|this, _: &MouseDownEvent, _, _| this.make_flyout_sticky()))
+            .on_mouse_down_out(cx.listener(|this, _: &MouseDownEvent, _, cx| this.click_outside_flyout(cx)))
+            .child(head)
+            .child(div().relative().flex_1().min_h_0().overflow_hidden().child(pane))
+            .into_any_element()
+    }
+}
+
+fn fallback_renderer() -> PaneRenderer {
+    Arc::new(|tab: &TabItem, _: &mut Window, cx: &mut App| {
+        let p = DeckPalette::get(cx);
+        let (glyph, tone) = provider_mark(&tab.provider);
+        let kind = if tab.is_chat() { "Chat" } else { "Terminal" };
+        let status = if tab.exited { "Exited" } else { "Running" };
+        div()
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(if tab.is_chat() { p.chat_bg } else { p.terminal_bg })
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .p_4()
+                    .min_w(px(220.))
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(p.border)
+                    .bg(p.chat_raised)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(div().text_color(mark_color(tone, tab.exited, &p)).child(glyph))
+                            .child(div().text_sm().font_weight(FontWeight::MEDIUM).text_color(p.fg).child(tab.title.clone())),
+                    )
+                    .child(div().text_xs().text_color(p.fg2).child(format!("{kind} · {} · {status}", tab.provider))),
+            )
+            .into_any_element()
+    })
 }
 
 impl Render for DeckView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = DeckPalette::get(cx);
-        let state = self.state.read(cx);
-        let mut row = div().size_full().flex().bg(p.window_bg).text_color(p.fg).text_sm();
-        let mut columns = 0;
-        for (gi, group) in state.deck.groups().iter().enumerate().filter(|(_, g)| !g.is_unpinned()) {
-            columns += 1;
-            let mut strip = div().id(SharedString::from(format!("sd-strip-{gi}"))).flex().overflow_x_scroll().bg(p.surface2);
-            for tab in group.tabs() {
-                let host_id = tab.host_id.clone();
-                let sink = self.sink.clone();
-                let active = group.is_active(&tab.host_id);
-                strip = strip.child(
-                    div()
-                        .id(SharedString::from(format!("sd-tab-{}", tab.host_id)))
-                        .px_3()
-                        .py_1()
-                        .border_b_2()
-                        .border_color(if active { p.accent } else { p.surface2 })
-                        .text_color(if active { p.fg } else { p.fg2 })
-                        .hover(|s| s.bg(p.row_hover))
-                        .child(tab.title.clone())
-                        .on_click(move |_, _, _| sink(AppCommand::ActivateTab(host_id.clone()))),
-                );
+        let snap = DeckSnapshot::of(self.state.read(cx));
+        let dragging = cx.has_active_drag();
+        if !dragging {
+            self.drop = None;
+        }
+        if self.divider.as_ref().is_some_and(|d| d.base.len() != snap.pinned.len()) {
+            self.divider = None;
+        }
+        let flyout = snap.flyout.and_then(|gi| snap.unpinned.iter().find(|c| c.gi == gi));
+        if flyout.is_none() {
+            self.flyout_hovered = false;
+            self.hover_flyout = None;
+        }
+        if snap.unpinned.is_empty() {
+            self.edge_hovered = false;
+        }
+
+        let base: Vec<f64> = snap.pinned.iter().map(|c| c.fraction).collect();
+        let fractions = self.divider.as_ref().map_or(base, |d| d.fractions.clone());
+        let shares = tab_strip_widths(&fractions, 1.0);
+        let pinned_total: f64 = snap.pinned.iter().map(|c| c.fraction).sum();
+
+        let mut area = div()
+            .id("sd-deck-area")
+            .relative()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .flex()
+            .flex_row()
+            .overflow_hidden()
+            .bg(p.window_bg);
+        if snap.pinned.is_empty() {
+            area = area.child(self.render_empty(&snap, &p));
+        } else {
+            for (col, share) in snap.pinned.iter().zip(shares) {
+                area = area.child(self.render_column(col, share, &snap, dragging, window, cx));
             }
-            let body = if group.is_pr_pane() {
-                super::placeholder("Pull requests", format!("{} open", state.prs.total), &p)
-            } else if group.is_spacer() {
-                super::placeholder("", "", &p)
-            } else {
-                match group.active() {
-                    Some(tab) => super::placeholder(
-                        tab.title.clone(),
-                        if tab.is_chat() { "Chat pane" } else { "Terminal pane" },
-                        &p,
-                    ),
-                    None => super::placeholder("Empty column", "", &p),
-                }
-            };
-            row = row.child(
-                div().flex_1().min_w_0().flex().flex_col().border_r_1().border_color(p.border).child(strip).child(body),
-            );
+            for (left, at) in divider_positions(&fractions).into_iter().enumerate() {
+                area = area.child(self.render_divider(left, at, &p, cx));
+            }
+            area = area.child(self.render_divider_tracker(cx));
         }
-        if columns == 0 {
-            row = row.child(super::placeholder("Deck", "Open a session from the list", &p));
+        if let Some(col) = flyout {
+            area = area.child(self.render_flyout(col, pinned_total, window, cx));
         }
-        row
+
+        div()
+            .size_full()
+            .flex()
+            .flex_row()
+            .bg(p.window_bg)
+            .text_color(p.fg)
+            .text_sm()
+            .child(area)
+            .when(!snap.unpinned.is_empty(), |d| d.child(self.render_edge(&snap, &p, cx)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn close(a: f64, b: f64) -> bool {
+        (a - b).abs() < 1e-9
+    }
+
+    fn commands(entries: &[MenuEntry], label: &str) -> Vec<Vec<AppCommand>> {
+        entries
+            .iter()
+            .filter_map(|e| match e {
+                MenuEntry::Item { label: l, commands } if l.as_ref() == label => Some(commands.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn labels(entries: &[MenuEntry]) -> Vec<String> {
+        entries
+            .iter()
+            .map(|e| match e {
+                MenuEntry::Heading(h) => format!("# {h}"),
+                MenuEntry::Separator => "-".to_string(),
+                MenuEntry::Item { label, .. } => label.to_string(),
+            })
+            .collect()
+    }
+
+    fn tab(host: &str, provider: &str) -> TabItem {
+        TabItem {
+            host_id: host.into(),
+            session_id: format!("s-{host}"),
+            provider: provider.into(),
+            title: host.into(),
+            kind: "chat".into(),
+            ..TabItem::default()
+        }
+    }
+
+    #[test]
+    fn provider_glyphs_match_deck_pane() {
+        assert_eq!(provider_mark("Claude"), ("✳", MarkTone::Claude));
+        assert_eq!(provider_mark("Codex"), ("◆", MarkTone::Codex));
+        assert_eq!(provider_mark("Agy"), ("◈", MarkTone::Accent));
+        assert_eq!(provider_mark("OpenCode"), ("◇", MarkTone::Muted));
+        assert_eq!(provider_mark("Shell"), (">", MarkTone::Muted));
+        assert_eq!(provider_mark(""), ("✳", MarkTone::Claude), "anything unknown is a Claude session");
+        assert_eq!(provider_mark("Heretic"), ("✳", MarkTone::Claude));
+    }
+
+    #[test]
+    fn provider_colours_come_from_the_palette_and_mute_when_exited() {
+        for p in [DeckPalette::dark(), DeckPalette::light()] {
+            assert_eq!(mark_color(MarkTone::Claude, false, &p), p.claude_mark);
+            assert_eq!(mark_color(MarkTone::Codex, false, &p), p.codex_mark);
+            assert_eq!(mark_color(MarkTone::Accent, false, &p), p.accent);
+            assert_eq!(mark_color(MarkTone::Muted, false, &p), p.fg2);
+            for tone in [MarkTone::Claude, MarkTone::Codex, MarkTone::Accent, MarkTone::Muted] {
+                assert_eq!(mark_color(tone, true, &p), p.fg3);
+            }
+        }
+    }
+
+    #[test]
+    fn plus_starts_an_agy_chat_in_the_first_offered_folder() {
+        let folders = vec!["C:\\Users\\me".to_string(), "D:\\work".to_string()];
+        let req = default_launch_request(&folders);
+        assert_eq!(req.provider, "Agy");
+        assert!(req.chat);
+        assert_eq!(req.cwd, "C:\\Users\\me");
+        assert!(req.profile.is_empty() && req.name.is_empty() && req.model.is_empty());
+        assert_eq!(default_launch_request(&[]).cwd, "", "no folder lets the daemon choose");
+    }
+
+    #[test]
+    fn a_launch_from_a_column_brings_that_column_forward_first() {
+        let req = default_launch_request(&[]);
+        assert_eq!(
+            launch_commands(Some("h1"), req.clone()),
+            vec![AppCommand::ActivateTab("h1".into()), AppCommand::StartSession(req.clone())]
+        );
+        assert_eq!(launch_commands(None, req.clone()), vec![AppCommand::StartSession(req)]);
+    }
+
+    #[test]
+    fn the_launcher_menu_offers_heretic_accounts_and_the_pr_column_only_when_they_apply() {
+        let accounts = vec![
+            ClaudeProfileDto { name: "work".into(), config_dir: "x".into(), label: "Work account".into() },
+            ClaudeProfileDto { name: "alt".into(), config_dir: "y".into(), label: String::new() },
+        ];
+        let folders = vec!["C:\\home".to_string()];
+        let menu = LaunchMenu {
+            heretic_available: false,
+            accounts: &[],
+            folders: &folders,
+            has_pr_pane: true,
+            group_idx: Some(2),
+            column_active: Some("h1"),
+        };
+        let plain = launcher_menu(&menu);
+        assert!(!labels(&plain).iter().any(|l| l.contains("Heretic")));
+        assert!(!labels(&plain).iter().any(|l| l.contains("pull requests")));
+        assert_eq!(
+            labels(&plain),
+            vec![
+                "# Chat", "New Claude", "New Codex", "New AGY", "New OpenCode", "-", "# Terminal", "New Claude",
+                "New Codex", "New AGY", "New shell", "-", "# Layout", "Add spacer column to the left",
+                "Add spacer column to the right", "-", "Unpin this column",
+            ]
+        );
+
+        let full = launcher_menu(&LaunchMenu { heretic_available: true, accounts: &accounts, has_pr_pane: false, ..menu });
+        let heretic = commands(&full, "New Claude Heretic");
+        assert_eq!(heretic.len(), 2, "one chat and one terminal");
+        assert!(matches!(&heretic[0][1], AppCommand::StartSession(r) if r.provider == "Heretic" && r.chat));
+        assert!(matches!(&heretic[1][1], AppCommand::StartSession(r) if r.provider == "Heretic" && !r.chat));
+        let work = commands(&full, "New Claude (Work account)");
+        assert!(matches!(&work[0][1], AppCommand::StartSession(r) if r.profile == "work" && !r.chat && r.cwd == "C:\\home"));
+        assert_eq!(commands(&full, "New Claude (alt)").len(), 1, "an unlabelled account is named");
+        assert_eq!(commands(&full, "Add pull requests column to the right"), vec![vec![AppCommand::AddPrPane { at: 3 }]]);
+        assert_eq!(commands(&full, "Add spacer column to the left"), vec![vec![AppCommand::AddSpacer { at: 2 }]]);
+        assert_eq!(commands(&full, "Unpin this column"), vec![vec![AppCommand::UnpinGroup(2)]]);
+        let opencode = commands(&full, "New OpenCode");
+        assert_eq!(opencode[0][0], AppCommand::ActivateTab("h1".into()));
+        assert!(matches!(&opencode[0][1], AppCommand::StartSession(r) if r.provider == "OpenCode" && r.chat));
+        assert!(matches!(&commands(&full, "New shell")[0][1], AppCommand::StartSession(r) if r.provider == "Shell" && !r.chat));
+    }
+
+    #[test]
+    fn an_empty_deck_launcher_has_no_column_actions() {
+        let menu = LaunchMenu {
+            heretic_available: false,
+            accounts: &[],
+            folders: &[],
+            has_pr_pane: false,
+            group_idx: None,
+            column_active: None,
+        };
+        let entries = launcher_menu(&menu);
+        assert_eq!(commands(&entries, "Add pull requests column"), vec![vec![AppCommand::AddPrPane { at: 0 }]]);
+        assert!(!labels(&entries).iter().any(|l| l.contains("spacer") || l.contains("Unpin")));
+        let with_pr = launcher_menu(&LaunchMenu { has_pr_pane: true, ..menu });
+        assert_eq!(labels(&with_pr).last().map(String::as_str), Some("New shell"), "no empty layout section");
+    }
+
+    #[test]
+    fn the_tab_menu_sends_what_deck_pane_does() {
+        let t = tab("h1", "Codex");
+        let entries = tab_menu(&t, 3, "sess-1", "C:\\work");
+        assert_eq!(commands(&entries, "Close tab"), vec![vec![AppCommand::CloseTab("h1".into())]]);
+        assert_eq!(
+            commands(&entries, "Close & end session"),
+            vec![vec![AppCommand::CloseTab("h1".into()), AppCommand::EndSession("h1".into())]]
+        );
+        assert_eq!(commands(&entries, "Close other tabs"), vec![vec![AppCommand::CloseOtherTabs("h1".into())]]);
+        assert_eq!(commands(&entries, "Close all tabs"), vec![vec![AppCommand::CloseAllTabsInGroup(3)]]);
+        assert_eq!(
+            commands(&entries, "Restart session (resume on the installed CLI)"),
+            vec![vec![AppCommand::RestartSession("h1".into())]]
+        );
+        assert_eq!(commands(&entries, "Split right"), vec![vec![AppCommand::SplitTabRight("h1".into())]]);
+        assert_eq!(commands(&entries, "Unpin column"), vec![vec![AppCommand::UnpinGroup(3)]]);
+        assert_eq!(commands(&entries, "Add spacer column to the left"), vec![vec![AppCommand::AddSpacer { at: 3 }]]);
+        assert_eq!(commands(&entries, "Add spacer column to the right"), vec![vec![AppCommand::AddSpacer { at: 4 }]]);
+        assert_eq!(commands(&entries, "Copy session id"), vec![vec![AppCommand::CopyText("sess-1".into())]]);
+        assert_eq!(commands(&entries, "Copy folder"), vec![vec![AppCommand::CopyText("C:\\work".into())]]);
+
+        let unknown = tab_menu(&t, 0, "", "");
+        assert_eq!(commands(&unknown, "Copy folder"), vec![Vec::<AppCommand>::new()], "disabled, not a blank copy");
+    }
+
+    #[test]
+    fn spacer_and_pr_columns_move_one_pinned_place_at_a_time() {
+        assert_eq!(move_column(0, 3, -1), Vec::new());
+        assert_eq!(
+            move_column(1, 3, -1),
+            vec![AppCommand::DropSpacer { group_idx: 1, pinned_group: 0, side: DropSide::Left }]
+        );
+        assert_eq!(
+            move_column(1, 3, 1),
+            vec![AppCommand::DropSpacer { group_idx: 1, pinned_group: 2, side: DropSide::Right }]
+        );
+        assert_eq!(move_column(2, 3, 1), Vec::new());
+
+        let spacer = spacer_menu(4, 1, 3, false);
+        assert_eq!(labels(&spacer), vec!["Move left", "Move right", "-", "Add pull requests column", "Remove spacer"]);
+        assert_eq!(commands(&spacer, "Remove spacer"), vec![vec![AppCommand::RemoveSpacer(4)]]);
+        assert_eq!(commands(&spacer, "Add pull requests column"), vec![vec![AppCommand::AddPrPane { at: 5 }]]);
+        assert!(!labels(&spacer_menu(4, 1, 3, true)).iter().any(|l| l.contains("pull requests")));
+
+        let pr = pr_menu(2, 0, 2);
+        assert_eq!(commands(&pr, "Refresh now"), vec![vec![AppCommand::RefreshPrs]]);
+        assert_eq!(commands(&pr, "Move left"), vec![Vec::<AppCommand>::new()]);
+        assert_eq!(commands(&pr, "Unpin column"), vec![vec![AppCommand::UnpinGroup(2)]]);
+        assert_eq!(commands(&pr, "Remove pull requests column"), vec![vec![AppCommand::RemovePrPane]]);
+    }
+
+    #[test]
+    fn a_divider_drag_moves_only_its_pair_and_clamps_to_15_85() {
+        let base = [0.5, 0.3, 0.2];
+        let drag = DividerDrag::begin(&base, 0).unwrap();
+        let moved = dragged_fractions(&base, &drag, 0.6);
+        assert!(close(moved[0], 0.6) && close(moved[1], 0.2) && close(moved[2], 0.2));
+        let far = dragged_fractions(&base, &drag, 1.0);
+        assert!(close(far[0], 0.68) && close(far[1], 0.12), "85% of the pair at most");
+        let back = dragged_fractions(&base, &drag, -0.5);
+        assert!(close(back[0], 0.12) && close(back[1], 0.68), "15% of the pair at least");
+        assert!(close(far.iter().sum::<f64>(), 1.0), "the total is unchanged");
+
+        let second = DividerDrag::begin(&base, 1).unwrap();
+        let moved = dragged_fractions(&base, &second, 0.9);
+        assert!(close(moved[0], 0.5) && close(moved[1], 0.4) && close(moved[2], 0.1));
+        let pinned_right = dragged_fractions(&base, &second, 1.0);
+        assert!(close(pinned_right[1], 0.425) && close(pinned_right[2], 0.075));
+    }
+
+    #[test]
+    fn dividers_sit_between_columns_and_the_pointer_is_a_share_of_the_deck() {
+        let at = divider_positions(&[1.0, 1.0, 2.0]);
+        assert_eq!(at.len(), 2);
+        assert!(close(at[0], 0.25) && close(at[1], 0.5));
+        assert!(divider_positions(&[1.0]).is_empty());
+        assert!(divider_positions(&[]).is_empty());
+        assert!(close(pointer_share(350.0, 100.0, 1000.0), 0.25));
+        assert!(close(pointer_share(5.0, 0.0, 0.0), 5.0), "a zero width never divides by zero");
+    }
+
+    #[test]
+    fn the_flyout_is_its_share_clamped_to_25_80_percent() {
+        assert!(close(flyout_share(0.5, 0.5), 0.5));
+        assert!(close(flyout_share(0.1, 0.9), FLYOUT_MIN_SHARE));
+        assert!(close(flyout_share(0.95, 0.05), FLYOUT_MAX_SHARE));
+        assert!(close(flyout_share(1.0, 0.0), FLYOUT_MAX_SHARE), "alone, still no wider than 80%");
+        assert!(close(flyout_share(0.0, 0.0), FLYOUT_DEFAULT_SHARE));
+        assert!(close(flyout_share(f64::NAN, 1.0), FLYOUT_DEFAULT_SHARE));
+        assert!(close(flyout_share(1.0, 2.0), 1.0 / 3.0));
+    }
+
+    #[test]
+    fn a_drop_highlight_splits_at_the_outer_quarter_or_the_pr_middle() {
+        assert_eq!(drop_hint(1, false, 10.0, 400.0), DropHint { pinned: 1, side: DropSide::Left, left: 0.0, right: 100.0 });
+        assert_eq!(drop_hint(1, false, 200.0, 400.0).side, DropSide::Center);
+        assert_eq!(drop_hint(1, false, 390.0, 400.0), DropHint { pinned: 1, side: DropSide::Right, left: 300.0, right: 400.0 });
+        assert_eq!(drop_hint(0, false, 150.0, 2000.0).side, DropSide::Left);
+        assert_eq!(drop_hint(0, false, 170.0, 2000.0).side, DropSide::Center, "the split edge stops at 160 px");
+        assert_eq!(drop_hint(0, true, 210.0, 400.0), DropHint { pinned: 0, side: DropSide::Right, left: 200.0, right: 400.0 });
+    }
+
+    #[test]
+    fn edge_labels_name_the_column() {
+        assert_eq!(edge_label(true, Some("ignored"), 3), "Pull requests");
+        assert_eq!(edge_label(false, Some("alpha"), 1), "alpha");
+        assert_eq!(edge_label(false, Some("alpha"), 3), "alpha (3)");
+        assert_eq!(edge_label(false, None, 0), "Sessions");
+        assert_eq!(clipped_chars("abc", 5), vec!["a", "b", "c"]);
+        assert_eq!(clipped_chars("abcdef", 4), vec!["a", "b", "c", "…"]);
     }
 }
