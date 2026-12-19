@@ -663,6 +663,35 @@ public class DesktopDaemonIntegrationTests : IAsyncDisposable
     }
 
     [Fact]
+    public async Task The_desktop_listener_serves_swarm_mcp_and_device_revocation_with_the_admin_token()
+    {
+        var rig = NewRig();
+        rig.Live(new[] { Host("a1", "44444444-4444-4444-4444-444444444444", provider: "Agy") }, new[] { Info("44444444-4444-4444-4444-444444444444", "agy one", provider: SessionProvider.Agy) });
+        rig.Server.SwarmDisk = new AgyDisk(Path.Combine(rig.Dir, "brain"));
+        rig.Server.McpPaths = new AgyMcpPaths(Path.Combine(rig.Dir, "mcp.json"), Path.Combine(rig.Dir, "plugins"), Path.Combine(rig.Dir, "appdata"));
+        rig.Server.McpCommandExists = (_, _) => false;
+        using var desktop = rig.Desktop();
+        using var anon = rig.Desktop(token: null);
+
+        var board = await desktop.GetAsync("/sessions/a1/swarm");
+        Assert.Equal(HttpStatusCode.OK, board.StatusCode);
+        Assert.False((await JsonOf(board)).GetProperty("exists").GetBoolean());
+        Assert.Equal(HttpStatusCode.Unauthorized, (await anon.GetAsync("/sessions/a1/swarm")).StatusCode);
+
+        var mcp = await desktop.GetAsync("/sessions/a1/mcp?probe=0");
+        Assert.Equal(HttpStatusCode.OK, mcp.StatusCode);
+        Assert.Equal(JsonValueKind.Object, (await JsonOf(mcp)).ValueKind);
+        Assert.Equal(HttpStatusCode.Unauthorized, (await anon.GetAsync("/sessions/a1/mcp?probe=0")).StatusCode);
+
+        string code = rig.Devices.IssuePairingCode(DateTime.UtcNow);
+        var paired = rig.Devices.Redeem(code, "phone", DateTime.UtcNow)!.Value.Device;
+        Assert.Equal(HttpStatusCode.Unauthorized, (await anon.DeleteAsync($"/devices/{paired.Id}")).StatusCode);
+        Assert.Equal(HttpStatusCode.NoContent, (await desktop.DeleteAsync($"/devices/{paired.Id}")).StatusCode);
+        Assert.Empty(rig.Devices.Devices);
+        Assert.Equal(HttpStatusCode.NotFound, (await desktop.DeleteAsync($"/devices/{paired.Id}")).StatusCode);
+    }
+
+    [Fact]
     public async Task A_second_restart_of_a_host_mid_restart_is_a_conflict()
     {
         var rig = NewRig();
