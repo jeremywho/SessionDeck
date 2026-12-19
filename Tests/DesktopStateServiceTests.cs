@@ -231,6 +231,41 @@ public class DesktopStateServiceTests : IDisposable
         Assert.Equal(Ms(At(21)), Settings.Peek(SettingsPath).ReadAt!["s2"]);
     }
 
+    [Fact]
+    public void A_desktop_mark_never_erases_a_phone_mark_written_after_the_service_started()
+    {
+        var svc = Service();
+        Live((Host("h1", "s1"), Info("s1", "idle", "alpha")), (Host("h2", "s2"), Info("s2", "idle", "beta")));
+        svc.Rebuild();
+        string path = Path.Combine(_dir, PhoneReadStore.FileName);
+        new PhoneReadStore(path).Mark("s1", At(20));
+
+        Assert.True(svc.MarkRead("s2", At(21)));
+        svc.Rebuild();
+
+        Assert.Equal(Ms(At(20)), PhoneReadStore.Read(path)["s1"]);
+        Assert.False(Entry(svc, "h1").IsUnread);
+        Assert.False(Entry(svc, "h2").IsUnread);
+    }
+
+    [Fact]
+    public void A_phone_read_store_handed_in_is_the_one_desktop_marks_go_through()
+    {
+        string path = Path.Combine(_dir, PhoneReadStore.FileName);
+        var shared = new PhoneReadStore(path);
+        File.WriteAllText(SettingsPath, "{\"ReadAt\":{}}");
+        var svc = new DesktopStateService(SettingsPath, Scan, manageRegistry: false, dataDir: _dir, phoneRead: shared) { UtcNow = () => At(30) };
+        _services.Add(svc);
+        Assert.Same(shared, svc.PhoneRead);
+
+        shared.Mark("s1", At(20));
+        Assert.True(svc.MarkRead("s2", At(21)));
+        var marks = shared.Snapshot();
+        Assert.Equal(Ms(At(20)), marks["s1"]);
+        Assert.Equal(Ms(At(21)), marks["s2"]);
+        Assert.Equal(Ms(At(20)), PhoneReadStore.Read(path)["s1"]);
+    }
+
     // ---------------- groups ----------------
 
     [Fact]

@@ -25,7 +25,7 @@ internal sealed class DesktopStateService : IDisposable
     readonly string _dataDir;
     readonly Func<bool, ScanResult> _scan;
     readonly bool _manageRegistry;
-    readonly PhoneReadStore? _phoneMirror;
+    readonly bool _mirrorPhoneRead;
 
     Settings _settings;
     readonly Dictionary<string, SessionRow> _rows = new(StringComparer.OrdinalIgnoreCase);
@@ -58,7 +58,8 @@ internal sealed class DesktopStateService : IDisposable
     /// <param name="manageRegistry">Writes <c>active-sessions.json</c> and carries out phone ends; false for tests, which must not touch the static registry.</param>
     /// <param name="dataDir">Where <c>phone-read.json</c>, <c>phone-ended.json</c> and <c>hosts\</c> are; defaults to <see cref="Settings.DataDir"/>.</param>
     /// <param name="mirrorPhoneRead">Also writes desktop read marks to <c>phone-read.json</c>, which the WPF window still folds in while both run.</param>
-    public DesktopStateService(string? settingsPath = null, Func<bool, ScanResult>? scan = null, bool manageRegistry = true, string? dataDir = null, bool mirrorPhoneRead = true)
+    /// <param name="phoneRead">The gateway's own store, so the two write that file through one map; see <see cref="PhoneRead"/>.</param>
+    public DesktopStateService(string? settingsPath = null, Func<bool, ScanResult>? scan = null, bool manageRegistry = true, string? dataDir = null, bool mirrorPhoneRead = true, PhoneReadStore? phoneRead = null)
     {
         _dataDir = dataDir ?? Settings.DataDir;
         _settingsPath = settingsPath ?? Path.Combine(_dataDir, "settings.json");
@@ -73,10 +74,17 @@ internal sealed class DesktopStateService : IDisposable
         }
 
         _settings = Settings.Load(_settingsPath);
-        var phoneRead = PhoneReadStore.Read(PhoneReadPath);
-        if (_settings.ReadAt != null && phoneRead.Count > 0 && new ReadLedger(_settings.ReadAt).Merge(phoneRead)) SaveSettings();
-        if (mirrorPhoneRead) _phoneMirror = new PhoneReadStore(PhoneReadPath);
+        var phoneMarks = PhoneReadStore.Read(PhoneReadPath);
+        if (_settings.ReadAt != null && phoneMarks.Count > 0 && new ReadLedger(_settings.ReadAt).Merge(phoneMarks)) SaveSettings();
+        _mirrorPhoneRead = mirrorPhoneRead;
+        PhoneRead = phoneRead;
     }
+
+    /// <summary>
+    /// The store desktop marks are mirrored through when one was handed in. A <see cref="PhoneReadStore"/> rewrites the
+    /// whole file from the map it holds, so two stores over one file erase each other's marks.
+    /// </summary>
+    public PhoneReadStore? PhoneRead { get; }
 
     string PhoneReadPath => Path.Combine(_dataDir, PhoneReadStore.FileName);
     string PhoneEndPath => Path.Combine(_dataDir, PhoneEndStore.FileName);
@@ -429,8 +437,13 @@ internal sealed class DesktopStateService : IDisposable
 
     void MirrorToPhone(IEnumerable<string> sessionIds, DateTime now)
     {
-        if (_phoneMirror == null) return;
-        try { foreach (var id in sessionIds) _phoneMirror.Mark(id, now); }
+        if (!_mirrorPhoneRead) return;
+        try
+        {
+            // Without the gateway's store, one is opened per write so it starts from the file as it is now.
+            var store = PhoneRead ?? new PhoneReadStore(PhoneReadPath);
+            foreach (var id in sessionIds) store.Mark(id, now);
+        }
         catch (Exception ex) { App.LogError(ex); }
     }
 
@@ -639,7 +652,6 @@ internal sealed class DesktopStateService : IDisposable
         _poll?.Dispose();
         _probe?.Join(TimeSpan.FromSeconds(2));
         if (_ctrlHandler != null) SetConsoleCtrlHandler(_ctrlHandler, false);
-        _stop.Dispose();
     }
 }
 
