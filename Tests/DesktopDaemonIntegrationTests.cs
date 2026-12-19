@@ -538,6 +538,43 @@ public class DesktopDaemonIntegrationTests : IAsyncDisposable
         Assert.True(rig.State.DesktopOwned);
     }
 
+    [Fact]
+    public async Task The_last_desktop_socket_to_close_releases_the_files_and_the_next_one_claims_them_as_they_are_on_disk()
+    {
+        var rig = NewRig();
+        Standard(rig);
+        var first = await rig.EventsAsync();
+        await NextFrame(first);
+        Assert.True(rig.State.DesktopOwned);
+
+        using var second = await rig.EventsAsync();
+        await NextFrame(second);
+        await WaitUntil(() => rig.Server.DesktopClaimants == 2);
+
+        first.Abort();
+        first.Dispose();
+        await WaitUntil(() => rig.Server.DesktopClaimants == 1);
+        Assert.True(rig.State.DesktopOwned);
+
+        await second.CloseAsync(WebSocketCloseStatus.NormalClosure, "", CancellationToken.None);
+        await WaitUntil(() => !rig.State.DesktopOwned);
+        Assert.Equal(0, rig.Server.DesktopClaimants);
+
+        byte[] before = File.ReadAllBytes(rig.SettingsPath);
+        Assert.True(rig.State.MarkRead("s1", DateTime.UtcNow.AddMinutes(1)));
+        Assert.Equal(before, File.ReadAllBytes(rig.SettingsPath));
+        File.WriteAllText(rig.SettingsPath, "{\"ReadAt\":{},\"SessionGroups\":[{\"Name\":\"Window group\",\"Members\":[\"s1\"]}]}");
+        rig.State.Rebuild();
+        Assert.Equal("Window group", rig.State.MobileCatalog.Single().Group);
+
+        File.WriteAllText(rig.SettingsPath, "{\"ReadAt\":{},\"Theme\":\"Light\",\"SessionGroups\":[{\"Name\":\"Later group\",\"Members\":[\"s1\"]}]}");
+        using var third = await rig.EventsAsync();
+        var settings = await FrameOf(third, "settings");
+        Assert.True(rig.State.DesktopOwned);
+        Assert.Equal("Later group", settings.GetProperty("settings").GetProperty("sessionGroups")[0].GetProperty("name").GetString());
+        Assert.Equal("Light", settings.GetProperty("settings").GetProperty("theme").GetString());
+    }
+
     // ---------------- routes ----------------
 
     [Fact]

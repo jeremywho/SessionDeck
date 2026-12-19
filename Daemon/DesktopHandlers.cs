@@ -22,6 +22,8 @@ internal interface IDesktopApi
 {
     /// <summary>A desktop client is here: from now on the daemon owns the files the WPF window owned.</summary>
     void Claim();
+    /// <summary>The last desktop client has gone: the WPF window may own those files again.</summary>
+    void Release();
     IEnumerable<string> InitialFrames();
     string SessionsFrame();
     string SettingsFrame();
@@ -123,6 +125,8 @@ internal sealed class DesktopDaemonContext : IDesktopApi
     {
         if (_state.TakeOwnership()) _state.DebouncedRefresh();
     }
+
+    public void Release() => _state.ReleaseOwnership();
 
     public IEnumerable<string> InitialFrames() => new[]
     {

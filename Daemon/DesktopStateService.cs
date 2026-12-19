@@ -97,10 +97,13 @@ internal sealed class DesktopStateService : IDisposable
     /// </summary>
     public bool DesktopOwned => _owned;
 
-    /// <summary>Raised once, outside the lock, when <see cref="TakeOwnership"/> first succeeds.</summary>
+    /// <summary>Raised outside the lock each time <see cref="TakeOwnership"/> succeeds.</summary>
     public event Action? OwnershipTaken;
 
-    /// <summary>Become the single writer, starting from the settings on disk now. Returns false when already the owner.</summary>
+    /// <summary>Raised outside the lock each time <see cref="ReleaseOwnership"/> succeeds.</summary>
+    public event Action? OwnershipReleased;
+
+    /// <summary>Become the single writer, starting from the settings and the registry on disk now. Returns false when already the owner.</summary>
     public bool TakeOwnership()
     {
         if (_owned) return false;
@@ -110,6 +113,7 @@ internal sealed class DesktopStateService : IDisposable
         {
             if (_owned) return false;
             _settings = fresh;
+            if (_manageRegistry) SessionRegistry.Reload();
             _owned = true;
             changed = Project();
         }
@@ -117,6 +121,25 @@ internal sealed class DesktopStateService : IDisposable
         catch (Exception ex) { App.LogError(ex); }
         SettingsChanged?.Invoke();
         if (changed) Changed?.Invoke();
+        return true;
+    }
+
+    /// <summary>
+    /// Go back to reading: the WPF window may own the files again. Once this returns, no settings save is in flight
+    /// and none starts, and the next scan re-reads <c>settings.json</c>. Returns false when not the owner.
+    /// </summary>
+    public bool ReleaseOwnership()
+    {
+        if (!_owned) return false;
+        lock (_saveGate)
+        lock (_gate)
+        {
+            if (!_owned) return false;
+            _owned = false;
+            _settingsStamp = default;
+        }
+        try { OwnershipReleased?.Invoke(); }
+        catch (Exception ex) { App.LogError(ex); }
         return true;
     }
 
@@ -300,12 +323,13 @@ internal sealed class DesktopStateService : IDisposable
         }
 
         if (save) SaveSettings();
-        if (_manageRegistry && owned)
+        // Re-read: ownership can be released while the scan ran.
+        if (_manageRegistry && owned && _owned)
         {
             SessionRegistry.Snapshot(restorable, s => settled.GetValueOrDefault(s), s => profileOf.GetValueOrDefault(s) ?? "", s => kindOf.GetValueOrDefault(s) ?? "");
             foreach (string left in SessionRegistry.LeftBehind(chatsBefore, chatsNow)) SessionRegistry.Forget(left);
         }
-        if (owned && ApplyPhoneEnds(hosts)) Interlocked.Exchange(ref _wanted, 1);
+        if (owned && _owned && ApplyPhoneEnds(hosts)) Interlocked.Exchange(ref _wanted, 1);
         if (changed) Changed?.Invoke();
     }
 
@@ -674,7 +698,7 @@ internal sealed class DesktopStateService : IDisposable
         }
         lock (_saveGate)
         {
-            if (seq <= _savedSeq) return;
+            if (!_owned || seq <= _savedSeq) return;
             try { AtomicFile.Write(_settingsPath, json); }
             catch (Exception ex) { App.LogError(ex); }
             _savedSeq = seq;

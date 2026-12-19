@@ -67,6 +67,50 @@ public class DesktopStateServiceTests : IDisposable
 
     static DesktopSessionEntry Entry(DesktopStateService svc, string hostId) => svc.DesktopSessions.Sessions.Single(e => e.HostId == hostId);
 
+    // ---------------- ownership ----------------
+
+    [Fact]
+    public void Releasing_ownership_stops_every_settings_write_follows_the_file_and_a_retake_starts_from_it()
+    {
+        Live((Host("h1", "s1"), Info("s1", "idle", "one")));
+        File.WriteAllText(SettingsPath, "{\"ReadAt\":{}}");
+        var reader = new DesktopStateService(SettingsPath, Scan, manageRegistry: false, dataDir: _dir, desktopOwned: false);
+        _services.Add(reader);
+        Assert.False(reader.ReleaseOwnership());
+
+        var svc = Service();
+        int taken = 0, released = 0;
+        svc.OwnershipTaken += () => taken++;
+        svc.OwnershipReleased += () => released++;
+        svc.Rebuild();
+        Assert.True(svc.ReleaseOwnership());
+        Assert.False(svc.DesktopOwned);
+        Assert.False(svc.ReleaseOwnership());
+        Assert.Equal(1, released);
+
+        File.WriteAllText(SettingsPath, "{\"ReadAt\":{},\"SessionGroups\":[{\"Name\":\"Window group\",\"Members\":[\"s1\"]}]}");
+        svc.Rebuild();
+        Assert.Equal("Window group", svc.MobileCatalog.Single().Group);
+
+        byte[] windows = File.ReadAllBytes(SettingsPath);
+        Assert.True(svc.MarkRead("s1", At(40)));
+        svc.UpdateLayout(new DeckLayout());
+        svc.MutateSettings(s => s.RememberFolder(@"C:\elsewhere"));
+        Assert.Equal(windows, File.ReadAllBytes(SettingsPath));
+
+        File.WriteAllText(SettingsPath, "{\"ReadAt\":{},\"SessionGroups\":[{\"Name\":\"Later group\",\"Members\":[\"s1\"]}]}");
+        Assert.True(svc.TakeOwnership());
+        Assert.False(svc.TakeOwnership());
+        Assert.Equal(1, taken);
+        Assert.True(svc.DesktopOwned);
+        Assert.Equal("Later group", svc.SettingsSnapshot().SessionGroups.Single().Name);
+        Assert.True(svc.MarkRead("s1", At(50)));
+        var saved = Settings.Peek(SettingsPath);
+        Assert.Equal(Ms(At(50)), saved.ReadAt!["s1"]);
+        Assert.Equal("Later group", saved.SessionGroups.Single().Name);
+        Assert.Empty(saved.RecentFolders);
+    }
+
     // ---------------- projection ----------------
 
     [Fact]

@@ -133,6 +133,27 @@ public class SessionRegistryTests
     }
 
     [Fact]
+    public void Reload_reads_what_another_writer_saved_and_the_next_snapshot_keeps_it()
+    {
+        SessionRegistry.ResetForTests();
+        var a = Session("reload-a");
+        SessionRegistry.Snapshot(new[] { a }, _ => At(16, 40));
+        long now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        long settled = new DateTimeOffset(At(17, 10)).ToUnixTimeMilliseconds();
+        File.WriteAllText(RegistryFile, System.Text.Json.JsonSerializer.Serialize(new[]
+        {
+            new SavedSession { Id = "reload-a", Cwd = @"C:\x", Name = "reload-a", LastSeen = now, LastChanged = settled },
+            new SavedSession { Id = "reload-window", Cwd = @"C:\x", Name = "reload-window", LastSeen = now, LastChanged = settled },
+        }));
+        Assert.Equal(At(16, 40), SessionRegistry.SettledAt("reload-a"));
+
+        SessionRegistry.Reload();
+        Assert.Equal(At(17, 10), SessionRegistry.SettledAt("reload-a"));
+        SessionRegistry.Snapshot(new[] { a }, _ => null);
+        Assert.Contains(SessionRegistry.Load(), s => s.Id == "reload-window");
+    }
+
+    [Fact]
     public void A_working_session_keeps_the_time_it_last_settled()
     {
         SessionRegistry.ResetForTests();

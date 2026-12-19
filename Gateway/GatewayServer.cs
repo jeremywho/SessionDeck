@@ -51,6 +51,7 @@ internal sealed class GatewayServer : IAsyncDisposable
     volatile string _relayKey;
     readonly ConcurrentDictionary<Connection, byte> _connections = new();
     readonly object _desktopFrames = new();
+    readonly object _desktopClaims = new();
     readonly SemaphoreSlim _mobileSwitch = new(1, 1);
 
     /// <summary>The one device that is a key in the settings rather than a row in devices.json: the phone build that comes in through the relay.</summary>
@@ -309,19 +310,46 @@ internal sealed class GatewayServer : IAsyncDisposable
         _ => "Error",
     };
 
+    /// <summary>Desktop event sockets whose handshake completed and that have not closed. Read and written under <see cref="_desktopClaims"/>.</summary>
+    int _desktopClaimants;
+
+    internal int DesktopClaimants { get { lock (_desktopClaims) return _desktopClaimants; } }
+
+    /// <summary>
+    /// The first desktop socket claims the files and the last one to close releases them. Ownership changes raise the
+    /// state service's events, which reach <see cref="BroadcastDesktop"/>, so this lock is taken first and never while
+    /// holding another.
+    /// </summary>
     async Task DesktopEvents(NetworkStream s, MiniHttp.Request r, IDesktopApi api)
     {
-        api.Claim();
         await MiniHttp.WriteUpgrade(s, r.WebSocketKey);
         using var ws = WebSocket.CreateFromStream(s, new WebSocketCreationOptions { IsServer = true, KeepAliveInterval = TimeSpan.FromSeconds(30) });
         var conn = new Connection { DeviceId = "", Socket = ws, Cancel = new CancellationTokenSource(), Events = Channel.CreateUnbounded<string>(), Desktop = true };
-        lock (_desktopFrames)
+        lock (_desktopClaims)
         {
-            _connections[conn] = 0;
-            foreach (var frame in api.InitialFrames()) conn.Events.Writer.TryWrite(frame);
+            try { api.Claim(); }
+            catch
+            {
+                if (_desktopClaimants == 0) api.Release();
+                throw;
+            }
+            _desktopClaimants++;
         }
-        try { await Pump(ws, conn); }
-        finally { _connections.TryRemove(conn, out _); }
+        try
+        {
+            lock (_desktopFrames)
+            {
+                _connections[conn] = 0;
+                foreach (var frame in api.InitialFrames()) conn.Events.Writer.TryWrite(frame);
+            }
+            await Pump(ws, conn);
+        }
+        finally
+        {
+            _connections.TryRemove(conn, out _);
+            lock (_desktopClaims)
+                if (--_desktopClaimants == 0) api.Release();
+        }
     }
 
     /// <summary>Send what is queued for the socket until either side closes; what the client sends is read and dropped.</summary>

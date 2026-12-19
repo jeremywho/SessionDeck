@@ -32,6 +32,9 @@ internal static class SessionRegistry
     /// <summary>Test seam: forget the last-written signature/time so a test starts from a clean slate.</summary>
     internal static void ResetForTests() { _lastSig = ""; _lastWriteUtc = DateTime.MinValue; _settled = null; _known = null; _forgotten.Clear(); }
 
+    /// <summary>Drop what was read from the file, so the next call reads it again: another writer may have changed it since.</summary>
+    internal static void Reload() { _lastSig = ""; _settled = null; _known = null; }
+
     /// <summary>
     /// When the session last settled (its last status change while not working), as last recorded.
     /// Remembered past the session leaving the live set, because a restart takes it out and brings

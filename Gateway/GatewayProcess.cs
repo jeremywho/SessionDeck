@@ -219,6 +219,7 @@ internal static class GatewayProcess
                 freeze ??= new ShutdownFreeze();
                 if (!freeze.Start()) Log("shutdown listener did not start");
             };
+            state.OwnershipReleased += () => Log("all desktop clients disconnected; releasing ownership of settings and the session registry");
 
             // A fast first list from host records, without waiting on the slow Codex handle probe, so both listeners answer at once.
             try { state.Rebuild(prune: false); }
