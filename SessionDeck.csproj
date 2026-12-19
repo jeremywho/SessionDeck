@@ -34,6 +34,7 @@
   <ItemGroup>
     <Compile Remove="Tests/**" />
     <Compile Remove="tools/**" />
+    <Compile Remove="desktop/**" />
     <InternalsVisibleTo Include="SessionDeck.Tests" />
   </ItemGroup>
 
