@@ -1,0 +1,536 @@
+use std::ops::Range;
+
+use chrono::{Datelike, Local, TimeZone};
+use gpui_kit::component::Sizable;
+use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::prelude::*;
+use gpui_kit::{
+    AnyElement, CursorStyle, Entity, FontWeight, ListState, MouseButton, MouseDownEvent, MouseMoveEvent, SharedString,
+    Subscription, Window, div, list, px,
+};
+use sd_chat_core::display::{DisplayBlock, ToolOutput, ToolView};
+use sd_chat_core::model::{ChatState, ItemKey, QUIET_MS};
+
+use super::{ChatView, GripDrag, chosen_width, now_ms, set_chosen_width};
+use crate::theme::DeckPalette;
+
+pub const MIN_COLUMN_WIDTH: f32 = 480.0;
+pub const DEFAULT_COLUMN_WIDTH: f32 = 740.0;
+/// How far above the latest message the reader must be before the jump button shows.
+pub(super) const JUMP_AFTER: f32 = 240.0;
+
+/// A width the person chose, held to the narrowest a reading column may be.
+pub fn clamp_column_width(width: f32) -> f32 {
+    if width.is_finite() { width.max(MIN_COLUMN_WIDTH) } else { DEFAULT_COLUMN_WIDTH }
+}
+
+/// The column as drawn: the chosen width (or the default), never wider than the pane it sits in.
+pub fn column_width(chosen: Option<f32>, available: f32) -> f32 {
+    let width = chosen.map_or(DEFAULT_COLUMN_WIDTH, clamp_column_width);
+    if available.is_finite() && available > 0.0 { width.min(available) } else { width }
+}
+
+/// Rows whose text holds every word of `query`, case-insensitively, in row order.
+pub fn find_matches(texts: &[String], query: &str) -> Vec<usize> {
+    let words: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
+    if words.is_empty() {
+        return Vec::new();
+    }
+    texts
+        .iter()
+        .enumerate()
+        .filter(|(_, text)| {
+            let lower = text.to_lowercase();
+            words.iter().all(|w| lower.contains(w.as_str()))
+        })
+        .map(|(ix, _)| ix)
+        .collect()
+}
+
+fn tool_search_text(tool: &ToolView, out: &mut String) {
+    out.push_str(&tool.name);
+    out.push(' ');
+    out.push_str(&tool.brief);
+    out.push(' ');
+    match &tool.output {
+        ToolOutput::Verdict(t) | ToolOutput::Live(t) | ToolOutput::Block { text: t, .. } => out.push_str(t),
+        ToolOutput::None => {}
+    }
+    out.push('\n');
+}
+
+/// The words a row is found by.
+pub(super) fn block_search_text(block: &DisplayBlock<'_>) -> String {
+    let mut out = String::new();
+    match block {
+        DisplayBlock::TimeDivider { .. } => {}
+        DisplayBlock::User { message, .. } => out.push_str(&message.text),
+        DisplayBlock::AssistantText { block, .. } | DisplayBlock::Thinking { block, .. } => out.push_str(&block.text),
+        DisplayBlock::Note { note, .. } => {
+            out.push_str(&note.text);
+            if let Some(detail) = &note.detail {
+                out.push('\n');
+                out.push_str(detail);
+            }
+        }
+        DisplayBlock::ToolRun { tools, .. } => tools.iter().for_each(|t| tool_search_text(t, &mut out)),
+        DisplayBlock::Tool { tool, .. } => tool_search_text(tool, &mut out),
+        DisplayBlock::SwarmRoster { roster, .. } => {
+            out.push_str(&roster.title);
+            for m in &roster.members {
+                out.push(' ');
+                out.push_str(&m.name);
+                out.push(' ');
+                out.push_str(&m.role);
+            }
+        }
+        DisplayBlock::SwarmPost { post, .. } => {
+            out.push_str(&post.agent);
+            out.push(' ');
+            out.push_str(&post.text);
+        }
+    }
+    out
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Splice {
+    pub old: Range<usize>,
+    pub count: usize,
+}
+
+/// The one splice that turns `old` into `new` around what they share at both ends: an append, a prepended page
+/// and a removal are each a single splice, which keeps the list's scroll anchor where the reader left it.
+pub(super) fn key_splice(old: &[ItemKey], new: &[ItemKey]) -> Option<Splice> {
+    let prefix = old.iter().zip(new).take_while(|(a, b)| a == b).count();
+    if prefix == old.len() && prefix == new.len() {
+        return None;
+    }
+    let room = old.len().min(new.len()) - prefix;
+    let suffix = old.iter().rev().zip(new.iter().rev()).take(room).take_while(|(a, b)| a == b).count();
+    Some(Splice { old: prefix..old.len() - suffix, count: new.len() - prefix - suffix })
+}
+
+pub(super) fn distance_from_bottom(list: &ListState) -> f32 {
+    let max = f32::from(list.max_offset_for_scrollbar().y);
+    let at = -f32::from(list.scroll_px_offset_for_scrollbar().y);
+    (max - at).max(0.0)
+}
+
+/// `chat.js` `timeLabel`: the clock today, "Yesterday", a weekday within the week, else the date.
+pub(super) fn time_label(at: i64, now: i64, in_sentence: bool) -> String {
+    let (Some(when), Some(today)) = (Local.timestamp_millis_opt(at).single(), Local.timestamp_millis_opt(now).single()) else {
+        return String::new();
+    };
+    let clock = when.format("%-I:%M %p").to_string();
+    let days = (today.date_naive() - when.date_naive()).num_days();
+    if days <= 0 {
+        if in_sentence { clock } else { format!("Today {clock}") }
+    } else if days == 1 {
+        format!("{} {clock}", if in_sentence { "yesterday" } else { "Yesterday" })
+    } else if days < 7 {
+        format!("{} {clock}", when.format("%A"))
+    } else if when.year() != today.year() {
+        when.format("%b %-d, %Y, %-I:%M %p").to_string()
+    } else {
+        when.format("%b %-d, %-I:%M %p").to_string()
+    }
+}
+
+/// `chat.js` `since`: how long ago, in whole words.
+pub(super) fn since(at: i64, now: i64) -> String {
+    let count = |n: i64, unit: &str| format!("{n} {unit}{} ago", if n == 1 { "" } else { "s" });
+    let minutes = ((now - at) / 60_000).max(0);
+    if minutes < 60 {
+        return count(minutes.max(1), "minute");
+    }
+    if minutes < 24 * 60 {
+        return count(minutes / 60, "hour");
+    }
+    let days = minutes / (24 * 60);
+    if days < 60 {
+        count(days, "day")
+    } else if days < 730 {
+        count(days / 30, "month")
+    } else {
+        count(days / 365, "year")
+    }
+}
+
+/// `chat.js` `ago`: the short form the `/resume` picker uses.
+pub(super) fn ago(at: i64, now: i64) -> String {
+    let minutes = ((now - at) / 60_000).max(0);
+    if minutes < 1 {
+        "just now".into()
+    } else if minutes < 60 {
+        format!("{minutes}m ago")
+    } else if minutes < 24 * 60 {
+        format!("{}h ago", minutes / 60)
+    } else if minutes / (24 * 60) < 30 {
+        format!("{}d ago", minutes / (24 * 60))
+    } else {
+        Local.timestamp_millis_opt(at).single().map(|d| d.format("%b %-d, %Y").to_string()).unwrap_or_default()
+    }
+}
+
+/// The line under the conversation: what the session is doing, or how long it has been quiet.
+pub(super) fn status_line(state: ChatState, last_activity: Option<i64>, last_at: Option<i64>, exit: Option<i64>, now: i64) -> Option<String> {
+    match state {
+        ChatState::Busy => Some(match last_activity.filter(|&at| now - at >= QUIET_MS) {
+            Some(at) => format!("Working… last activity {}, {}", since(at, now), time_label(at, now, true)),
+            None => "Working…".into(),
+        }),
+        ChatState::Waiting => Some("Waiting for your answer".into()),
+        ChatState::Ended => Some(match exit {
+            Some(code) if code != 0 => format!("Session ended (exit {code})"),
+            _ => "Session ended".into(),
+        }),
+        ChatState::Idle => last_at.filter(|&at| now - at >= QUIET_MS).map(|at| since(at, now)),
+    }
+}
+
+pub(super) struct FindState {
+    pub open: bool,
+    pub input: Entity<InputState>,
+    pub matches: Vec<usize>,
+    pub current: usize,
+    pub query: String,
+}
+
+impl FindState {
+    pub fn new(window: &mut Window, cx: &mut Context<ChatView>) -> (Self, Vec<Subscription>) {
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder("Find in chat"));
+        let sub = cx.subscribe_in(&input, window, |this: &mut ChatView, _, event: &InputEvent, window, cx| match event {
+            InputEvent::Change => {
+                this.refind(cx);
+                this.find.current = 0;
+                this.reveal_match();
+                cx.notify();
+            }
+            InputEvent::PressEnter { shift, .. } => this.step_match(if *shift { -1 } else { 1 }, window, cx),
+            _ => {}
+        });
+        (Self { open: false, input, matches: Vec::new(), current: 0, query: String::new() }, vec![sub])
+    }
+}
+
+impl ChatView {
+    pub(super) fn refind(&mut self, cx: &mut Context<Self>) {
+        let query = self.find.input.read(cx).value().to_string();
+        let texts: Vec<String> = self.model.display_blocks().iter().map(block_search_text).collect();
+        self.find.matches = find_matches(&texts, &query);
+        self.find.query = query;
+        if self.find.current >= self.find.matches.len() {
+            self.find.current = 0;
+        }
+    }
+
+    fn reveal_match(&mut self) {
+        if let Some(&row) = self.find.matches.get(self.find.current) {
+            self.list.scroll_to_reveal_item(row);
+            self.follow_bottom = false;
+        }
+    }
+
+    pub(super) fn step_match(&mut self, delta: i32, _window: &mut Window, cx: &mut Context<Self>) {
+        let n = self.find.matches.len();
+        if n == 0 {
+            return;
+        }
+        let at = self.find.current as i64 + i64::from(delta);
+        self.find.current = at.rem_euclid(n as i64) as usize;
+        self.reveal_match();
+        cx.notify();
+    }
+
+    fn current_match_row(&self) -> Option<usize> {
+        if self.find.open { self.find.matches.get(self.find.current).copied() } else { None }
+    }
+
+    pub(super) fn render_row(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        self.prepare_row(ix, window, cx);
+        let p = DeckPalette::get(cx);
+        let Some(item) = self.model.items().get(ix) else { return div().into_any_element() };
+        let block = self.model.display_block(item);
+        let width = column_width(chosen_width(), f32::INFINITY);
+        let found = self.current_match_row() == Some(ix);
+        let content = self.render_block(ix, &block, &p, window, cx);
+        div()
+            .w_full()
+            .flex()
+            .justify_center()
+            .px_4()
+            .py(px(5.))
+            .child(
+                div()
+                    .w(px(width))
+                    .max_w_full()
+                    .min_w_0()
+                    .when(found, |d| d.border_l_2().border_color(p.chat_accent).pl_2())
+                    .child(content),
+            )
+            .into_any_element()
+    }
+
+    pub(super) fn render_transcript(&mut self, p: &DeckPalette, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let width = column_width(chosen_width(), f32::INFINITY);
+        let rows = list(self.list.clone(), cx.processor(|this: &mut ChatView, ix: usize, window, cx| this.render_row(ix, window, cx))).size_full();
+        let now = now_ms();
+        let status = status_line(self.model.state(), self.model.last_activity_ms(), self.model.last_at(), self.model.exit_code(), now);
+        let earlier = self.model.earlier() && self.model.history_ask().is_some();
+        let show_jump = !self.row_keys.is_empty() && (self.far_from_bottom || (self.has_unread_below && !self.follow_bottom));
+
+        div()
+            .id("chat-transcript")
+            .flex_1()
+            .min_h_0()
+            .relative()
+            .flex()
+            .flex_col()
+            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, window, _cx| this.drag_grip(event, window)))
+            .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, _| this.grip = None))
+            .when(earlier, |d| {
+                d.child(
+                    div().w_full().flex().justify_center().py_1().child(
+                        div()
+                            .id("chat-earlier")
+                            .px_3()
+                            .py_1()
+                            .rounded_full()
+                            .border_1()
+                            .border_color(p.chat_line)
+                            .bg(p.chat_raised)
+                            .text_xs()
+                            .text_color(p.chat_fg2)
+                            .cursor_pointer()
+                            .hover(|s| s.bg(p.chat_over).text_color(p.chat_fg))
+                            .child("Load earlier messages")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let Some(ask) = this.model.ask_earlier() {
+                                    this.send(&ask);
+                                    cx.notify();
+                                }
+                            })),
+                    ),
+                )
+            })
+            .child(div().flex_1().min_h_0().relative().child(rows).child(self.render_grips(width, p, cx)))
+            .when_some(status, |d, text| {
+                let busy = self.model.busy();
+                d.child(
+                    div().w_full().flex().justify_center().px_4().pb_1().child(
+                        div()
+                            .w(px(width))
+                            .max_w_full()
+                            .text_xs()
+                            .text_color(if busy { p.chat_fg2 } else { p.chat_fg3 })
+                            .child(text),
+                    ),
+                )
+            })
+            .when(self.find.open, |d| d.child(self.render_find_bar(p, cx)))
+            .when(show_jump, |d| d.child(self.render_jump(p, cx)))
+    }
+
+    fn render_grips(&self, width: f32, p: &DeckPalette, cx: &mut Context<Self>) -> impl IntoElement {
+        let grip = |id: &'static str, side: f32| {
+            div()
+                .id(id)
+                .absolute()
+                .top_0()
+                .bottom_0()
+                .w(px(8.))
+                .when(side < 0.0, |d| d.left(px(-4.)))
+                .when(side > 0.0, |d| d.right(px(-4.)))
+                .flex()
+                .justify_center()
+                .cursor(CursorStyle::ResizeLeftRight)
+                .child(div().w(px(2.)).h_full().rounded_full().group_hover("chat-grips", |s| s.bg(p.chat_line)))
+                .hover(|s| s.bg(p.chat_tint))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                        if event.click_count >= 2 {
+                            set_chosen_width(None);
+                            this.grip = None;
+                            this.list.remeasure();
+                            window.refresh();
+                        } else {
+                            let start = column_width(chosen_width(), f32::INFINITY);
+                            this.grip = Some(GripDrag { start_x: f32::from(event.position.x), start_width: start, side });
+                        }
+                        cx.stop_propagation();
+                    }),
+                )
+        };
+        div().absolute().inset_0().flex().justify_center().child(
+            div()
+                .group("chat-grips")
+                .relative()
+                .w(px(width))
+                .max_w_full()
+                .h_full()
+                .child(grip("chat-grip-left", -1.0))
+                .child(grip("chat-grip-right", 1.0)),
+        )
+    }
+
+    fn drag_grip(&mut self, event: &MouseMoveEvent, window: &mut Window) {
+        let Some(drag) = self.grip else { return };
+        if event.pressed_button != Some(MouseButton::Left) {
+            self.grip = None;
+            return;
+        }
+        let dx = f32::from(event.position.x) - drag.start_x;
+        set_chosen_width(Some(drag.start_width + 2.0 * drag.side * dx));
+        self.list.remeasure();
+        window.refresh();
+    }
+
+    fn render_find_bar(&self, p: &DeckPalette, cx: &mut Context<Self>) -> impl IntoElement {
+        let n = self.find.matches.len();
+        let counter = if self.find.query.trim().is_empty() {
+            String::new()
+        } else if n == 0 {
+            "No results".into()
+        } else {
+            format!("{} / {n}", self.find.current + 1)
+        };
+        let button = |id: &'static str, label: &'static str| {
+            div()
+                .id(id)
+                .px_2()
+                .py(px(2.))
+                .rounded_sm()
+                .text_xs()
+                .text_color(p.chat_fg2)
+                .cursor_pointer()
+                .hover(|s| s.bg(p.chat_over).text_color(p.chat_fg))
+                .child(label)
+        };
+        div()
+            .id("chat-find")
+            .absolute()
+            .top_2()
+            .right_4()
+            .flex()
+            .items_center()
+            .gap_1()
+            .p_1()
+            .rounded_md()
+            .border_1()
+            .border_color(p.chat_edge)
+            .bg(p.chat_raised)
+            .shadow_md()
+            .occlude()
+            .child(div().w(px(200.)).child(Input::new(&self.find.input).small()))
+            .child(div().min_w(px(64.)).text_xs().text_color(p.chat_fg3).child(counter))
+            .child(button("chat-find-prev", "Prev").on_click(cx.listener(|this, _, window, cx| this.step_match(-1, window, cx))))
+            .child(button("chat-find-next", "Next").on_click(cx.listener(|this, _, window, cx| this.step_match(1, window, cx))))
+            .child(button("chat-find-close", "×").on_click(cx.listener(|this, _, window, cx| this.close_find(window, cx))))
+    }
+
+    fn render_jump(&self, p: &DeckPalette, cx: &mut Context<Self>) -> impl IntoElement {
+        let unread = self.has_unread_below;
+        div().absolute().bottom_4().left_0().right_0().flex().justify_center().child(
+            div()
+                .id("chat-jump")
+                .relative()
+                .size(px(34.))
+                .rounded_full()
+                .border_1()
+                .border_color(p.chat_edge)
+                .bg(p.chat_raised)
+                .shadow_md()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_color(p.chat_fg)
+                .font_weight(FontWeight::MEDIUM)
+                .cursor_pointer()
+                .hover(|s| s.bg(p.chat_over))
+                .occlude()
+                .child("↓")
+                .when(unread, |d| d.child(div().absolute().top(px(1.)).right(px(1.)).size(px(9.)).rounded_full().bg(p.chat_accent)))
+                .tooltip(|window, cx| gpui_kit::component::tooltip::Tooltip::new("Jump to latest").build(window, cx))
+                .on_click(cx.listener(|this, _, _, cx| this.jump_to_latest(cx))),
+        )
+    }
+
+    pub(super) fn render_time_divider(&self, at_ms: i64, p: &DeckPalette) -> AnyElement {
+        div()
+            .w_full()
+            .flex()
+            .justify_center()
+            .py_1()
+            .text_xs()
+            .text_color(p.chat_fg3)
+            .child(SharedString::from(time_label(at_ms, now_ms(), false)))
+            .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn texts(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn find_matches_every_word_across_rows_case_insensitively() {
+        let rows = texts(&["Fix the Login bug", "", "Bash ls -la", "login page copy", "unrelated"]);
+        assert_eq!(find_matches(&rows, "login"), vec![0, 3]);
+        assert_eq!(find_matches(&rows, "LOGIN copy"), vec![3]);
+        assert_eq!(find_matches(&rows, "ls"), vec![2]);
+        assert!(find_matches(&rows, "   ").is_empty());
+        assert!(find_matches(&rows, "absent").is_empty());
+    }
+
+    #[test]
+    fn find_reads_the_text_of_every_kind_of_block() {
+        use sd_chat_core::model::ChatModel;
+        let mut model = ChatModel::new();
+        model.add_pending_user("where is the needle", vec![], vec![], vec![]);
+        model.add_note(sd_chat_core::model::Tone::Plain, "a haystack note");
+        let rows: Vec<String> = model.display_blocks().iter().map(block_search_text).collect();
+        assert_eq!(find_matches(&rows, "needle").len(), 1);
+        assert_eq!(find_matches(&rows, "haystack").len(), 1);
+    }
+
+    #[test]
+    fn the_column_is_never_narrower_than_480_unless_the_pane_is() {
+        assert_eq!(clamp_column_width(100.0), MIN_COLUMN_WIDTH);
+        assert_eq!(clamp_column_width(900.0), 900.0);
+        assert_eq!(clamp_column_width(f32::NAN), DEFAULT_COLUMN_WIDTH);
+        assert_eq!(column_width(None, 2000.0), DEFAULT_COLUMN_WIDTH);
+        assert_eq!(column_width(Some(10.0), 2000.0), MIN_COLUMN_WIDTH);
+        assert_eq!(column_width(Some(1500.0), 1000.0), 1000.0);
+        assert_eq!(column_width(Some(600.0), f32::INFINITY), 600.0);
+    }
+
+    #[test]
+    fn one_splice_covers_append_prepend_and_removal() {
+        assert_eq!(key_splice(&[1, 2], &[1, 2]), None);
+        assert_eq!(key_splice(&[1, 2], &[1, 2, 3, 4]), Some(Splice { old: 2..2, count: 2 }));
+        assert_eq!(key_splice(&[5, 6], &[3, 4, 5, 6]), Some(Splice { old: 0..0, count: 2 }));
+        assert_eq!(key_splice(&[1, 2, 3], &[1, 3]), Some(Splice { old: 1..2, count: 0 }));
+        assert_eq!(key_splice(&[1, 2, 3], &[]), Some(Splice { old: 0..3, count: 0 }));
+        assert_eq!(key_splice(&[1, 1], &[1, 1, 1]), Some(Splice { old: 2..2, count: 1 }));
+    }
+
+    #[test]
+    fn quiet_sessions_say_how_long_ago_in_words() {
+        let now = 10 * 86_400_000;
+        assert_eq!(since(now - 30_000, now), "1 minute ago");
+        assert_eq!(since(now - 5 * 60_000, now), "5 minutes ago");
+        assert_eq!(since(now - 3 * 3_600_000, now), "3 hours ago");
+        assert_eq!(ago(now - 10_000, now), "just now");
+        assert_eq!(ago(now - 2 * 3_600_000, now), "2h ago");
+        assert_eq!(status_line(ChatState::Busy, Some(now - 1_000), None, None, now).as_deref(), Some("Working…"));
+        assert!(status_line(ChatState::Busy, Some(now - 120_000), None, None, now).unwrap().starts_with("Working… last activity 2 minutes ago"));
+        assert_eq!(status_line(ChatState::Idle, None, Some(now - 1_000), None, now), None);
+        assert_eq!(status_line(ChatState::Ended, None, None, Some(3), now).as_deref(), Some("Session ended (exit 3)"));
+    }
+}
