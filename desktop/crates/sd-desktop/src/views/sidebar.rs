@@ -1,4 +1,4 @@
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -433,6 +433,8 @@ impl Render for DragPreview {
 enum DropOn {
     Row { host_id: String, group: String },
     Header(String),
+    /// The list below its last row: rows and headers take their own drops first.
+    Empty,
 }
 
 fn send(sink: &AppActionSink, cmd: AppCommand) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static {
@@ -573,7 +575,6 @@ pub struct SidebarView {
     zoom: f32,
     scroll: VirtualListScrollHandle,
     press: Rc<Cell<Option<Press>>>,
-    end_armed: Rc<RefCell<Option<String>>>,
     _state_changed: Subscription,
 }
 
@@ -593,7 +594,6 @@ impl SidebarView {
             zoom: 1.0,
             scroll: VirtualListScrollHandle::new(),
             press: Rc::default(),
-            end_armed: Rc::default(),
             _state_changed,
         };
         this.rebuild(cx);
@@ -646,6 +646,7 @@ impl SidebarView {
         let target = match on {
             DropOn::Row { group, .. } => (!group.is_empty()).then(|| group.clone()),
             DropOn::Header(name) => Some(name.clone()),
+            DropOn::Empty => None,
         };
         if let Some(groups) = move_to_group(&s.groups, row, target.as_deref()) {
             (self.sink)(AppCommand::UpdateGroups(groups));
@@ -662,6 +663,7 @@ impl SidebarView {
             (true, DropOn::Row { group, .. }) => {
                 reorder_groups(groups, &drag.name, (!group.is_empty()).then_some(group.as_str()), true)
             }
+            (true, DropOn::Empty) => reorder_groups(groups, &drag.name, None, false),
         };
         if let Some(groups) = next {
             (self.sink)(AppCommand::UpdateGroups(groups));
@@ -867,8 +869,7 @@ impl SidebarView {
     fn render_end_cell(&self, row: &DesktopSessionEntry, p: &DeckPalette) -> impl IntoElement {
         let host = row.host_id.clone();
         let exited = row.host_exited;
-        let (armed_down, armed_up) = (self.end_armed.clone(), self.end_armed.clone());
-        let (down_host, sink) = (host.clone(), self.sink.clone());
+        let sink = self.sink.clone();
         let red = p.red;
         div().w(self.z(END_WIDTH)).h_full().flex_none().flex().items_center().justify_center().child(
             div()
@@ -885,17 +886,11 @@ impl SidebarView {
                 .tooltip(move |window, cx| {
                     Tooltip::new(if exited { "Session ended — remove" } else { "End this session" }).build(window, cx)
                 })
-                // Handled on press and release, not click: the row's own click and drag must never see it,
-                // and a release that ends some other drag over the button must not end this session.
-                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                    *armed_down.borrow_mut() = Some(down_host.clone());
+                // The press stops here so the row never starts a click or a drag from it.
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(move |_, _, cx| {
+                    sink(if exited { AppCommand::RemoveSession(host.clone()) } else { AppCommand::EndSession(host.clone()) });
                     cx.stop_propagation();
-                })
-                .on_mouse_up(MouseButton::Left, move |_, _, cx| {
-                    if armed_up.borrow_mut().take().as_deref() == Some(host.as_str()) {
-                        sink(if exited { AppCommand::RemoveSession(host.clone()) } else { AppCommand::EndSession(host.clone()) });
-                        cx.stop_propagation();
-                    }
                 }),
         )
     }
@@ -1129,17 +1124,21 @@ impl Render for SidebarView {
                 .size_full(),
             )
             .child(Scrollbar::vertical(&self.scroll))
+            .on_drop(cx.listener(|this, drag: &DraggedSession, window, cx| this.drop_session(drag, &DropOn::Empty, window, cx)))
+            .on_drop(cx.listener(|this, drag: &DraggedGroup, window, cx| this.drop_group(drag, &DropOn::Empty, window, cx)))
         };
         div()
             .id("sd-sidebar")
+            .relative()
             .size_full()
             .flex()
             .flex_col()
             .bg(p.sidebar_bg)
             .text_color(p.fg)
             .child(self.render_column_bar(&p))
-            .child(list.child(self.render_zoom_layer()))
+            .child(list)
             .child(footer)
+            .child(self.render_zoom_layer())
     }
 }
 
