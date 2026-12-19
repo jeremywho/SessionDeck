@@ -177,8 +177,10 @@ impl ChatView {
         }
     }
 
-    fn answer_request(&mut self, request: ReqIdx, line: impl FnOnce(&sd_chat_core::model::Request) -> String, cx: &mut Context<Self>) {
-        let req = self.model.request(request).clone();
+    /// Answers by id, not index: a click runs against the frame last drawn, which can predate a snapshot that
+    /// started the conversation over and emptied or refilled the request list.
+    pub(super) fn answer_request(&mut self, request_id: &str, line: impl FnOnce(&sd_chat_core::model::Request) -> String, cx: &mut Context<Self>) {
+        let Some(req) = self.model.request_by_id(request_id).cloned() else { return };
         if !req.open || self.asks.sent.contains(&req.id) {
             return;
         }
@@ -192,23 +194,24 @@ impl ChatView {
         let req = self.model.request(request);
         let spent = self.asks.sent.contains(&req.id);
         let id = req.id.clone();
+        let (allow_id, always_id, deny_id) = (id.clone(), id.clone(), id.clone());
         let mut row = div().flex().flex_wrap().gap_2();
         row = row.child(
             primary_button(SharedString::from(format!("perm-{id}-allow")), "Allow", p)
                 .when(spent, |d| d.opacity(0.5))
-                .on_click(cx.listener(move |this, _, _, cx| this.answer_request(request, |r| Wire::allow(r, None, &[], None), cx))),
+                .on_click(cx.listener(move |this, _, _, cx| this.answer_request(&allow_id, |r| Wire::allow(r, None, &[], None), cx))),
         );
         if let Some(offer) = always {
             row = row.child(
                 plain_button(SharedString::from(format!("perm-{id}-always")), offer.label.clone(), p)
                     .when(spent, |d| d.opacity(0.5))
-                    .on_click(cx.listener(move |this, _, _, cx| this.answer_request(request, |r| Wire::allow(r, None, &r.suggestions, None), cx))),
+                    .on_click(cx.listener(move |this, _, _, cx| this.answer_request(&always_id, |r| Wire::allow(r, None, &r.suggestions, None), cx))),
             );
         }
         row = row.child(
             plain_button(SharedString::from(format!("perm-{id}-deny")), "Deny", p)
                 .when(spent, |d| d.opacity(0.5))
-                .on_click(cx.listener(move |this, _, _, cx| this.answer_request(request, |r| Wire::deny(r, None), cx))),
+                .on_click(cx.listener(move |this, _, _, cx| this.answer_request(&deny_id, |r| Wire::deny(r, None), cx))),
         );
         div()
             .flex()
@@ -385,7 +388,7 @@ impl ChatView {
         if open {
             let ready = answers_ready(&questions, &picks);
             let (submit_id, skip_id) = (format!("ask-{}-submit", tool.id), format!("ask-{}-skip", tool.id));
-            let (id_a, id_b) = (tool.id.clone(), request);
+            let (id_a, id_b) = (tool.id.clone(), req.map(|r| r.id.clone()));
             card = card.child(
                 div()
                     .flex()
@@ -396,7 +399,7 @@ impl ChatView {
                             .on_click(cx.listener(move |this, _, _, cx| this.send_answers(&id_a, cx))),
                     )
                     .child(plain_button(SharedString::from(skip_id), "Skip", p).on_click(cx.listener(move |this, _, _, cx| {
-                        if let Some(r) = id_b {
+                        if let Some(r) = &id_b {
                             this.answer_request(r, |r| Wire::deny(r, None), cx);
                         }
                     }))),
@@ -460,18 +463,20 @@ impl ChatView {
                 );
             }
             let (approve_id, keep_id) = (format!("plan-{}-approve", tool.id), format!("plan-{}-keep", tool.id));
+            let request_id = req.map(|r| r.id.clone());
+            let keep_request_id = request_id.clone();
             card = card.child(modes).child(
                 div()
                     .flex()
                     .gap_2()
                     .child(primary_button(SharedString::from(approve_id), "Approve plan", p).on_click(cx.listener(move |this, _, _, cx| {
-                        if let Some(r) = request {
+                        if let Some(r) = &request_id {
                             let mode = picked.clone();
                             this.answer_request(r, move |r| Wire::allow(r, None, &[json!({ "type": "setMode", "mode": mode, "destination": "session" })], None), cx);
                         }
                     })))
                     .child(plain_button(SharedString::from(keep_id), "Keep planning", p).on_click(cx.listener(move |this, _, _, cx| {
-                        if let Some(r) = request {
+                        if let Some(r) = &keep_request_id {
                             this.answer_request(r, |r| Wire::deny(r, Some(KEEP_PLANNING)), cx);
                         }
                     }))),

@@ -468,7 +468,7 @@ impl TerminalEmulator {
     /// Negative scrolls back into history, as xterm's `scrollLines`.
     pub fn scroll_lines(&mut self, delta: i32) {
         if delta != 0 {
-            self.term.scroll_display(Scroll::Delta(-delta));
+            self.term.scroll_display(Scroll::Delta(delta.saturating_neg()));
         }
     }
 
@@ -943,6 +943,18 @@ mod tests {
         t.scroll_to_bottom();
         assert_eq!(t.display_offset(), 0);
         assert_eq!(t.line_text(3).trim_end(), "20099");
+    }
+
+    #[test]
+    fn a_page_at_a_time_wheel_scrolls_to_the_ends_of_history() {
+        let mut t = TerminalEmulator::new(10, 5);
+        t.feed_bytes(&(0..50).map(|i| format!("{i}\r\n")).collect::<String>().into_bytes());
+        let history = t.history_size();
+        assert!(history > 0);
+        t.scroll_lines(i32::MIN);
+        assert_eq!(t.display_offset(), history);
+        t.scroll_lines(i32::MAX);
+        assert_eq!(t.display_offset(), 0);
     }
 
     #[test]

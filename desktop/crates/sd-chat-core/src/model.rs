@@ -646,6 +646,11 @@ impl ChatModel {
         &self.requests[idx]
     }
 
+    /// The request by its id; `None` once the conversation has started over without it.
+    pub fn request_by_id(&self, id: &str) -> Option<&Request> {
+        self.request_ids.get(id).and_then(|&r| self.requests.get(r))
+    }
+
     pub fn request_of(&self, tool: ToolIdx) -> Option<&Request> {
         self.tools[tool].request.map(|r| &self.requests[r])
     }

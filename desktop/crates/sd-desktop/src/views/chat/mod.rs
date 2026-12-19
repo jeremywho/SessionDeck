@@ -608,16 +608,53 @@ mod tests {
         }
     }
 
+    fn new_chat(cx: &mut gpui_test::VisualTestContext) -> Entity<ChatView> {
+        cx.update(|window, cx| {
+            let state = cx.new(|_| AppState::default());
+            let sink: AppActionSink = Arc::new(|_| {});
+            cx.new(|cx| ChatView::new(state, sink, window, cx))
+        })
+    }
+
+    fn permission(request_id: &str, tool_use_id: &str) -> Value {
+        serde_json::json!({ "type": "control_request", "request_id": request_id, "request": { "subtype": "can_use_tool", "tool_name": "Bash", "input": { "command": "ls" }, "tool_use_id": tool_use_id } })
+    }
+
+    #[test]
+    fn a_click_on_a_card_drawn_before_the_chat_started_over_answers_nothing() {
+        let mut app = TestAppContext::single();
+        app.update(gpui_kit::init);
+        let cx = app.add_empty_window();
+        let chat = new_chat(cx);
+        let sent = Arc::new(Mutex::new(Vec::<String>::new()));
+        chat.update(cx, |chat, _| {
+            let sink = sent.clone();
+            chat.callbacks.send_host_json = Arc::new(move |line| sink.lock().unwrap().push(line));
+            chat.connected = true;
+            chat.model.ingest_durable_line(&permission("r1", "t1"));
+            chat.model.reset();
+        });
+
+        let allow = |r: &sd_chat_core::model::Request| sd_chat_core::wire::Wire::allow(r, None, &[], None);
+        chat.update(cx, |chat, cx| chat.answer_request("r1", allow, cx));
+        assert!(sent.lock().unwrap().is_empty(), "the request is gone");
+
+        chat.update(cx, |chat, _| chat.model.ingest_durable_line(&permission("r2", "t2")));
+        chat.update(cx, |chat, cx| chat.answer_request("r1", allow, cx));
+        assert!(sent.lock().unwrap().is_empty(), "the request now in its place is not the one that was drawn");
+
+        chat.update(cx, |chat, cx| chat.answer_request("r2", allow, cx));
+        let sent = sent.lock().unwrap();
+        assert_eq!(sent.len(), 1);
+        assert!(sent[0].contains("r2"), "{}", sent[0]);
+    }
+
     #[test]
     fn a_wheel_scroll_up_leaves_the_tail_without_reading_the_list_mid_scroll() {
         let mut app = TestAppContext::single();
         app.update(gpui_kit::init);
         let cx = app.add_empty_window();
-        let chat = cx.update(|window, cx| {
-            let state = cx.new(|_| AppState::default());
-            let sink: AppActionSink = Arc::new(|_| {});
-            cx.new(|cx| ChatView::new(state, sink, window, cx))
-        });
+        let chat = new_chat(cx);
         chat.update(cx, |chat, _| chat.list.splice(0..0, 50));
         cx.draw(point(px(0.), px(0.)), size(px(400.), px(300.)), |_, cx| cx.new(|_| ListOnly(chat.clone())).into_any_element());
 
