@@ -76,7 +76,6 @@ pub struct DeckPalette {
     pub fg: Hsla,
     pub fg2: Hsla,
     pub fg3: Hsla,
-    pub bar: Hsla,
 
     pub accent: Hsla,
     pub unread: Hsla,
@@ -136,7 +135,6 @@ impl DeckPalette {
             fg: hex(0xE8E9EB),
             fg2: hex(0xA4A8AF),
             fg3: hex(0x6E7178),
-            bar: hex(0x6A6F78),
             accent: hex(0x4F9BF0),
             unread: hex(0xB388FF),
             unread_tint: hex(0x2A2440),
@@ -192,7 +190,6 @@ impl DeckPalette {
             fg: hex(0x1A1C1F),
             fg2: hex(0x585C64),
             fg3: hex(0x888D96),
-            bar: hex(0x9AA0A8),
             accent: hex(0x2F7FE0),
             unread: hex(0x6E3BD6),
             unread_tint: hex(0xEFE8FC),

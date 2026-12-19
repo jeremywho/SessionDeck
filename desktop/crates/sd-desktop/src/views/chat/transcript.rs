@@ -24,6 +24,10 @@ pub const CHAT_TEXT_SIZE: f32 = 16.0;
 pub const CHAT_LINE_HEIGHT: f32 = 1.65;
 pub const CODE_LINE_HEIGHT: f32 = 1.5;
 
+pub fn chat_body<E: Styled>(el: E) -> E {
+    el.text_size(px(CHAT_TEXT_SIZE)).line_height(relative(CHAT_LINE_HEIGHT))
+}
+
 /// Room above a row: the most where the turn changes hands, the least between one fold and the next.
 pub const EDGE_GAP: f32 = 16.0;
 pub const USER_GAP: f32 = 28.0;
@@ -302,12 +306,10 @@ impl ChatView {
             .px_4()
             .pt(px(gap))
             .child(
-                div()
+                chat_body(div())
                     .w(px(width))
                     .max_w_full()
                     .min_w_0()
-                    .text_size(px(CHAT_TEXT_SIZE))
-                    .line_height(relative(CHAT_LINE_HEIGHT))
                     .when(found, |d| d.border_l_2().border_color(p.chat_accent).pl_2())
                     .child(content),
             )
@@ -597,8 +599,31 @@ mod tests {
         assert_eq!(row_kind(&ItemBody::Time { at_ms: 0 }), RowKind::Other);
     }
 
+    struct OneLine {
+        body: bool,
+    }
+
+    impl Render for OneLine {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let markdown = gpui_kit::component::text::TextView::markdown("one-line", "A single line of prose.");
+            let holder = div().w(px(600.)).debug_selector(|| "chat-line".into()).child(markdown);
+            div().size_full().child(if self.body { chat_body(holder) } else { holder.text_sm() })
+        }
+    }
+
+    fn drawn_line_height(body: bool) -> f32 {
+        let mut app = gpui_test::TestAppContext::single();
+        app.update(gpui_kit::init);
+        let cx = app.add_empty_window();
+        cx.draw(gpui_kit::point(px(0.), px(0.)), gpui_kit::size(px(800.), px(200.)), |_, cx| cx.new(|_| OneLine { body }).into_any_element());
+        f32::from(cx.debug_bounds("chat-line").expect("the line is drawn").size.height)
+    }
+
     #[test]
-    fn the_conversation_reads_at_the_webview_size() {
-        assert_eq!((CHAT_TEXT_SIZE, CHAT_LINE_HEIGHT, CODE_LINE_HEIGHT), (16.0, 1.65, 1.5));
+    fn markdown_prose_takes_the_webview_size_and_leading() {
+        let body = drawn_line_height(true);
+        assert!((body - CHAT_TEXT_SIZE * CHAT_LINE_HEIGHT).abs() < 1.0, "one line of chat prose is {body}px tall");
+        let compact = drawn_line_height(false);
+        assert!((body - compact).abs() >= 2.0, "the old 14px prose ({compact}px) must measure differently");
     }
 }

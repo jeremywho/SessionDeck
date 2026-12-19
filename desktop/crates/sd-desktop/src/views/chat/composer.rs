@@ -26,7 +26,7 @@ use sd_chat_core::wire::{Attachment, AttachmentKind, ClientMessage, EFFORTS, Wir
 use serde_json::{Map, Value, json};
 
 use super::blocks::{diff_box, small_button};
-use super::transcript::{CHAT_LINE_HEIGHT, CHAT_TEXT_SIZE, ago};
+use super::transcript::{ago, chat_body};
 use super::{ChatView, keep_draft, now_ms};
 use crate::theme::{DeckPalette, mono_font};
 
@@ -1299,7 +1299,7 @@ impl ChatView {
             .capture_action(cx.listener(Self::on_escape))
             .children(self.render_menu(p, cx))
             .children(self.render_shelf(p, cx))
-            .child(div().w_full().text_size(px(CHAT_TEXT_SIZE)).line_height(relative(CHAT_LINE_HEIGHT)).child(textarea))
+            .child(chat_body(div()).w_full().child(textarea))
             .child(self.render_controls(p, window, cx))
             .children(self.render_picker(p, cx))
     }
