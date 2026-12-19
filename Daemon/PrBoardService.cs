@@ -148,15 +148,21 @@ internal sealed class PrBoardService : IDisposable
     public Board ToggleSection(string name)
     {
         if (string.IsNullOrEmpty(name)) return Current;
-        _mutateSettings(s => { if (!s.PrCollapsedSections.Remove(name)) s.PrCollapsedSections.Add(name); });
-        return Publish();
+        lock (_publishGate)
+        {
+            _mutateSettings(s => { if (!s.PrCollapsedSections.Remove(name)) s.PrCollapsedSections.Add(name); });
+            return Publish();
+        }
     }
 
     public Board ToggleSeries(string key)
     {
         if (string.IsNullOrEmpty(key)) return Current;
-        _mutateSettings(s => { if (!s.PrExpandedSeries.Remove(key)) s.PrExpandedSeries.Add(key); });
-        return Publish();
+        lock (_publishGate)
+        {
+            _mutateSettings(s => { if (!s.PrExpandedSeries.Remove(key)) s.PrExpandedSeries.Add(key); });
+            return Publish();
+        }
     }
 
     Task RequestGithub(bool force)
@@ -191,16 +197,20 @@ internal sealed class PrBoardService : IDisposable
             moved = heads != _heads;
             _heads = heads;
         }
-        Publish();
         if (moved) _ = _worktreePass.RunAsync();
+        Publish();
     }
 
-    /// <summary>Series that no longer exist are forgotten; settings are written only when one actually goes.</summary>
+    /// <summary>Series that no longer exist are forgotten; settings are written only when one actually goes. Settings
+    /// lists are only read and changed under <c>_publishGate</c>, so a build never enumerates one mid-change.</summary>
     void PruneExpandedSeries(IReadOnlyList<PullRequest> prs)
     {
         var live = PrBoardBuilder.SeriesKeys(prs);
-        if (!_getSettings().PrExpandedSeries.Any(k => !live.Contains(k))) return;
-        _mutateSettings(s => s.PrExpandedSeries.RemoveAll(k => !live.Contains(k)));
+        lock (_publishGate)
+        {
+            if (!_getSettings().PrExpandedSeries.Any(k => !live.Contains(k))) return;
+            _mutateSettings(s => s.PrExpandedSeries.RemoveAll(k => !live.Contains(k)));
+        }
     }
 
     async Task RefreshWorktreesAsync()

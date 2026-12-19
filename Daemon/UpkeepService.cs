@@ -24,6 +24,8 @@ internal sealed class UpkeepService : IDisposable
     public static readonly TimeSpan IdleBeforeRestart = TimeSpan.FromMinutes(2);
     public static readonly TimeSpan VersionsMaxAge = TimeSpan.FromMinutes(10);
     public static readonly TimeSpan TickInterval = TimeSpan.FromMinutes(1);
+    /// <summary>A host whose restart did not complete waits this long before it is tried again, like a failed Codex update.</summary>
+    public static readonly TimeSpan RetryFailedAfter = TimeSpan.FromHours(1);
 
     public const string ReasonCli = "cli";
     public const string ReasonHost = "host";
@@ -44,6 +46,7 @@ internal sealed class UpkeepService : IDisposable
     readonly Func<DateTime> _utcNow;
     readonly object _gate = new();
     readonly Action _onVersionsChanged;
+    readonly Dictionary<string, DateTime> _failedAt = new(StringComparer.Ordinal);
 
     Timer? _timer;
     Task _restart = Task.CompletedTask;
@@ -123,39 +126,50 @@ internal sealed class UpkeepService : IDisposable
     }
 
     /// <summary>
-    /// Restarts the first eligible host, if no restart is already running. Every ledger entry of that host is written
-    /// before the restart is attempted, so a CLI that still reports its old version afterwards, or a restart that fails,
-    /// cannot loop.
+    /// Restarts the first eligible host, if no restart is already running. Every reason that host was behind on is
+    /// recorded in the ledger once the restart succeeds, so a CLI that still reports its old version afterwards cannot
+    /// loop; a restart that does not complete records nothing and holds that host back for <see cref="RetryFailedAfter"/>
+    /// so it cannot block the hosts behind it.
     /// </summary>
     public Task RunCheckAsync(IReadOnlyList<UpkeepCandidate> candidates)
     {
-        List<UpkeepDecision> chosen;
         Task run;
         lock (_gate)
         {
             if (_disposed || !_restart.IsCompleted) return Task.CompletedTask;
+            var now = _utcNow();
             var decisions = SelectAutoRestarts(candidates, _ledger, _activeHostId, _desktopFocused, _autoRestartEnabled(),
-                _installedVersionOf, _utcNow(), null, _envTargetOf);
-            if (decisions.Count == 0) return Task.CompletedTask;
-            string hostId = decisions[0].HostId;
-            chosen = decisions.Where(d => d.HostId == hostId).ToList();
-            foreach (var d in chosen) _ledger.Record(d.SessionId, d.LedgerTarget, d.LedgerKind);
-            PerformanceLog.Write($"auto-restart host={hostId} session={chosen[0].SessionId} {string.Join(" ", chosen.Select(d => $"{d.Reason}={d.LedgerTarget}"))}");
-            run = Restart(chosen[0]);
+                _installedVersionOf, now, null, _envTargetOf);
+            var first = decisions.FirstOrDefault(d => !_failedAt.TryGetValue(d.HostId, out var at) || now - at >= RetryFailedAfter);
+            if (first == null) return Task.CompletedTask;
+            var chosen = decisions.Where(d => d.HostId == first.HostId).ToList();
+            PerformanceLog.Write($"auto-restart host={first.HostId} session={first.SessionId} {string.Join(" ", chosen.Select(d => $"{d.Reason}={d.LedgerTarget}"))}");
+            run = Restart(chosen);
             _restart = run;
         }
         return run;
     }
 
-    async Task Restart(UpkeepDecision decision)
+    async Task Restart(List<UpkeepDecision> chosen)
     {
         await Task.Yield();
-        try
-        {
-            if (!await _onRestart(decision).ConfigureAwait(false))
-                PerformanceLog.Write($"auto-restart host={decision.HostId} did not complete");
-        }
+        var decision = chosen[0];
+        bool ok = false;
+        try { ok = await _onRestart(decision).ConfigureAwait(false); }
         catch (Exception ex) { Log($"auto-restart host={decision.HostId} failed", ex); }
+        lock (_gate)
+        {
+            if (ok)
+            {
+                _failedAt.Remove(decision.HostId);
+                foreach (var d in chosen) _ledger.Record(d.SessionId, d.LedgerTarget, d.LedgerKind);
+            }
+            else
+            {
+                _failedAt[decision.HostId] = _utcNow();
+                PerformanceLog.Write($"auto-restart host={decision.HostId} did not complete; retry after {RetryFailedAfter.TotalMinutes:0}m");
+            }
+        }
     }
 
     /// <summary>

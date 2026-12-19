@@ -454,23 +454,25 @@ public class DaemonServicesTests
         }
     }
 
+    static UpkeepService UpkeepWith(TempLedger tmp, Func<UpkeepDecision, Task<bool>> onRestart, Func<DateTime> now) => new(
+        onRestart: onRestart,
+        autoRestartEnabled: () => true,
+        ledger: tmp.Open(),
+        installedVersionOf: InstalledOf,
+        envTargetOf: EnvOf,
+        refreshVersions: () => { },
+        codexNeedsUpdate: () => false,
+        ensureCodexCurrent: () => Task.FromResult(true),
+        refreshEnvironment: () => { },
+        utcNow: now);
+
     [Fact]
-    public async Task Upkeep_restarts_one_host_at_a_time_and_records_every_reason_first()
+    public async Task Upkeep_restarts_one_host_at_a_time_and_records_every_reason_once_it_succeeds()
     {
         using var tmp = new TempLedger();
         var restarts = new List<UpkeepDecision>();
         var release = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-        using var svc = new UpkeepService(
-            onRestart: d => { lock (restarts) restarts.Add(d); return release.Task; },
-            autoRestartEnabled: () => true,
-            ledger: tmp.Open(),
-            installedVersionOf: InstalledOf,
-            envTargetOf: EnvOf,
-            refreshVersions: () => { },
-            codexNeedsUpdate: () => false,
-            ensureCodexCurrent: () => Task.FromResult(true),
-            refreshEnvironment: () => { },
-            utcNow: () => T0);
+        using var svc = UpkeepWith(tmp, d => { lock (restarts) restarts.Add(d); return release.Task; }, () => T0);
         var candidates = new[] { Candidate("h1", "s1", version: "2.0.0", envBehind: true), Candidate("h2", "s2", version: "2.0.0") };
 
         var first = svc.RunCheckAsync(candidates);
@@ -478,19 +480,45 @@ public class DaemonServicesTests
         await svc.RunCheckAsync(candidates);
 
         Assert.Equal("h1", Assert.Single(restarts).HostId);
+        Assert.False(tmp.Open().Done("s1", Installed, AutoRestartLedger.Cli));
+
+        release.SetResult(true);
+        await first;
         var persisted = tmp.Open();
         Assert.True(persisted.Done("s1", Installed, AutoRestartLedger.Cli));
         Assert.True(persisted.Done("s1", EnvOf(SessionProvider.Claude), AutoRestartLedger.EnvKind(SessionProvider.Claude)));
         Assert.False(persisted.Done("s2", Installed, AutoRestartLedger.Cli));
 
-        release.SetResult(true);
-        await first;
         await svc.RunCheckAsync(candidates);
-        await WaitUntil(() => { lock (restarts) return restarts.Count == 2; });
-        Assert.Equal("h2", restarts[1].HostId);
-
+        Assert.Equal(new[] { "h1", "h2" }, restarts.Select(d => d.HostId));
         await svc.RunCheckAsync(candidates);
         Assert.Equal(2, restarts.Count);
+    }
+
+    [Fact]
+    public async Task Upkeep_a_restart_that_fails_records_nothing_and_backs_off_without_blocking_others()
+    {
+        using var tmp = new TempLedger();
+        var now = T0;
+        var restarts = new List<string>();
+        using var svc = UpkeepWith(tmp, d =>
+        {
+            lock (restarts) restarts.Add(d.HostId);
+            return d.HostId == "h1" ? Task.FromResult(false) : throw new InvalidOperationException("spawn failed");
+        }, () => now);
+        var candidates = new[] { Candidate("h1", "s1", version: "2.0.0"), Candidate("h2", "s2", version: "2.0.0") };
+
+        await svc.RunCheckAsync(candidates);
+        Assert.False(tmp.Open().Done("s1", Installed, AutoRestartLedger.Cli));
+
+        await svc.RunCheckAsync(candidates);
+        Assert.False(tmp.Open().Done("s2", Installed, AutoRestartLedger.Cli));
+        await svc.RunCheckAsync(candidates);
+        Assert.Equal(new[] { "h1", "h2" }, restarts);
+
+        now = T0 + UpkeepService.RetryFailedAfter;
+        await svc.RunCheckAsync(candidates);
+        Assert.Equal(new[] { "h1", "h2", "h1" }, restarts);
     }
 
     [Fact]
@@ -498,17 +526,7 @@ public class DaemonServicesTests
     {
         using var tmp = new TempLedger();
         int restarts = 0;
-        using var svc = new UpkeepService(
-            onRestart: _ => { Interlocked.Increment(ref restarts); return Task.FromResult(true); },
-            autoRestartEnabled: () => true,
-            ledger: tmp.Open(),
-            installedVersionOf: InstalledOf,
-            envTargetOf: EnvOf,
-            refreshVersions: () => { },
-            codexNeedsUpdate: () => false,
-            ensureCodexCurrent: () => Task.FromResult(true),
-            refreshEnvironment: () => { },
-            utcNow: () => T0);
+        using var svc = UpkeepWith(tmp, _ => { Interlocked.Increment(ref restarts); return Task.FromResult(true); }, () => T0);
         var candidates = new[] { Candidate("h1", "s1", version: "2.0.0") };
 
         svc.SetDesktopFocus("h1", focused: true);
