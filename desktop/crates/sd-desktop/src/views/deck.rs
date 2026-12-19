@@ -30,7 +30,7 @@ pub const FLYOUT_MAX_SHARE: f64 = 0.8;
 pub const FLYOUT_DEFAULT_SHARE: f64 = 0.4;
 pub const EMPTY_HINT: &str = "Open a session from the list or click + to start a new one";
 pub const DEFAULT_LAUNCH_PROVIDER: &str = "Agy";
-const EDGE_LABEL_CHARS: usize = 18;
+const EDGE_LABEL_CHARS: usize = 15;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MarkTone {
@@ -102,6 +102,31 @@ pub fn dragged_fractions(fractions: &[f64], drag: &DividerDrag, pointer: f64) ->
     out
 }
 
+/// The fractions to draw: the held divider's preview, else a released preview until the app state
+/// has taken it (a released drag would otherwise snap back for a frame). The flag says whether the
+/// released preview is still pending.
+pub fn shown_fractions(snapshot: &[f64], held: Option<&[f64]>, released: Option<(&[f64], &[f64])>) -> (Vec<f64>, bool) {
+    if let Some(held) = held {
+        return (held.to_vec(), released.is_some());
+    }
+    match released {
+        Some((before, after)) if before == snapshot && after.len() == snapshot.len() => (after.to_vec(), true),
+        _ => (snapshot.to_vec(), false),
+    }
+}
+
+/// The index `MoveTab` takes for a tab dropped on the tab at `to`, as `DeckPane.Tab_Drop`: the right
+/// half of the target lands after it, allowing for the dragged tab leaving its own column.
+pub fn tab_drop_index(from_in_column: Option<usize>, to: usize, after: bool) -> usize {
+    match from_in_column {
+        Some(from) if after && to < from => to + 1,
+        Some(from) if !after && to > from => to - 1,
+        Some(_) => to,
+        None if after => to + 1,
+        None => to,
+    }
+}
+
 pub fn divider_positions(fractions: &[f64]) -> Vec<f64> {
     let shares = tab_strip_widths(fractions, 1.0);
     let mut at = 0.0;
@@ -143,11 +168,105 @@ pub struct DropHint {
     pub side: DropSide,
     pub left: f32,
     pub right: f32,
+    pub column_drag: bool,
 }
 
 pub fn drop_hint(pinned: usize, is_pr_pane: bool, offset: f32, width: f32) -> DropHint {
     let t = drop_target(&[DropColumn { fraction: 1.0, is_pr_pane }], f64::from(offset), f64::from(width));
-    DropHint { pinned, side: t.side, left: t.left as f32, right: t.right as f32 }
+    DropHint { pinned, side: t.side, left: t.left as f32, right: t.right as f32, column_drag: false }
+}
+
+/// A spacer or PR column only lands before or after another (`DeckModel::drop_spacer`), so its
+/// preview splits at the middle.
+pub fn column_drop_hint(pinned: usize, offset: f32, width: f32) -> DropHint {
+    DropHint { column_drag: true, ..drop_hint(pinned, true, offset, width) }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HideTimer {
+    Start(usize),
+    Cancel,
+}
+
+/// Hover and stickiness of the edge flyout, after `deck.html`'s `showFly` and `scheduleHide`. Each
+/// `open` argument is the flyout as the app state has it, which trails this view's own commands by a
+/// dispatch, so nothing here takes a closed reading as proof that a requested flyout was closed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FlyoutHover {
+    by_hover: Option<usize>,
+    edge: bool,
+    panel: bool,
+    drawn: Option<usize>,
+}
+
+impl FlyoutHover {
+    pub fn is_sticky(&self, open: Option<usize>) -> bool {
+        open.is_some() && self.by_hover != open
+    }
+
+    pub fn enter_tab(&mut self, gi: usize, open: Option<usize>) -> Option<AppCommand> {
+        if open == Some(gi) || (open.is_none() && self.by_hover == Some(gi)) {
+            return None;
+        }
+        self.by_hover = if self.is_sticky(open) { None } else { Some(gi) };
+        Some(AppCommand::OpenFlyout(Some(gi)))
+    }
+
+    pub fn click_tab(&mut self, gi: usize, open: Option<usize>) -> Option<AppCommand> {
+        self.by_hover = None;
+        (open != Some(gi)).then_some(AppCommand::OpenFlyout(Some(gi)))
+    }
+
+    pub fn set_edge(&mut self, hovered: bool) -> HideTimer {
+        self.edge = hovered;
+        self.timer()
+    }
+
+    pub fn set_panel(&mut self, hovered: bool) -> HideTimer {
+        self.panel = hovered;
+        self.timer()
+    }
+
+    fn timer(&self) -> HideTimer {
+        match self.by_hover {
+            Some(gi) if !self.edge && !self.panel => HideTimer::Start(gi),
+            _ => HideTimer::Cancel,
+        }
+    }
+
+    pub fn grace_over(&mut self, target: usize, open: Option<usize>) -> Option<AppCommand> {
+        if self.edge || self.panel || self.by_hover != Some(target) {
+            return None;
+        }
+        self.by_hover = None;
+        (open.is_none() || open == Some(target)).then_some(AppCommand::OpenFlyout(None))
+    }
+
+    pub fn press_inside(&mut self) {
+        self.by_hover = None;
+    }
+
+    pub fn press_outside(&mut self, open: Option<usize>) -> Option<AppCommand> {
+        if self.edge { None } else { self.close(open) }
+    }
+
+    pub fn close(&mut self, open: Option<usize>) -> Option<AppCommand> {
+        let requested = self.by_hover.take();
+        (open.is_some() || requested.is_some()).then_some(AppCommand::OpenFlyout(None))
+    }
+
+    /// What a frame drew. Hover state is dropped only when a drawn flyout goes away: a flyout
+    /// requested but not yet in the app state is drawn as none and must stay hover-opened.
+    pub fn drawn(&mut self, shown: Option<usize>, has_edge: bool) {
+        if self.drawn.is_some() && shown.is_none() {
+            self.by_hover = None;
+            self.panel = false;
+        }
+        if !has_edge {
+            self.edge = false;
+        }
+        self.drawn = shown;
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -459,11 +578,10 @@ pub struct DeckView {
     pr_pane: Entity<PrPaneView>,
     pane_renderer: PaneRenderer,
     divider: Option<DividerState>,
+    released: Option<(Vec<f64>, Vec<f64>)>,
     drop: Option<DropHint>,
-    /// The flyout this view opened on hover; any other open flyout is sticky.
-    hover_flyout: Option<usize>,
-    edge_hovered: bool,
-    flyout_hovered: bool,
+    tab_target: Option<(String, bool)>,
+    flyout: FlyoutHover,
     hide_task: Option<Task<()>>,
     _state_changed: Subscription,
 }
@@ -478,10 +596,10 @@ impl DeckView {
             pr_pane,
             pane_renderer: fallback_renderer(),
             divider: None,
+            released: None,
             drop: None,
-            hover_flyout: None,
-            edge_hovered: false,
-            flyout_hovered: false,
+            tab_target: None,
+            flyout: FlyoutHover::default(),
             hide_task: None,
             _state_changed,
         }
@@ -507,6 +625,7 @@ impl DeckView {
         let state = self.state.read(cx);
         let base = state.deck.pinned_fractions();
         if let Some(drag) = state.deck.begin_divider_drag(left) {
+            self.released = None;
             self.divider = Some(DividerState { drag, fractions: base.clone(), base });
             cx.notify();
         }
@@ -525,16 +644,16 @@ impl DeckView {
     fn end_divider(&mut self, cx: &mut Context<Self>) {
         if let Some(d) = self.divider.take() {
             if d.fractions != d.base {
-                (self.sink)(AppCommand::ApplyFractions(d.fractions));
+                (self.sink)(AppCommand::ApplyFractions(d.fractions.clone()));
+                self.released = Some((d.base, d.fractions));
             }
             cx.notify();
         }
     }
 
-    fn track_drop(&mut self, pinned: usize, is_pr_pane: bool, at: Point<Pixels>, bounds: Bounds<Pixels>, cx: &mut Context<Self>) {
+    fn track_drop(&mut self, pinned: usize, hint: impl Fn(f32, f32) -> DropHint, at: Point<Pixels>, bounds: Bounds<Pixels>, cx: &mut Context<Self>) {
         let next = if bounds.contains(&at) {
-            let offset = f32::from(at.x - bounds.left());
-            Some(drop_hint(pinned, is_pr_pane, offset, f32::from(bounds.size.width)))
+            Some(hint(f32::from(at.x - bounds.left()), f32::from(bounds.size.width)))
         } else if self.drop.is_some_and(|h| h.pinned == pinned) {
             None
         } else {
@@ -552,80 +671,90 @@ impl DeckView {
         side
     }
 
-    fn hover_edge_tab(&mut self, gi: usize, cx: &mut Context<Self>) {
-        self.hide_task = None;
-        let open = self.state.read(cx).active_flyout;
-        if open == Some(gi) {
+    fn track_tab(&mut self, host_id: &str, at: Point<Pixels>, bounds: Bounds<Pixels>, cx: &mut Context<Self>) {
+        let next = if bounds.contains(&at) {
+            Some((host_id.to_string(), at.x > bounds.left() + bounds.size.width / 2.0))
+        } else if self.tab_target.as_ref().is_some_and(|(h, _)| h == host_id) {
+            None
+        } else {
             return;
+        };
+        if next != self.tab_target {
+            self.tab_target = next;
+            cx.notify();
         }
-        let sticky = open.is_some() && self.hover_flyout != open;
-        self.hover_flyout = if sticky { None } else { Some(gi) };
-        (self.sink)(AppCommand::OpenFlyout(Some(gi)));
     }
 
-    fn click_edge_tab(&mut self, gi: usize, cx: &mut Context<Self>) {
-        self.hide_task = None;
-        self.hover_flyout = None;
-        if self.state.read(cx).active_flyout != Some(gi) {
-            (self.sink)(AppCommand::OpenFlyout(Some(gi)));
+    fn open_flyout(&self, cx: &App) -> Option<usize> {
+        self.state.read(cx).active_flyout
+    }
+
+    fn send_flyout(&mut self, command: Option<AppCommand>, cx: &mut Context<Self>) {
+        if let Some(command) = command {
+            (self.sink)(command);
         }
         cx.notify();
     }
 
+    fn apply_timer(&mut self, timer: HideTimer, cx: &mut Context<Self>) {
+        self.hide_task = match timer {
+            HideTimer::Cancel => None,
+            HideTimer::Start(target) => Some(cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(FLYOUT_GRACE).await;
+                this.update(cx, |this, cx| {
+                    this.hide_task = None;
+                    let open = this.open_flyout(cx);
+                    let command = this.flyout.grace_over(target, open);
+                    this.send_flyout(command, cx);
+                })
+                .ok();
+            })),
+        };
+    }
+
+    fn hover_edge_tab(&mut self, gi: usize, cx: &mut Context<Self>) {
+        self.hide_task = None;
+        let open = self.open_flyout(cx);
+        let command = self.flyout.enter_tab(gi, open);
+        self.send_flyout(command, cx);
+    }
+
+    fn click_edge_tab(&mut self, gi: usize, cx: &mut Context<Self>) {
+        self.hide_task = None;
+        let open = self.open_flyout(cx);
+        let command = self.flyout.click_tab(gi, open);
+        self.send_flyout(command, cx);
+    }
+
     fn set_edge_hover(&mut self, hovered: bool, cx: &mut Context<Self>) {
-        self.edge_hovered = hovered;
-        self.schedule_hide(cx);
+        let timer = self.flyout.set_edge(hovered);
+        self.apply_timer(timer, cx);
     }
 
     fn set_flyout_hover(&mut self, hovered: bool, cx: &mut Context<Self>) {
-        self.flyout_hovered = hovered;
-        self.schedule_hide(cx);
-    }
-
-    fn schedule_hide(&mut self, cx: &mut Context<Self>) {
-        if self.edge_hovered || self.flyout_hovered {
-            self.hide_task = None;
-            return;
-        }
-        let open = self.state.read(cx).active_flyout;
-        if open.is_none() || self.hover_flyout != open {
-            return;
-        }
-        self.hide_task = Some(cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(FLYOUT_GRACE).await;
-            this.update(cx, |this, cx| this.hide_if_idle(open, cx)).ok();
-        }));
-    }
-
-    fn hide_if_idle(&mut self, open: Option<usize>, cx: &mut Context<Self>) {
-        self.hide_task = None;
-        if self.edge_hovered || self.flyout_hovered || self.hover_flyout != open {
-            return;
-        }
-        if self.state.read(cx).active_flyout == open {
-            self.hover_flyout = None;
-            (self.sink)(AppCommand::OpenFlyout(None));
-        }
+        let timer = self.flyout.set_panel(hovered);
+        self.apply_timer(timer, cx);
     }
 
     fn make_flyout_sticky(&mut self) {
-        self.hover_flyout = None;
+        self.flyout.press_inside();
         self.hide_task = None;
     }
 
     fn click_outside_flyout(&mut self, cx: &mut Context<Self>) {
-        if self.edge_hovered {
-            return;
+        let open = self.open_flyout(cx);
+        let command = self.flyout.press_outside(open);
+        if command.is_some() {
+            self.hide_task = None;
         }
-        self.close_flyout(cx);
+        self.send_flyout(command, cx);
     }
 
     fn close_flyout(&mut self, cx: &mut Context<Self>) {
-        self.hover_flyout = None;
         self.hide_task = None;
-        if self.state.read(cx).active_flyout.is_some() {
-            (self.sink)(AppCommand::OpenFlyout(None));
-        }
+        let open = self.open_flyout(cx);
+        let command = self.flyout.close(open);
+        self.send_flyout(command, cx);
     }
 
     fn render_launcher(&self, id: SharedString, menu: Vec<MenuEntry>, default: Vec<AppCommand>, p: &DeckPalette) -> impl IntoElement {
@@ -649,7 +778,7 @@ impl DeckView {
             .context_menu(menu_of(menu, self.sink.clone()))
     }
 
-    fn render_tab(&self, col: &ColumnView, index: usize, tab: &TabItem, snap: &DeckSnapshot, p: &DeckPalette) -> AnyElement {
+    fn render_tab(&self, col: &ColumnView, index: usize, tab: &TabItem, snap: &DeckSnapshot, p: &DeckPalette, cx: &mut Context<Self>) -> AnyElement {
         let gi = col.gi;
         let is_active = col.active.as_deref() == Some(tab.host_id.as_str());
         let foreground = is_active && snap.focused == Some(gi);
@@ -671,6 +800,8 @@ impl DeckView {
         };
         let (activate, middle, close, moved) = (self.sink.clone(), self.sink.clone(), self.sink.clone(), self.sink.clone());
         let drop_border = p.blue;
+        let (h4, h5) = (tab.host_id.clone(), tab.host_id.clone());
+        let column_hosts: Vec<String> = col.tabs.iter().map(|t| t.host_id.clone()).collect();
         let (h1, h2, h3) = (tab.host_id.clone(), tab.host_id.clone(), tab.host_id.clone());
         let dragged = DraggedTab { host_id: tab.host_id.clone(), title: title.clone() };
         let close_button = div()
@@ -727,10 +858,16 @@ impl DeckView {
             })
             .on_drag(dragged, |drag, _, _, cx| cx.new(|_| drag.clone()))
             .drag_over::<DraggedTab>(move |s, _, _, _| s.border_color(drop_border))
-            .on_drop(move |drag: &DraggedTab, _, cx| {
+            .on_drag_move::<DraggedTab>(cx.listener(move |this, e: &DragMoveEvent<DraggedTab>, _, cx| {
+                this.track_tab(&h4, e.event.position, e.bounds, cx)
+            }))
+            .on_drop(cx.listener(move |this, drag: &DraggedTab, _, cx| {
                 cx.stop_propagation();
-                moved(AppCommand::MoveTab { host_id: drag.host_id.clone(), group_idx: gi, index });
-            })
+                let after = this.tab_target.take().is_some_and(|(h, after)| h == h5 && after);
+                let from = column_hosts.iter().position(|h| *h == drag.host_id);
+                let to = tab_drop_index(from, index, after);
+                moved(AppCommand::MoveTab { host_id: drag.host_id.clone(), group_idx: gi, index: to });
+            }))
             .context_menu(menu_of(tab_menu(tab, gi, &session_id, &cwd), self.sink.clone()))
             .into_any_element()
     }
@@ -748,10 +885,10 @@ impl DeckView {
             .border_color(p.border2)
     }
 
-    fn render_tab_strip(&self, col: &ColumnView, snap: &DeckSnapshot, p: &DeckPalette) -> AnyElement {
+    fn render_tab_strip(&self, col: &ColumnView, snap: &DeckSnapshot, p: &DeckPalette, cx: &mut Context<Self>) -> AnyElement {
         let gi = col.gi;
         let tabs: Vec<AnyElement> =
-            col.tabs.iter().enumerate().map(|(i, t)| self.render_tab(col, i, t, snap, p)).collect();
+            col.tabs.iter().enumerate().map(|(i, t)| self.render_tab(col, i, t, snap, p, cx)).collect();
         let end = col.tabs.len();
         let moved = self.sink.clone();
         let menu = launcher_menu(&snap.launch_menu(Some(gi), col.active.as_deref()));
@@ -863,59 +1000,76 @@ impl DeckView {
         }
     }
 
-    fn render_drop_layer(&self, col: &ColumnView, p: &DeckPalette, cx: &mut Context<Self>) -> AnyElement {
+    fn hint_box(&self, pinned: usize, column_drag: bool, p: &DeckPalette) -> Option<gpui_kit::Div> {
+        let h = self.drop.filter(|h| h.pinned == pinned && h.column_drag == column_drag)?;
+        Some(
+            div()
+                .absolute()
+                .top_0()
+                .bottom_0()
+                .left(px(h.left))
+                .w(px((h.right - h.left).max(0.0)))
+                .rounded(px(4.))
+                .border_1()
+                .border_color(p.blue.opacity(0.7))
+                .bg(p.blue.opacity(0.16)),
+        )
+    }
+
+    /// Over the pane only, so a tab dropped on the strip still reorders.
+    fn render_tab_drop_layer(&self, col: &ColumnView, p: &DeckPalette, cx: &mut Context<Self>) -> AnyElement {
         let (pinned, is_pr) = (col.pinned, col.kind == ColumnKind::Pr);
-        let hint = self.drop.filter(|h| h.pinned == pinned);
         div()
-            .id(SharedString::from(format!("sd-drop-{}", col.gi)))
+            .id(SharedString::from(format!("sd-drop-tab-{}", col.gi)))
             .absolute()
             .inset_0()
             .on_drag_move::<DraggedTab>(cx.listener(move |this, e: &DragMoveEvent<DraggedTab>, _, cx| {
-                this.track_drop(pinned, is_pr, e.event.position, e.bounds, cx)
-            }))
-            .on_drag_move::<DraggedColumn>(cx.listener(move |this, e: &DragMoveEvent<DraggedColumn>, _, cx| {
-                this.track_drop(pinned, is_pr, e.event.position, e.bounds, cx)
+                let hint = move |offset, width| drop_hint(pinned, is_pr, offset, width);
+                this.track_drop(pinned, hint, e.event.position, e.bounds, cx)
             }))
             .on_drop(cx.listener(move |this, drag: &DraggedTab, _, cx| {
                 let side = this.take_side(pinned);
                 (this.sink)(AppCommand::DropTab { host_id: drag.host_id.clone(), pinned_group: pinned, side });
                 cx.notify();
             }))
+            .children(self.hint_box(pinned, false, p))
+            .into_any_element()
+    }
+
+    fn render_column_drop_layer(&self, col: &ColumnView, p: &DeckPalette, cx: &mut Context<Self>) -> AnyElement {
+        let pinned = col.pinned;
+        div()
+            .id(SharedString::from(format!("sd-drop-column-{}", col.gi)))
+            .absolute()
+            .inset_0()
+            .on_drag_move::<DraggedColumn>(cx.listener(move |this, e: &DragMoveEvent<DraggedColumn>, _, cx| {
+                let hint = move |offset, width| column_drop_hint(pinned, offset, width);
+                this.track_drop(pinned, hint, e.event.position, e.bounds, cx)
+            }))
             .on_drop(cx.listener(move |this, drag: &DraggedColumn, _, cx| {
                 let side = this.take_side(pinned);
                 (this.sink)(AppCommand::DropSpacer { group_idx: drag.pinned_idx, pinned_group: pinned, side });
                 cx.notify();
             }))
-            .when_some(hint, |d, h| {
-                d.child(
-                    div()
-                        .absolute()
-                        .top_0()
-                        .bottom_0()
-                        .left(px(h.left))
-                        .w(px((h.right - h.left).max(0.0)))
-                        .rounded(px(4.))
-                        .border_1()
-                        .border_color(p.blue.opacity(0.7))
-                        .bg(p.blue.opacity(0.16)),
-                )
-            })
+            .children(self.hint_box(pinned, true, p))
             .into_any_element()
     }
 
     fn render_column(&self, col: &ColumnView, share: f64, snap: &DeckSnapshot, dragging: bool, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let p = DeckPalette::get(cx);
         let header = match col.kind {
-            ColumnKind::Tabs => self.render_tab_strip(col, snap, &p),
+            ColumnKind::Tabs => self.render_tab_strip(col, snap, &p, cx),
             ColumnKind::Spacer => self.render_spacer_strip(col, snap, &p),
             ColumnKind::Pr => self.render_pr_strip(col, snap, &p),
         };
         let focus = (snap.focused != Some(col.gi)).then(|| col.active.clone()).flatten();
         let sink = self.sink.clone();
         let pane = self.render_pane(col, &p, window, cx);
-        let drop_layer = dragging.then(|| self.render_drop_layer(col, &p, cx));
+        let tab_layer = dragging.then(|| self.render_tab_drop_layer(col, &p, cx));
+        let column_layer = dragging.then(|| self.render_column_drop_layer(col, &p, cx));
         div()
             .id(SharedString::from(format!("sd-col-{}", col.gi)))
+            .relative()
             .flex_none()
             .w(relative(share as f32))
             .h_full()
@@ -935,8 +1089,9 @@ impl DeckView {
                         d.capture_any_mouse_down(move |_, _, _| sink(AppCommand::ActivateTab(host_id.clone())))
                     })
                     .child(pane)
-                    .children(drop_layer),
+                    .children(tab_layer),
             )
+            .children(column_layer)
             .into_any_element()
     }
 
@@ -1216,21 +1371,21 @@ impl Render for DeckView {
         let dragging = cx.has_active_drag();
         if !dragging {
             self.drop = None;
+            self.tab_target = None;
         }
         if self.divider.as_ref().is_some_and(|d| d.base.len() != snap.pinned.len()) {
             self.divider = None;
         }
         let flyout = snap.flyout.and_then(|gi| snap.unpinned.iter().find(|c| c.gi == gi));
-        if flyout.is_none() {
-            self.flyout_hovered = false;
-            self.hover_flyout = None;
-        }
-        if snap.unpinned.is_empty() {
-            self.edge_hovered = false;
-        }
+        self.flyout.drawn(flyout.map(|c| c.gi), !snap.unpinned.is_empty());
 
         let base: Vec<f64> = snap.pinned.iter().map(|c| c.fraction).collect();
-        let fractions = self.divider.as_ref().map_or(base, |d| d.fractions.clone());
+        let held = self.divider.as_ref().map(|d| d.fractions.as_slice());
+        let released = self.released.as_ref().map(|(before, after)| (before.as_slice(), after.as_slice()));
+        let (fractions, pending) = shown_fractions(&base, held, released);
+        if !pending {
+            self.released = None;
+        }
         let shares = tab_strip_widths(&fractions, 1.0);
         let pinned_total: f64 = snap.pinned.iter().map(|c| c.fraction).sum();
 
@@ -1512,12 +1667,148 @@ mod tests {
 
     #[test]
     fn a_drop_highlight_splits_at_the_outer_quarter_or_the_pr_middle() {
-        assert_eq!(drop_hint(1, false, 10.0, 400.0), DropHint { pinned: 1, side: DropSide::Left, left: 0.0, right: 100.0 });
+        let hint = |pinned, side, left, right| DropHint { pinned, side, left, right, column_drag: false };
+        assert_eq!(drop_hint(1, false, 10.0, 400.0), hint(1, DropSide::Left, 0.0, 100.0));
         assert_eq!(drop_hint(1, false, 200.0, 400.0).side, DropSide::Center);
-        assert_eq!(drop_hint(1, false, 390.0, 400.0), DropHint { pinned: 1, side: DropSide::Right, left: 300.0, right: 400.0 });
+        assert_eq!(drop_hint(1, false, 390.0, 400.0), hint(1, DropSide::Right, 300.0, 400.0));
         assert_eq!(drop_hint(0, false, 150.0, 2000.0).side, DropSide::Left);
         assert_eq!(drop_hint(0, false, 170.0, 2000.0).side, DropSide::Center, "the split edge stops at 160 px");
-        assert_eq!(drop_hint(0, true, 210.0, 400.0), DropHint { pinned: 0, side: DropSide::Right, left: 200.0, right: 400.0 });
+        assert_eq!(drop_hint(0, true, 210.0, 400.0), hint(0, DropSide::Right, 200.0, 400.0));
+    }
+
+    #[test]
+    fn a_column_drag_previews_only_before_or_after() {
+        let left = column_drop_hint(2, 199.0, 400.0);
+        assert_eq!(left, DropHint { pinned: 2, side: DropSide::Left, left: 0.0, right: 200.0, column_drag: true });
+        let middle_right = column_drop_hint(2, 201.0, 400.0);
+        assert_eq!((middle_right.side, middle_right.left, middle_right.right), (DropSide::Right, 200.0, 400.0));
+        for x in [0.0, 120.0, 199.0, 200.0, 280.0, 400.0] {
+            assert_ne!(column_drop_hint(0, x, 400.0).side, DropSide::Center, "no centre zone at {x}");
+        }
+    }
+
+    #[test]
+    fn a_tab_dropped_on_a_tab_takes_the_index_deck_pane_gives_it() {
+        assert_eq!(tab_drop_index(Some(0), 2, false), 1, "A on C's left half of [A,B,C] → [B,A,C]");
+        assert_eq!(tab_drop_index(Some(0), 2, true), 2, "A on C's right half → [B,C,A]");
+        assert_eq!(tab_drop_index(Some(2), 0, false), 0, "C on A's left half → [C,A,B]");
+        assert_eq!(tab_drop_index(Some(2), 0, true), 1, "C on A's right half → [A,C,B]");
+        assert_eq!(tab_drop_index(Some(1), 1, true), 1, "onto itself changes nothing");
+        assert_eq!(tab_drop_index(None, 1, false), 1, "from another column: before the target");
+        assert_eq!(tab_drop_index(None, 1, true), 2, "from another column: after the target");
+    }
+
+    #[test]
+    fn a_released_divider_holds_its_place_until_the_state_takes_it() {
+        let before = [0.5, 0.5];
+        let after = [0.7, 0.3];
+        assert_eq!(shown_fractions(&before, Some(&[0.6, 0.4]), None), (vec![0.6, 0.4], false));
+        assert_eq!(shown_fractions(&before, None, Some((&before, &after))), (after.to_vec(), true), "not applied yet");
+        assert_eq!(shown_fractions(&after, None, Some((&before, &after))), (after.to_vec(), false), "applied");
+        assert_eq!(shown_fractions(&[0.2, 0.8], None, Some((&before, &after))), (vec![0.2, 0.8], false), "superseded");
+        assert_eq!(shown_fractions(&[1.0], None, Some((&before, &after))), (vec![1.0], false), "columns changed");
+        assert_eq!(shown_fractions(&before, None, None), (before.to_vec(), false));
+    }
+
+    fn open(gi: usize) -> Option<AppCommand> {
+        Some(AppCommand::OpenFlyout(Some(gi)))
+    }
+
+    const CLOSE: Option<AppCommand> = Some(AppCommand::OpenFlyout(None));
+
+    #[test]
+    fn a_hovered_flyout_closes_after_the_pointer_leaves_both_dock_and_flyout() {
+        let mut f = FlyoutHover::default();
+        assert_eq!(f.set_edge(true), HideTimer::Cancel);
+        assert_eq!(f.enter_tab(3, None), open(3));
+        f.drawn(Some(3), true);
+        assert!(!f.is_sticky(Some(3)));
+        assert_eq!(f.set_edge(false), HideTimer::Start(3));
+        assert_eq!(f.set_panel(true), HideTimer::Cancel, "moving onto the flyout keeps it");
+        assert_eq!(f.grace_over(3, Some(3)), None, "a timer that fires while hovered does nothing");
+        assert_eq!(f.set_panel(false), HideTimer::Start(3));
+        assert_eq!(f.grace_over(3, Some(3)), CLOSE);
+        assert_eq!(f.grace_over(3, None), None, "only once");
+    }
+
+    #[test]
+    fn a_frame_drawn_before_the_open_lands_does_not_make_the_flyout_sticky() {
+        let mut f = FlyoutHover::default();
+        f.set_edge(true);
+        assert_eq!(f.enter_tab(1, None), open(1));
+        f.drawn(None, true);
+        assert_eq!(f.enter_tab(1, None), None, "no second request while the first is in flight");
+        f.drawn(Some(1), true);
+        assert!(!f.is_sticky(Some(1)));
+        assert_eq!(f.set_edge(false), HideTimer::Start(1));
+    }
+
+    #[test]
+    fn a_fast_sweep_across_the_dock_still_closes_the_flyout_it_opened() {
+        let mut f = FlyoutHover::default();
+        f.set_edge(true);
+        assert_eq!(f.enter_tab(2, None), open(2));
+        assert_eq!(f.set_edge(false), HideTimer::Start(2), "scheduled before the app state has it open");
+        assert_eq!(f.grace_over(2, Some(2)), CLOSE);
+        let mut g = FlyoutHover::default();
+        g.enter_tab(2, None);
+        g.set_edge(false);
+        assert_eq!(g.grace_over(2, None), CLOSE, "closes even if the open has not landed");
+    }
+
+    #[test]
+    fn clicking_a_dock_tab_or_inside_the_flyout_makes_it_stay() {
+        let mut f = FlyoutHover::default();
+        f.set_edge(true);
+        f.enter_tab(1, None);
+        assert_eq!(f.click_tab(1, Some(1)), None, "already open");
+        assert!(f.is_sticky(Some(1)));
+        assert_eq!(f.set_edge(false), HideTimer::Cancel);
+        assert_eq!(f.grace_over(1, Some(1)), None);
+
+        let mut g = FlyoutHover::default();
+        g.enter_tab(4, None);
+        g.drawn(Some(4), true);
+        g.press_inside();
+        assert!(g.is_sticky(Some(4)));
+        assert_eq!(g.set_panel(false), HideTimer::Cancel);
+    }
+
+    #[test]
+    fn a_sticky_flyout_stays_sticky_when_another_dock_tab_is_hovered() {
+        let mut f = FlyoutHover::default();
+        assert_eq!(f.click_tab(1, None), open(1));
+        f.drawn(Some(1), true);
+        f.set_edge(true);
+        assert_eq!(f.enter_tab(2, Some(1)), open(2));
+        assert!(f.is_sticky(Some(2)));
+        assert_eq!(f.set_edge(false), HideTimer::Cancel);
+    }
+
+    #[test]
+    fn a_click_outside_closes_unless_it_is_on_the_dock() {
+        let mut f = FlyoutHover::default();
+        f.click_tab(1, None);
+        f.drawn(Some(1), true);
+        f.set_edge(true);
+        assert_eq!(f.press_outside(Some(1)), None, "a dock tab click is not outside");
+        f.set_edge(false);
+        assert_eq!(f.press_outside(Some(1)), CLOSE);
+        assert_eq!(f.close(None), None, "nothing to close");
+    }
+
+    #[test]
+    fn a_flyout_closed_by_the_app_forgets_its_hover() {
+        let mut f = FlyoutHover::default();
+        f.set_edge(true);
+        f.enter_tab(5, None);
+        f.drawn(Some(5), true);
+        f.set_panel(true);
+        f.drawn(None, true);
+        assert_eq!(f.set_edge(false), HideTimer::Cancel, "no timer for a flyout that is gone");
+        assert_eq!(f.enter_tab(5, None), open(5), "hovering again opens it again");
+        f.drawn(None, false);
+        assert_eq!(f.set_panel(false), HideTimer::Start(5), "the dock left with the last unpinned column");
     }
 
     #[test]
