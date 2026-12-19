@@ -46,6 +46,8 @@ pub struct TerminalCallbacks {
     pub on_open_link: Arc<dyn Fn(String) + Send + Sync>,
     pub on_list_key: Arc<dyn Fn(&str) + Send + Sync>,
     pub on_title: Arc<dyn Fn(String) + Send + Sync>,
+    /// Ctrl+wheel: `1` for the wheel turned up (bigger), `-1` for down. Without it Ctrl+wheel scrolls like a wheel.
+    pub on_zoom: Option<Arc<dyn Fn(i32) + Send + Sync>>,
 }
 
 impl Default for TerminalCallbacks {
@@ -58,6 +60,7 @@ impl Default for TerminalCallbacks {
             on_open_link: Arc::new(|_| {}),
             on_list_key: Arc::new(|_| {}),
             on_title: Arc::new(|_| {}),
+            on_zoom: None,
         }
     }
 }
@@ -606,6 +609,14 @@ impl TerminalView {
     }
 
     fn scroll(&mut self, event: &ScrollEvent, cx: &mut Context<Self>) {
+        if event.modifiers.control
+            && let Some(on_zoom) = &self.callbacks.on_zoom
+        {
+            if let Some(step) = zoom_step(&event.delta) {
+                on_zoom(step);
+            }
+            return;
+        }
         let Some(geometry) = self.geometry else {
             return;
         };
@@ -638,6 +649,14 @@ impl TerminalView {
         }
         cx.notify();
     }
+}
+
+fn zoom_step(delta: &ScrollDelta) -> Option<i32> {
+    let y = match delta {
+        ScrollDelta::Lines(d) => d.y,
+        ScrollDelta::Pixels(d) => f32::from(d.y),
+    };
+    (y != 0.0 && y.is_finite()).then_some(if y > 0.0 { 1 } else { -1 })
 }
 
 impl Focusable for TerminalView {
@@ -1249,6 +1268,15 @@ fn paint_scroll_thumb(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_ctrl_wheel_is_one_font_step_by_direction() {
+        assert_eq!(zoom_step(&ScrollDelta::Lines(point(0.0, 3.0))), Some(1));
+        assert_eq!(zoom_step(&ScrollDelta::Lines(point(0.0, -1.0))), Some(-1));
+        assert_eq!(zoom_step(&ScrollDelta::Pixels(point(px(0.0), px(-40.0)))), Some(-1));
+        assert_eq!(zoom_step(&ScrollDelta::Lines(point(2.0, 0.0))), None);
+        assert_eq!(zoom_step(&ScrollDelta::Lines(point(0.0, f32::NAN))), None);
+    }
 
     #[test]
     fn font_size_converts_points_like_deck_html() {

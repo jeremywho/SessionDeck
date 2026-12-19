@@ -14,7 +14,7 @@ use serde_json::{Map, Value};
 
 use crate::daemon_bridge::{LiveBridgeHandle, Tagged};
 use crate::platform::ListNavKey;
-use crate::state::{AppActionSink, AppCommand, AppState, TabItem};
+use crate::state::{ActiveOverlay, AppActionSink, AppCommand, AppState, TabItem};
 use crate::views::chat::{ChatCallbacks, ChatView};
 use crate::views::deck::PaneRenderer;
 use crate::views::mcp_panel::{McpPanelView, live_status_request};
@@ -167,6 +167,9 @@ pub struct PaneHost {
     mcp: Entity<McpPanelView>,
     msgs: async_channel::Sender<PaneMsg>,
     next_request: u64,
+    /// The front tab and focus request last acted on, so a pane is focused once per request, not on every change.
+    focus_seen: (Option<String>, u64),
+    pending_focus: Option<String>,
     _pump: Task<()>,
     _subscriptions: Vec<Subscription>,
 }
@@ -215,7 +218,10 @@ impl PaneHost {
             }
         });
         let look = terminal_look(&state.read(cx).settings);
-        let subscriptions = vec![cx.observe(&state, |this, _, cx| this.reconcile(cx))];
+        let subscriptions = vec![cx.observe_in(&state, window, |this, _, window, cx| {
+            this.reconcile(cx);
+            this.follow_focus(window, cx);
+        })];
         Self {
             state,
             sink,
@@ -227,6 +233,8 @@ impl PaneHost {
             mcp,
             msgs,
             next_request: 0,
+            focus_seen: (None, 0),
+            pending_focus: None,
             _pump: pump,
             _subscriptions: subscriptions,
         }
@@ -263,7 +271,45 @@ impl PaneHost {
         let slot = if tab.is_chat() { self.chat_pane(tab, window, cx) } else { self.terminal_pane(tab, window, cx) };
         let element = slot.pane.element();
         self.panes.insert(tab.host_id.clone(), slot);
+        if self.pending_focus.as_deref() == Some(tab.host_id.as_str()) {
+            cx.defer_in(window, |this, window, cx| this.focus_pending(window, cx));
+        }
         Some(element)
+    }
+
+    fn follow_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let state = self.state.read(cx);
+        let wanted = (state.active_host_id().map(str::to_string), state.focus_request);
+        if wanted == self.focus_seen || state.overlay != ActiveOverlay::None || self.overlay.is_some() {
+            return;
+        }
+        self.focus_seen = wanted.clone();
+        if let Some(host_id) = wanted.0 {
+            self.pending_focus = Some(host_id);
+            cx.defer_in(window, |this, window, cx| this.focus_pending(window, cx));
+        }
+    }
+
+    fn focus_pending(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(pane) = self.pending_focus.as_deref().and_then(|id| self.pane(id)).cloned() else { return };
+        self.pending_focus = None;
+        match pane {
+            LivePane::Chat(chat) => chat.update(cx, |chat, cx| chat.take_focus(window, cx)),
+            LivePane::Terminal(term) => {
+                let handle = term.read(cx).focus_handle();
+                window.focus(&handle, cx);
+            }
+        }
+    }
+
+    /// A Ctrl+V with nothing focused goes to the front chat's message box. `false` when there is none to take it.
+    pub fn paste_into_active_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let state = self.state.read(cx);
+        if state.overlay != ActiveOverlay::None || self.overlay.is_some() {
+            return false;
+        }
+        let Some(LivePane::Chat(chat)) = state.active_host_id().and_then(|id| self.pane(id)).cloned() else { return false };
+        chat.update(cx, |chat, cx| chat.paste_from_outside(window, cx))
     }
 
     fn chat_pane(&mut self, tab: &TabItem, window: &mut Window, cx: &mut Context<Self>) -> PaneSlot {
@@ -313,7 +359,8 @@ impl PaneHost {
         let sender = self.bridge.attach(&host_id, tab.port, &tab.token, events);
         let callbacks = {
             let (input, resize) = (sender.clone(), sender.clone());
-            let (copy, link, keys, titles) = (self.sink.clone(), self.sink.clone(), self.sink.clone(), self.sink.clone());
+            let (copy, link, keys, titles, zoom) =
+                (self.sink.clone(), self.sink.clone(), self.sink.clone(), self.sink.clone(), self.sink.clone());
             let title_host = host_id.clone();
             TerminalCallbacks {
                 on_input: Arc::new(move |bytes| {
@@ -331,6 +378,7 @@ impl PaneHost {
                     }
                 }),
                 on_title: Arc::new(move |title| titles(AppCommand::SetTabTitle { host_id: title_host.clone(), title })),
+                on_zoom: Some(Arc::new(move |step| zoom(AppCommand::StepTerminalFont(step)))),
             }
         };
         let look = self.look.clone();
@@ -633,5 +681,157 @@ mod tests {
     fn overlay_knows_its_host() {
         assert_eq!(PaneOverlay::Swarm { host_id: "h1".into() }.host_id(), "h1");
         assert_eq!(PaneOverlay::Mcp { host_id: "h2".into() }.host_id(), "h2");
+    }
+
+    use std::sync::Mutex;
+
+    use gpui_kit::{Modifiers, ScrollDelta, ScrollEvent, point, px, size};
+    use gpui_test::{TestAppContext, VisualTestContext};
+    use sd_protocol::{DesktopSessionEntry, DesktopSnapshot};
+
+    fn frame(cx: &mut VisualTestContext) {
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+    }
+
+    struct Front {
+        state: Entity<AppState>,
+        host: Entity<PaneHost>,
+        _redraw: Subscription,
+    }
+
+    impl Render for Front {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let state = self.state.read(cx);
+            let tab = state.active_host_id().and_then(|id| state.deck.all_tabs().find(|t| t.host_id == id)).cloned();
+            let pane = tab.and_then(|tab| self.host.update(cx, |host, cx| host.pane_for(&tab, window, cx)));
+            div().size_full().children(pane)
+        }
+    }
+
+    fn chat_entry(host: &str, port: u16) -> DesktopSessionEntry {
+        DesktopSessionEntry {
+            host_id: host.into(),
+            session_id: format!("s-{host}"),
+            name: host.into(),
+            provider: "Claude".into(),
+            kind: "chat".into(),
+            port,
+            token: "t".into(),
+            ..Default::default()
+        }
+    }
+
+    fn chat_of(host: &Entity<PaneHost>, id: &str, cx: &mut VisualTestContext) -> Entity<ChatView> {
+        match host.read_with(cx, |h, _| h.pane(id).cloned()) {
+            Some(LivePane::Chat(chat)) => chat,
+            _ => panic!("{id} has a chat pane"),
+        }
+    }
+
+    fn box_focused(chat: &Entity<ChatView>, cx: &mut VisualTestContext) -> bool {
+        cx.update(|window, cx| chat.read(cx).composer_focused(window, cx))
+    }
+
+    fn open(state: &Entity<AppState>, id: &str, cx: &mut VisualTestContext) {
+        state.update(cx, |s, cx| {
+            s.handle(AppCommand::OpenSession(id.into()));
+            cx.notify();
+        });
+        frame(cx);
+        frame(cx);
+    }
+
+    #[test]
+    fn the_chat_brought_to_the_front_takes_the_keyboard_unless_a_page_is_over_the_deck() {
+        let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let bridge = LiveBridgeHandle::new(runtime.handle().clone());
+        let mut app = TestAppContext::single();
+        app.update(gpui_kit::init);
+        let (front, cx) = app.add_window_view(|window, cx| {
+            let state = cx.new(|_| {
+                let mut s = AppState::default();
+                s.apply_snapshot(DesktopSnapshot { sessions: vec![chat_entry("h1", 4101), chat_entry("h2", 4102)], ..Default::default() });
+                s
+            });
+            let sink: AppActionSink = Arc::new(|_| {});
+            let host = cx.new(|cx| PaneHost::new(state.clone(), sink, bridge, window, cx));
+            let _redraw = cx.observe(&state, |_, _, cx| cx.notify());
+            Front { state, host, _redraw }
+        });
+        let (state, host) = front.read_with(cx, |f, _| (f.state.clone(), f.host.clone()));
+        frame(cx);
+
+        open(&state, "h1", cx);
+        let first = chat_of(&host, "h1", cx);
+        assert!(box_focused(&first, cx), "a chat opened for the first time takes the keyboard once its pane exists");
+
+        open(&state, "h2", cx);
+        let second = chat_of(&host, "h2", cx);
+        assert!(box_focused(&second, cx), "switching sessions moves the keyboard to the new front chat");
+
+        open(&state, "h1", cx);
+        assert!(box_focused(&first, cx), "a pane that already exists takes it straight away");
+
+        cx.update(|window, cx| window.blur(cx));
+        open(&state, "h1", cx);
+        assert!(box_focused(&first, cx), "clicking the session already in front gives it the keyboard back");
+
+        state.update(cx, |s, cx| {
+            s.handle(AppCommand::OpenSettings);
+            cx.notify();
+        });
+        cx.update(|window, cx| window.blur(cx));
+        open(&state, "h2", cx);
+        assert!(!box_focused(&second, cx), "an open settings page keeps the keyboard");
+    }
+
+    #[test]
+    fn ctrl_wheel_over_a_terminal_steps_its_font_and_neither_scrolls_nor_types() {
+        let mut app = TestAppContext::single();
+        app.update(gpui_kit::init);
+        let cx = app.add_empty_window();
+        let zooms = Arc::new(Mutex::new(Vec::<i32>::new()));
+        let typed = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
+        let callbacks = TerminalCallbacks {
+            on_zoom: Some(Arc::new({
+                let zooms = zooms.clone();
+                move |step| zooms.lock().unwrap().push(step)
+            })),
+            on_input: Arc::new({
+                let typed = typed.clone();
+                move |bytes| typed.lock().unwrap().push(bytes)
+            }),
+            ..TerminalCallbacks::default()
+        };
+        let term = cx.update(|_, cx| cx.new(|cx| TerminalView::new(callbacks, TerminalLook::default(), cx)));
+        let draw = |cx: &mut VisualTestContext| {
+            cx.draw(point(px(0.), px(0.)), size(px(640.), px(320.)), |_, _| term.clone().into_any_element());
+        };
+        draw(cx);
+        let history: String = (0..200).map(|i| format!("line {i}\r\n")).collect();
+        term.update(cx, |t, cx| t.feed_bytes(history.as_bytes(), cx));
+        draw(cx);
+        let wheel = |cx: &mut VisualTestContext, lines: f32, control: bool| {
+            cx.simulate_event(ScrollEvent {
+                position: point(px(200.), px(150.)),
+                delta: ScrollDelta::Lines(point(0., lines)),
+                modifiers: Modifiers { control, ..Default::default() },
+                ..Default::default()
+            });
+        };
+        let offset = |cx: &mut VisualTestContext| term.read_with(cx, |t, _| t.emulator().display_offset());
+
+        wheel(cx, 3.0, true);
+        wheel(cx, -3.0, true);
+        assert_eq!(*zooms.lock().unwrap(), vec![1, -1], "wheel up is a point bigger, down a point smaller");
+        assert_eq!(offset(cx), 0, "history did not scroll");
+        assert!(typed.lock().unwrap().is_empty(), "the program was sent nothing");
+
+        wheel(cx, 3.0, false);
+        assert!(offset(cx) > 0, "a plain wheel still scrolls back through history");
+        assert_eq!(zooms.lock().unwrap().len(), 2);
     }
 }

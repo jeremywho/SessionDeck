@@ -14,6 +14,11 @@ use crate::platform::ListNavKey;
 
 pub const MIN_ZOOM: f32 = 0.6;
 pub const MAX_ZOOM: f32 = 2.5;
+/// Chromium's chat-pane zoom ran roughly this far each way before the text stopped being readable.
+pub const MIN_CHAT_ZOOM: f32 = 0.65;
+pub const MAX_CHAT_ZOOM: f32 = 2.2;
+pub const MIN_TERMINAL_FONT: f64 = 7.0;
+pub const MAX_TERMINAL_FONT: f64 = 36.0;
 pub const DEFAULT_SIDEBAR_WIDTH: f32 = 420.0;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -118,6 +123,9 @@ pub enum AppCommand {
     SetRowOrder(String),
     UpdateColumns { visible: BTreeMap<String, bool>, order: BTreeMap<String, i32>, width: BTreeMap<String, f64> },
     SetZoom(f32),
+    SetChatZoom(f32),
+    ResetZoom,
+    StepTerminalFont(i32),
     ListKey(ListNavKey),
 
     ActivateTab(String),
@@ -251,6 +259,11 @@ pub struct AppState {
     pub overlay: ActiveOverlay,
     pub sidebar_width: f32,
     pub zoom: f32,
+    /// Kept for this run only, like the WebView's own page zoom was.
+    pub chat_zoom: f32,
+    /// Bumped whenever a session is opened or a tab activated, so the pane in front takes the keyboard even
+    /// when it was already in front.
+    pub focus_request: u64,
     pub daemon_connected: bool,
     pub status_message: Option<String>,
     pub pair_code: Option<PairCodeResponse>,
@@ -279,6 +292,8 @@ impl Default for AppState {
             overlay: ActiveOverlay::None,
             sidebar_width: DEFAULT_SIDEBAR_WIDTH,
             zoom: 1.0,
+            chat_zoom: 1.0,
+            focus_request: 0,
             daemon_connected: false,
             status_message: None,
             pair_code: None,
@@ -735,6 +750,23 @@ impl AppState {
                 let zoom = clamp_zoom(zoom);
                 self.patch(SettingsPatch { zoom: Some(f64::from(zoom)), ..SettingsPatch::default() })
             }
+            C::SetChatZoom(zoom) => {
+                self.chat_zoom = clamp_chat_zoom(zoom);
+                Vec::new()
+            }
+            C::ResetZoom => {
+                self.chat_zoom = 1.0;
+                self.handle(C::SetZoom(1.0))
+            }
+            C::StepTerminalFont(step) => {
+                let current = self.settings.terminal_font_size;
+                let base = if current.is_finite() && current > 0.0 { current } else { Settings::default().terminal_font_size };
+                let next = (base.round() + f64::from(step.signum())).clamp(MIN_TERMINAL_FONT, MAX_TERMINAL_FONT);
+                if step == 0 || next == current {
+                    return Vec::new();
+                }
+                self.patch(SettingsPatch { terminal_font_size: Some(next), ..SettingsPatch::default() })
+            }
             C::ListKey(key) => {
                 let mut effects = vec![Effect::Platform(PlatformEffect::ShowWindow)];
                 if let Some(host_id) = self.list_target(key) {
@@ -744,6 +776,7 @@ impl AppState {
             }
 
             C::ActivateTab(host_id) => {
+                self.focus_request += 1;
                 let changed = self.deck.activate(&host_id);
                 let mut effects = self.deck_changed(changed);
                 if let Some(sid) = self.session(&host_id).filter(|s| s.is_unread).map(|s| s.session_id.clone()) {
@@ -888,6 +921,7 @@ impl AppState {
     }
 
     fn open_session(&mut self, host_id: &str) -> Vec<Effect> {
+        self.focus_request += 1;
         let Some(entry) = self.session(host_id).cloned() else {
             if self.deck.activate(host_id) {
                 return self.deck_changed(true);
@@ -925,6 +959,21 @@ impl AppState {
 
 pub fn clamp_zoom(zoom: f32) -> f32 {
     if zoom.is_finite() { zoom.clamp(MIN_ZOOM, MAX_ZOOM) } else { 1.0 }
+}
+
+pub fn clamp_chat_zoom(zoom: f32) -> f32 {
+    if zoom.is_finite() { zoom.clamp(MIN_CHAT_ZOOM, MAX_CHAT_ZOOM) } else { 1.0 }
+}
+
+pub const ZOOM_STEP: f32 = 0.1;
+
+pub fn wheel_step(zoom: f32, delta_y: f32, clamp: impl Fn(f32) -> f32) -> Option<f32> {
+    if delta_y == 0.0 || !delta_y.is_finite() {
+        return None;
+    }
+    let step = if delta_y > 0.0 { ZOOM_STEP } else { -ZOOM_STEP };
+    let next = (clamp(zoom + step) * 100.0).round() / 100.0;
+    ((next - zoom).abs() > f32::EPSILON).then_some(next)
 }
 
 pub fn list_step(count: usize, current: Option<usize>, delta: i32) -> Option<usize> {
@@ -1472,5 +1521,56 @@ mod tests {
         state.apply_inbound(DaemonInbound::Snapshot(Box::default()));
         assert!(state.has_snapshot);
         assert_eq!(layouts(&state.handle(AppCommand::AddSpacer { at: 0 })), 1);
+    }
+
+    #[test]
+    fn ctrl_zero_resets_the_list_and_the_chat_panes_together() {
+        let mut state = AppState::default();
+        state.handle(AppCommand::SetChatZoom(9.0));
+        assert_eq!(state.chat_zoom, MAX_CHAT_ZOOM);
+        state.handle(AppCommand::SetChatZoom(f32::NAN));
+        assert_eq!(state.chat_zoom, 1.0);
+        state.handle(AppCommand::SetChatZoom(1.4));
+        state.handle(AppCommand::SetZoom(1.8));
+        let effects = state.handle(AppCommand::ResetZoom);
+        assert_eq!((state.zoom, state.chat_zoom), (1.0, 1.0));
+        assert!(matches!(&effects[..], [Effect::Daemon(DaemonRequest::PatchSettings(p))] if p.zoom == Some(1.0)));
+    }
+
+    #[test]
+    fn the_terminal_font_steps_a_point_at_a_time_within_its_bounds() {
+        let mut state = AppState::default();
+        state.settings.terminal_font_size = 12.0;
+        let effects = state.handle(AppCommand::StepTerminalFont(3));
+        assert_eq!(state.settings.terminal_font_size, 13.0, "one notch is one point, however far the wheel says");
+        assert!(matches!(&effects[..], [Effect::Daemon(DaemonRequest::PatchSettings(p))] if p.terminal_font_size == Some(13.0)));
+        state.handle(AppCommand::StepTerminalFont(-1));
+        assert_eq!(state.settings.terminal_font_size, 12.0);
+        state.settings.terminal_font_size = MAX_TERMINAL_FONT;
+        assert!(state.handle(AppCommand::StepTerminalFont(1)).is_empty(), "nothing is saved at the limit");
+        state.settings.terminal_font_size = f64::NAN;
+        state.handle(AppCommand::StepTerminalFont(-1));
+        assert_eq!(state.settings.terminal_font_size, Settings::default().terminal_font_size - 1.0);
+    }
+
+    #[test]
+    fn opening_or_activating_asks_for_focus_even_when_already_in_front() {
+        let mut state = state_with_sessions_for_focus();
+        let before = state.focus_request;
+        state.handle(AppCommand::OpenSession("h1".into()));
+        state.handle(AppCommand::OpenSession("h1".into()));
+        state.handle(AppCommand::ActivateTab("h1".into()));
+        assert_eq!(state.focus_request, before + 3);
+        state.handle(AppCommand::SetChatZoom(1.2));
+        assert_eq!(state.focus_request, before + 3, "nothing else moves it");
+    }
+
+    fn state_with_sessions_for_focus() -> AppState {
+        let mut state = AppState::default();
+        state.apply_snapshot(DesktopSnapshot {
+            sessions: vec![DesktopSessionEntry { host_id: "h1".into(), session_id: "s1".into(), name: "a".into(), ..Default::default() }],
+            ..Default::default()
+        });
+        state
     }
 }

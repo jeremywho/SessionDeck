@@ -400,20 +400,40 @@ fn encode_png(width: u32, height: u32, rgba: &[u8], use_alpha: bool) -> Result<V
     Ok(out)
 }
 
-pub fn read_clipboard_image() -> Option<ClipboardImage> {
+/// What a chat paste puts in the box: text when there is any (a copy from a document carries an image too), else
+/// an image as PNG.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ClipboardPaste {
+    Text(String),
+    ImagePng(Vec<u8>),
+    Empty,
+}
+
+/// The whole paste from one `OpenClipboard`, retried while another process holds the clipboard. Reading it in
+/// several opens, each tried once, lost dictated text whenever a clipboard-history reader held it for a moment.
+pub fn read_clipboard_paste() -> ClipboardPaste {
     #[cfg(windows)]
     {
-        win::read_image()
+        win::read_paste()
     }
     #[cfg(not(windows))]
     {
-        None
+        ClipboardPaste::Empty
     }
 }
 
-pub fn read_clipboard_image_png() -> Option<Vec<u8>> {
-    let image = read_clipboard_image()?;
-    encoded_image_to_png(&image.bytes).ok()
+pub fn paste_from_item(item: Option<&gpui_kit::ClipboardItem>) -> ClipboardPaste {
+    let Some(item) = item else { return ClipboardPaste::Empty };
+    if let Some(text) = item.text().filter(|t| !t.is_empty()) {
+        return ClipboardPaste::Text(text);
+    }
+    item.entries()
+        .iter()
+        .find_map(|entry| match entry {
+            gpui_kit::ClipboardEntry::Image(image) => encoded_image_to_png(&image.bytes).ok(),
+            _ => None,
+        })
+        .map_or(ClipboardPaste::Empty, ClipboardPaste::ImagePng)
 }
 
 pub fn read_clipboard_text() -> Option<String> {
@@ -479,7 +499,7 @@ mod win {
     use windows::Win32::System::Ole::{CF_BITMAP, CF_DIB, CF_DIBV5, CF_OEMTEXT, CF_TEXT, CF_UNICODETEXT};
     use windows::core::PCWSTR;
 
-    use super::{ClipboardImage, detect_image_media_type, dib_to_png};
+    use super::{ClipboardImage, ClipboardPaste, detect_image_media_type, dib_to_png, encoded_image_to_png};
 
     struct ClipboardGuard;
 
@@ -571,30 +591,60 @@ mod win {
         Some(locked.bytes().to_vec())
     }
 
-    pub fn read_image() -> Option<ClipboardImage> {
-        let formats = encoded_formats();
-        let dib = {
-            let _guard = ClipboardGuard::open()?;
-            for fmt in formats {
-                if let Some(bytes) = read_format(fmt)
-                    && let Some(media_type) = detect_image_media_type(&bytes)
-                {
-                    return Some(ClipboardImage { bytes, media_type });
-                }
-            }
-            [CF_DIBV5.0 as u32, CF_DIB.0 as u32].into_iter().find_map(read_format)?
-        };
-        let png = dib_to_png(&dib).ok()?;
-        Some(ClipboardImage { bytes: png, media_type: "image/png" })
+    enum RawImage {
+        Encoded(ClipboardImage),
+        Dib(Vec<u8>),
     }
 
-    pub fn read_text() -> Option<String> {
-        let _guard = ClipboardGuard::open()?;
+    impl RawImage {
+        /// Decoding a bitmap is slow, so it is done after the clipboard is closed again.
+        fn finish(self) -> Option<ClipboardImage> {
+            match self {
+                RawImage::Encoded(image) => Some(image),
+                RawImage::Dib(dib) => Some(ClipboardImage { bytes: dib_to_png(&dib).ok()?, media_type: "image/png" }),
+            }
+        }
+    }
+
+    /// Needs the clipboard open.
+    fn image_in_open_clipboard() -> Option<RawImage> {
+        for fmt in encoded_formats() {
+            if let Some(bytes) = read_format(fmt)
+                && let Some(media_type) = detect_image_media_type(&bytes)
+            {
+                return Some(RawImage::Encoded(ClipboardImage { bytes, media_type }));
+            }
+        }
+        [CF_DIBV5.0 as u32, CF_DIB.0 as u32].into_iter().find_map(read_format).map(RawImage::Dib)
+    }
+
+    /// Needs the clipboard open.
+    fn text_in_open_clipboard() -> Option<String> {
         let bytes = read_format(CF_UNICODETEXT.0 as u32)?;
         let units: Vec<u16> = bytes.as_chunks::<2>().0.iter().map(|&[a, b]| u16::from_le_bytes([a, b])).collect();
         let end = units.iter().position(|&u| u == 0).unwrap_or(units.len());
         let text = String::from_utf16_lossy(&units[..end]);
         (!text.is_empty()).then_some(text)
+    }
+
+    pub fn read_text() -> Option<String> {
+        let _guard = ClipboardGuard::open()?;
+        text_in_open_clipboard()
+    }
+
+    pub fn read_paste() -> ClipboardPaste {
+        let raw = {
+            let Some(_guard) = ClipboardGuard::open() else { return ClipboardPaste::Empty };
+            if let Some(text) = text_in_open_clipboard() {
+                return ClipboardPaste::Text(text);
+            }
+            if has_text() {
+                return ClipboardPaste::Empty;
+            }
+            let Some(raw) = image_in_open_clipboard() else { return ClipboardPaste::Empty };
+            raw
+        };
+        raw.finish().and_then(|image| encoded_image_to_png(&image.bytes).ok()).map_or(ClipboardPaste::Empty, ClipboardPaste::ImagePng)
     }
 
     pub fn write_text(text: &str) -> bool {
@@ -791,5 +841,25 @@ mod tests {
         assert!(prepare_image_attachment(b"\x89PNG\r\n\x1a\nbroken").is_err());
         assert_eq!(detect_image_media_type(b"RIFF\x10\x00\x00\x00WEBP"), Some("image/webp"));
         assert_eq!(detect_image_media_type(b"GIF89a\x01\x00"), Some("image/gif"));
+    }
+
+    #[test]
+    fn a_paste_takes_text_over_an_image_and_turns_an_image_into_png() {
+        use gpui_kit::{ClipboardEntry, ClipboardItem, ClipboardString, Image as GpuiImage, ImageFormat as GpuiFormat};
+        assert_eq!(paste_from_item(None), ClipboardPaste::Empty);
+        assert_eq!(paste_from_item(Some(&ClipboardItem::new_string("hello".into()))), ClipboardPaste::Text("hello".into()));
+        assert_eq!(paste_from_item(Some(&ClipboardItem::new_string(String::new()))), ClipboardPaste::Empty);
+
+        let png = png_of(ImageBuffer::from_pixel(3, 2, Rgba([4, 5, 6, 255])));
+        let mut bmp = Cursor::new(Vec::new());
+        DynamicImage::ImageRgba8(ImageBuffer::from_pixel(3, 2, Rgba([4, 5, 6, 255]))).write_to(&mut bmp, ImageFormat::Bmp).unwrap();
+        let image = |format, bytes: Vec<u8>| ClipboardEntry::Image(GpuiImage::from_bytes(format, bytes));
+        let both = ClipboardItem { entries: vec![image(GpuiFormat::Png, png.clone()), ClipboardEntry::String(ClipboardString::new("caption".into()))] };
+        assert_eq!(paste_from_item(Some(&both)), ClipboardPaste::Text("caption".into()));
+        let only_png = ClipboardItem { entries: vec![image(GpuiFormat::Png, png.clone())] };
+        assert_eq!(paste_from_item(Some(&only_png)), ClipboardPaste::ImagePng(png));
+        let only_bmp = ClipboardItem { entries: vec![image(GpuiFormat::Bmp, bmp.into_inner())] };
+        let ClipboardPaste::ImagePng(converted) = paste_from_item(Some(&only_bmp)) else { panic!("a bitmap is pasted as PNG") };
+        assert_eq!(decode_png_rgba(&converted).0, 3);
     }
 }

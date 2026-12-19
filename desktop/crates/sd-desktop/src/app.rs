@@ -140,7 +140,7 @@ pub fn shortcut_command(key: &str, m: &Modifiers, secondary: bool) -> Option<App
         return match key {
             "tab" => Some(AppCommand::CycleTab(if m.shift { -1 } else { 1 })),
             "w" if m.shift => Some(AppCommand::CloseActiveTab),
-            "0" if !m.shift => Some(AppCommand::SetZoom(1.0)),
+            "0" if !m.shift => Some(AppCommand::ResetZoom),
             _ => None,
         };
     }
@@ -148,6 +148,12 @@ pub fn shortcut_command(key: &str, m: &Modifiers, secondary: bool) -> Option<App
         return None;
     }
     ListNavKey::from_key_name(key).map(AppCommand::ListKey)
+}
+
+/// Ctrl+V and nothing else held: AltGr arrives as Ctrl+Alt and is typing.
+pub fn is_plain_paste(keystroke: &gpui_kit::Keystroke) -> bool {
+    let m = &keystroke.modifiers;
+    keystroke.key == "v" && m.control && !m.alt && !m.shift && !m.platform
 }
 
 struct AppInit {
@@ -228,6 +234,15 @@ impl SessionDeckApp {
             let renderer = PaneHost::renderer(&host, fallback_renderer());
             deck.update(cx, |deck, _| deck.set_pane_renderer(renderer));
             subscriptions.push(cx.observe(&host, |_, _, cx| cx.notify()));
+            let pastes = host.downgrade();
+            subscriptions.push(cx.intercept_keystrokes(move |event, window, cx| {
+                if window.window_handle() != main_window || window.focused(cx).is_some() || !is_plain_paste(&event.keystroke) {
+                    return;
+                }
+                if pastes.update(cx, |host, cx| host.paste_into_active_chat(window, cx)).unwrap_or(false) {
+                    cx.stop_propagation();
+                }
+            }));
             host
         });
         let settings_view = cx.new(|cx| SettingsView::new(state.clone(), sink.clone(), window, cx));
@@ -573,11 +588,21 @@ mod tests {
         assert_eq!(shortcut_command("tab", &mods(true, false, false), true), Some(AppCommand::CycleTab(1)));
         assert_eq!(shortcut_command("tab", &mods(true, true, false), true), Some(AppCommand::CycleTab(-1)));
         assert_eq!(shortcut_command("w", &mods(true, true, false), true), Some(AppCommand::CloseActiveTab));
-        assert_eq!(shortcut_command("0", &mods(true, false, false), true), Some(AppCommand::SetZoom(1.0)));
+        assert_eq!(shortcut_command("0", &mods(true, false, false), true), Some(AppCommand::ResetZoom));
         for key in ListNavKey::ALL {
             let name = key.name().to_ascii_lowercase();
             assert_eq!(shortcut_command(&name, &mods(false, false, false), false), Some(AppCommand::ListKey(key)));
         }
+    }
+
+    #[test]
+    fn only_a_bare_ctrl_v_is_a_paste() {
+        let ks = |s: &'static str| gpui_kit::Keystroke::parse(s).unwrap();
+        assert!(is_plain_paste(&ks("ctrl-v")));
+        assert!(!is_plain_paste(&ks("ctrl-shift-v")));
+        assert!(!is_plain_paste(&ks("ctrl-alt-v")), "AltGr+V is typing");
+        assert!(!is_plain_paste(&ks("v")));
+        assert!(!is_plain_paste(&ks("ctrl-c")));
     }
 
     #[test]

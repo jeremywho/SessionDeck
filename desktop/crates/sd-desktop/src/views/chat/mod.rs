@@ -2,8 +2,10 @@ mod blocks;
 mod composer;
 mod interactive;
 mod transcript;
+mod zoom;
 
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
@@ -12,16 +14,18 @@ use gpui_kit::{
     App, ClipboardItem, Entity, ExternalPaths, FocusHandle, Focusable, FollowMode, Image, ImageFormat, KeyDownEvent, ListAlignment,
     ListScrollEvent, ListState, Subscription, Task, Window, div, px,
 };
-use sd_chat_core::model::{ChatModel, FrameOutcome, ItemKey, Tone};
+use sd_chat_core::model::{ChatModel, ChatState, FrameOutcome, ItemKey, Tone};
 use sd_chat_core::wire::{ClientMessage, HostFrame};
 use serde_json::Value;
 
-use crate::state::{AppActionSink, AppState};
+use crate::clipboard::ClipboardPaste;
+use crate::state::{AppActionSink, AppCommand, AppState};
 use crate::theme::DeckPalette;
 
 pub use blocks::RewindArm;
 pub use composer::{AttachKind, RouteCaps, SubmitRoute, route_submit, validate_attachment};
 pub use transcript::{DEFAULT_COLUMN_WIDTH, MIN_COLUMN_WIDTH, clamp_column_width, column_width, find_matches};
+pub use zoom::chat_wheel_zoom;
 
 use composer::Composer;
 use interactive::AskState;
@@ -95,6 +99,19 @@ fn set_chosen_width(width: Option<f32>) {
     }
 }
 
+/// The paste as the composer takes it. In tests the clipboard is gpui's, so no test touches the machine's own.
+fn read_paste(cx: &App) -> ClipboardPaste {
+    #[cfg(all(windows, not(test)))]
+    {
+        let _ = cx;
+        crate::clipboard::read_clipboard_paste()
+    }
+    #[cfg(any(not(windows), test))]
+    {
+        crate::clipboard::paste_from_item(cx.read_from_clipboard().as_ref())
+    }
+}
+
 fn draft_of(key: &str) -> Option<String> {
     DRAFTS.lock().ok().and_then(|d| d.get(key).cloned())
 }
@@ -126,6 +143,7 @@ pub struct ChatView {
     connected: bool,
     title: String,
     focus: FocusHandle,
+    zoom: f32,
 
     list: ListState,
     row_keys: Vec<ItemKey>,
@@ -176,6 +194,7 @@ impl ChatView {
 
         let (composer, composer_subs) = Composer::new(&host_id, window, cx);
         let (find, find_subs) = FindState::new(window, cx);
+        let zoom = state.read(cx).chat_zoom;
         let mut subscriptions = vec![cx.observe(&state, |_, _, cx| cx.notify())];
         subscriptions.extend(composer_subs);
         subscriptions.extend(find_subs);
@@ -198,6 +217,7 @@ impl ChatView {
             connected: false,
             title: String::new(),
             focus: cx.focus_handle(),
+            zoom,
             list,
             row_keys: Vec::new(),
             follow_bottom: true,
@@ -285,6 +305,55 @@ impl ChatView {
 
     pub fn focus_composer(&self, window: &mut Window, cx: &mut App) {
         self.composer.input.update(cx, |input, cx| input.focus(window, cx));
+    }
+
+    pub fn take_focus(&self, window: &mut Window, cx: &mut App) {
+        if self.find.open {
+            self.find.input.update(cx, |input, cx| input.focus(window, cx));
+        } else if self.can_type() {
+            self.focus_composer(window, cx);
+        } else {
+            window.focus(&self.focus, cx);
+        }
+    }
+
+    pub fn can_type(&self) -> bool {
+        self.model.state() != ChatState::Ended
+    }
+
+    pub fn composer_focused(&self, window: &Window, cx: &App) -> bool {
+        self.composer.input.read(cx).focus_handle(cx).is_focused(window)
+    }
+
+    pub fn paste_from_outside(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.find.open || !self.can_type() {
+            return false;
+        }
+        self.focus_composer(window, cx);
+        self.paste_into_composer(window, cx);
+        true
+    }
+
+    fn paste_into_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match read_paste(cx) {
+            ClipboardPaste::Text(text) => self.composer.input.update(cx, |input, cx| input.replace(text, window, cx)),
+            ClipboardPaste::ImagePng(png) => self.prepare_image_bytes(String::new(), png, cx),
+            ClipboardPaste::Empty => {}
+        }
+    }
+
+    /// The column as drawn at this pane's zoom; the width a grip saves stays unzoomed.
+    fn column(&self) -> f32 {
+        column_width(chosen_width(), f32::INFINITY) * self.zoom
+    }
+
+    fn ctrl_wheel(&self) -> zoom::OnCtrlWheel {
+        let (state, sink) = (self.state.clone(), self.sink.clone());
+        Rc::new(move |delta_y, _, cx| {
+            if let Some(next) = chat_wheel_zoom(state.read(cx).chat_zoom, delta_y) {
+                sink(AppCommand::SetChatZoom(next));
+            }
+        })
     }
 
     pub fn open_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -469,12 +538,15 @@ impl ChatView {
         }
     }
 
-    fn jump_to_latest(&mut self, cx: &mut Context<Self>) {
+    fn jump_to_latest(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.list.set_follow_mode(FollowMode::Tail);
         self.list.scroll_to_end();
         self.follow_bottom = true;
         self.has_unread_below = false;
         self.far_from_bottom = false;
+        if self.can_type() {
+            self.focus_composer(window, cx);
+        }
         cx.notify();
     }
 
@@ -550,6 +622,8 @@ impl ChatView {
         } else if k.key == "escape" && self.find.open {
             self.close_find(window, cx);
             cx.stop_propagation();
+        } else if crate::app::is_plain_paste(k) && self.focus.is_focused(window) && self.paste_from_outside(window, cx) {
+            cx.stop_propagation();
         }
     }
 }
@@ -578,8 +652,13 @@ impl Focusable for ChatView {
 impl Render for ChatView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = DeckPalette::get(cx);
+        let zoom = self.state.read(cx).chat_zoom;
+        if zoom != self.zoom {
+            self.zoom = zoom;
+            self.list.remeasure();
+        }
         self.composer.prepare(window, cx);
-        div()
+        let pane = div()
             .id("chat-pane")
             .track_focus(&self.focus)
             .key_context("ChatView")
@@ -593,7 +672,8 @@ impl Render for ChatView {
             .text_color(p.chat_fg)
             .child(self.render_transcript(&p, window, cx))
             .child(self.render_composer(&p, window, cx))
-            .child(self.render_drop_overlay(&p, cx))
+            .child(self.render_drop_overlay(&p, cx));
+        zoom::Zoomed::new(zoom, pane, self.ctrl_wheel())
     }
 }
 
@@ -672,5 +752,198 @@ mod tests {
             assert!(!chat.follow_bottom, "scrolling up stops following the latest message");
             assert!(chat.far_from_bottom, "400px above the latest message shows the jump button");
         });
+    }
+
+    type Sent = Arc<Mutex<Vec<AppCommand>>>;
+
+    fn recording_sink() -> (AppActionSink, Sent) {
+        let sent: Sent = Arc::default();
+        let into = sent.clone();
+        (Arc::new(move |cmd| into.lock().unwrap().push(cmd)), sent)
+    }
+
+    fn with_notes(chat: &mut ChatView, count: usize, cx: &mut Context<ChatView>) {
+        for i in 0..count {
+            chat.model.add_note(Tone::Plain, format!("note number {i}"));
+        }
+        chat.after_model_change(cx);
+    }
+
+    fn wheel(cx: &mut gpui_test::VisualTestContext, delta: ScrollDelta, control: bool) {
+        cx.simulate_event(ScrollEvent {
+            position: point(px(250.), px(120.)),
+            delta,
+            modifiers: gpui_kit::Modifiers { control, ..Default::default() },
+            ..Default::default()
+        });
+    }
+
+    #[test]
+    fn ctrl_wheel_over_the_chat_zooms_it_and_leaves_the_conversation_where_it_was() {
+        let mut app = TestAppContext::single();
+        app.update(gpui_kit::init);
+        let cx = app.add_empty_window();
+        let (sink, sent) = recording_sink();
+        let chat = cx.update(|window, cx| {
+            let state = cx.new(|_| AppState::default());
+            cx.new(|cx| ChatView::new(state, sink, window, cx))
+        });
+        chat.update(cx, |chat, cx| with_notes(chat, 60, cx));
+        let draw = |cx: &mut gpui_test::VisualTestContext| {
+            cx.draw(point(px(0.), px(0.)), size(px(600.), px(500.)), |_, _| chat.clone().into_any_element());
+        };
+        draw(cx);
+
+        wheel(cx, ScrollDelta::Lines(point(0., 3.)), true);
+        wheel(cx, ScrollDelta::Pixels(point(px(0.), px(-120.))), true);
+        let zooms: Vec<AppCommand> = sent.lock().unwrap().clone();
+        assert_eq!(zooms, vec![AppCommand::SetChatZoom(1.1), AppCommand::SetChatZoom(0.9)], "wheel up zooms in, down zooms out");
+        chat.read_with(cx, |chat, _| assert!(chat.follow_bottom && !chat.far_from_bottom, "the conversation did not scroll"));
+
+        draw(cx);
+        wheel(cx, ScrollDelta::Pixels(point(px(0.), px(400.))), false);
+        assert_eq!(sent.lock().unwrap().len(), 2, "a plain wheel is not a zoom");
+        chat.read_with(cx, |chat, _| assert!(!chat.follow_bottom, "a plain wheel still scrolls the conversation"));
+    }
+
+    #[test]
+    fn every_chat_draws_its_prose_at_the_shared_zoom() {
+        let mut app = TestAppContext::single();
+        app.update(gpui_kit::init);
+        let cx = app.add_empty_window();
+        let (state, chat) = cx.update(|window, cx| {
+            let state = cx.new(|_| AppState::default());
+            let sink: AppActionSink = Arc::new(|_| {});
+            let chat = cx.new(|cx| ChatView::new(state.clone(), sink, window, cx));
+            (state, chat)
+        });
+        chat.update(cx, |chat, cx| with_notes(chat, 1, cx));
+        let row_height = |cx: &mut gpui_test::VisualTestContext| {
+            cx.draw(point(px(0.), px(0.)), size(px(900.), px(500.)), |_, _| chat.clone().into_any_element());
+            f32::from(cx.debug_bounds("chat-row-0").expect("the note is drawn").size.height)
+        };
+        let normal = row_height(cx);
+        state.update(cx, |s, cx| {
+            s.handle(AppCommand::SetChatZoom(1.5));
+            cx.notify();
+        });
+        let zoomed = row_height(cx);
+        let ratio = zoomed / normal;
+        assert!((1.4..=1.6).contains(&ratio), "a note {normal}px tall at 100% is {zoomed}px at 150%");
+        chat.read_with(cx, |chat, _| assert_eq!(chat.zoom, 1.5));
+    }
+
+    fn frame(cx: &mut gpui_test::VisualTestContext) {
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+    }
+
+    fn chat_window(app: &mut TestAppContext) -> (Entity<ChatView>, &mut gpui_test::VisualTestContext) {
+        static WINDOWS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        // Drafts are kept per host for the whole process, and tests share the process.
+        let host = format!("paste-test-{}", WINDOWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+        app.update(gpui_kit::init);
+        let (chat, cx) = app.add_window_view(|window, cx| {
+            let state = cx.new(|_| AppState::default());
+            let sink: AppActionSink = Arc::new(|_| {});
+            ChatView::for_host(host, state, sink, ChatCallbacks::default(), window, cx)
+        });
+        frame(cx);
+        (chat, cx)
+    }
+
+    fn copy(cx: &mut gpui_test::VisualTestContext, item: ClipboardItem) {
+        cx.update(|_, cx| cx.write_to_clipboard(item));
+    }
+
+    fn composer_text(chat: &Entity<ChatView>, cx: &mut gpui_test::VisualTestContext) -> String {
+        chat.read_with(cx, |chat, cx| chat.composer.input.read(cx).value().to_string())
+    }
+
+    fn composer_focused(chat: &Entity<ChatView>, cx: &mut gpui_test::VisualTestContext) -> bool {
+        cx.update(|window, cx| chat.read(cx).composer_focused(window, cx))
+    }
+
+    #[test]
+    fn ctrl_v_in_the_message_box_pastes_text_over_the_selection_and_attaches_an_image() {
+        let mut app = TestAppContext::single();
+        let (chat, cx) = chat_window(&mut app);
+        cx.update(|window, cx| {
+            chat.update(cx, |chat, cx| {
+                chat.composer.input.update(cx, |input, cx| {
+                    input.set_value("hello world", window, cx);
+                    input.set_selected_range(6..11, cx);
+                });
+                chat.focus_composer(window, cx);
+            })
+        });
+        copy(cx, ClipboardItem::new_string("there".into()));
+        cx.simulate_keystrokes("ctrl-v");
+        assert_eq!(composer_text(&chat, cx), "hello there");
+
+        let png = {
+            let mut out = std::io::Cursor::new(Vec::new());
+            image::DynamicImage::new_rgba8(2, 2).write_to(&mut out, image::ImageFormat::Png).unwrap();
+            out.into_inner()
+        };
+        copy(cx, ClipboardItem { entries: vec![gpui_kit::ClipboardEntry::Image(Image::from_bytes(ImageFormat::Png, png))] });
+        cx.simulate_keystrokes("ctrl-v");
+        assert_eq!(composer_text(&chat, cx), "hello there", "an image is not text");
+        chat.read_with(cx, |chat, _| assert_eq!(chat.composer.shelf.len(), 1, "the image is attached"));
+    }
+
+    #[test]
+    fn ctrl_v_on_the_pane_itself_gives_the_box_the_keyboard_and_the_paste() {
+        let mut app = TestAppContext::single();
+        let (chat, cx) = chat_window(&mut app);
+        cx.update(|window, cx| {
+            let pane = chat.read(cx).focus.clone();
+            window.focus(&pane, cx);
+        });
+        assert!(!composer_focused(&chat, cx));
+        copy(cx, ClipboardItem::new_string("dictated words".into()));
+        cx.simulate_keystrokes("ctrl-v");
+        assert!(composer_focused(&chat, cx), "the box takes the keyboard");
+        assert_eq!(composer_text(&chat, cx), "dictated words");
+    }
+
+    #[test]
+    fn ctrl_v_in_the_find_box_stays_in_the_find_box() {
+        let mut app = TestAppContext::single();
+        let (chat, cx) = chat_window(&mut app);
+        cx.update(|window, cx| chat.update(cx, |chat, cx| chat.open_find(window, cx)));
+        frame(cx);
+        copy(cx, ClipboardItem::new_string("needle".into()));
+        cx.simulate_keystrokes("ctrl-v");
+        assert_eq!(chat.read_with(cx, |chat, cx| chat.find.input.read(cx).value().to_string()), "needle");
+        assert_eq!(composer_text(&chat, cx), "", "the message box is left alone");
+        assert!(!composer_focused(&chat, cx));
+    }
+
+    #[test]
+    fn a_plain_click_on_the_conversation_gives_the_box_the_keyboard_and_a_drag_does_not() {
+        let mut app = TestAppContext::single();
+        let (chat, cx) = chat_window(&mut app);
+        chat.update(cx, |chat, cx| with_notes(chat, 3, cx));
+        frame(cx);
+        let at = point(px(300.), px(60.));
+        cx.simulate_mouse_down(at, gpui_kit::MouseButton::Left, gpui_kit::Modifiers::default());
+        cx.simulate_mouse_move(at + point(px(60.), px(0.)), Some(gpui_kit::MouseButton::Left), gpui_kit::Modifiers::default());
+        cx.simulate_mouse_up(at + point(px(60.), px(0.)), gpui_kit::MouseButton::Left, gpui_kit::Modifiers::default());
+        frame(cx);
+        assert!(!composer_focused(&chat, cx), "a drag is a selection");
+        cx.simulate_click(at, gpui_kit::Modifiers::default());
+        frame(cx);
+        assert!(composer_focused(&chat, cx));
+    }
+
+    #[test]
+    fn jumping_to_the_latest_message_gives_the_box_the_keyboard() {
+        let mut app = TestAppContext::single();
+        let (chat, cx) = chat_window(&mut app);
+        cx.update(|window, cx| chat.update(cx, |chat, cx| chat.jump_to_latest(window, cx)));
+        assert!(composer_focused(&chat, cx));
     }
 }

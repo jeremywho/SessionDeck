@@ -5,8 +5,8 @@ use gpui_kit::component::Sizable;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, CursorStyle, Entity, FontWeight, ListState, MouseButton, MouseDownEvent, MouseMoveEvent, SharedString,
-    Subscription, Window, div, list, px, relative,
+    AnyElement, ClickEvent, CursorStyle, Entity, FontWeight, ListState, MouseButton, MouseDownEvent, MouseMoveEvent,
+    SharedString, Subscription, Window, div, list, px, relative,
 };
 use sd_chat_core::display::{DisplayBlock, ToolOutput, ToolView};
 use sd_chat_core::model::{ChatState, ItemBody, ItemKey, QUIET_MS};
@@ -24,8 +24,25 @@ pub const CHAT_TEXT_SIZE: f32 = 16.0;
 pub const CHAT_LINE_HEIGHT: f32 = 1.65;
 pub const CODE_LINE_HEIGHT: f32 = 1.5;
 
-pub fn chat_body<E: Styled>(el: E) -> E {
-    el.text_size(px(CHAT_TEXT_SIZE)).line_height(relative(CHAT_LINE_HEIGHT))
+/// The pane's zoom scales rems on its own; this size is in pixels, so it is scaled here.
+pub fn chat_body<E: Styled>(el: E, zoom: f32) -> E {
+    el.text_size(px(CHAT_TEXT_SIZE * zoom)).line_height(relative(CHAT_LINE_HEIGHT))
+}
+
+const CLICK_SLOP: f32 = 4.0;
+
+/// A plain click on the conversation hands the keyboard to the message box, as `chat.js` does; a drag or a double
+/// click is a selection and leaves it alone.
+pub fn click_focuses_composer(event: &ClickEvent) -> bool {
+    match event {
+        ClickEvent::Mouse(click) => {
+            let moved = click.up.position - click.down.position;
+            click.down.button == MouseButton::Left
+                && click.down.click_count <= 1
+                && f32::from(moved.x).hypot(f32::from(moved.y)) <= CLICK_SLOP
+        }
+        _ => false,
+    }
 }
 
 /// Room above a row: the most where the turn changes hands, the least between one fold and the next.
@@ -284,6 +301,18 @@ impl ChatView {
         cx.notify();
     }
 
+    /// Not while the find bar is open, and not when the click put the keyboard in a box of its own (an answer
+    /// field on a question card): that box keeps it.
+    fn clicked_transcript(&mut self, event: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.find.open || !self.can_type() || !click_focuses_composer(event) {
+            return;
+        }
+        let inner_box = self.focus.contains_focused(window, cx) && !self.focus.is_focused(window) && !self.composer_focused(window, cx);
+        if !inner_box {
+            self.focus_composer(window, cx);
+        }
+    }
+
     fn current_match_row(&self) -> Option<usize> {
         if self.find.open { self.find.matches.get(self.find.current).copied() } else { None }
     }
@@ -296,7 +325,7 @@ impl ChatView {
         let prev = ix.checked_sub(1).and_then(|i| items.get(i)).map(|i| row_kind(&i.body));
         let gap = row_gap(prev, row_kind(&item.body));
         let block = self.model.display_block(item);
-        let width = column_width(chosen_width(), f32::INFINITY);
+        let width = self.column();
         let found = self.current_match_row() == Some(ix);
         let content = self.render_block(ix, &block, &p, window, cx);
         div()
@@ -306,7 +335,8 @@ impl ChatView {
             .px_4()
             .pt(px(gap))
             .child(
-                chat_body(div())
+                chat_body(div(), self.zoom)
+                    .debug_selector(|| format!("chat-row-{ix}"))
                     .w(px(width))
                     .max_w_full()
                     .min_w_0()
@@ -317,7 +347,7 @@ impl ChatView {
     }
 
     pub(super) fn render_transcript(&mut self, p: &DeckPalette, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let width = column_width(chosen_width(), f32::INFINITY);
+        let width = self.column();
         let rows = list(self.list.clone(), cx.processor(|this: &mut ChatView, ix: usize, window, cx| this.render_row(ix, window, cx))).size_full();
         let now = now_ms();
         let status = status_line(self.model.state(), self.model.last_activity_ms(), self.model.last_at(), self.model.exit_code(), now);
@@ -358,7 +388,16 @@ impl ChatView {
                     ),
                 )
             })
-            .child(div().flex_1().min_h_0().relative().child(rows).child(self.render_grips(width, p, cx)))
+            .child(
+                div()
+                    .id("chat-rows")
+                    .flex_1()
+                    .min_h_0()
+                    .relative()
+                    .child(rows)
+                    .child(self.render_grips(width, p, cx))
+                    .on_click(cx.listener(|this, event: &ClickEvent, window, cx| this.clicked_transcript(event, window, cx))),
+            )
             .when_some(status, |d, text| {
                 let busy = self.model.busy();
                 d.child(
@@ -425,7 +464,7 @@ impl ChatView {
             self.grip = None;
             return;
         }
-        let dx = f32::from(event.position.x) - drag.start_x;
+        let dx = (f32::from(event.position.x) - drag.start_x) / self.zoom;
         set_chosen_width(Some(drag.start_width + 2.0 * drag.side * dx));
         self.list.remeasure();
         window.refresh();
@@ -497,7 +536,7 @@ impl ChatView {
                 .child("↓")
                 .when(unread, |d| d.child(div().absolute().top(px(1.)).right(px(1.)).size(px(9.)).rounded_full().bg(p.chat_accent)))
                 .tooltip(|window, cx| gpui_kit::component::tooltip::Tooltip::new("Jump to latest").build(window, cx))
-                .on_click(cx.listener(|this, _, _, cx| this.jump_to_latest(cx))),
+                .on_click(cx.listener(|this, _, window, cx| this.jump_to_latest(window, cx))),
         )
     }
 
@@ -607,7 +646,7 @@ mod tests {
         fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
             let markdown = gpui_kit::component::text::TextView::markdown("one-line", "A single line of prose.");
             let holder = div().w(px(600.)).debug_selector(|| "chat-line".into()).child(markdown);
-            div().size_full().child(if self.body { chat_body(holder) } else { holder.text_sm() })
+            div().size_full().child(if self.body { chat_body(holder, 1.0) } else { holder.text_sm() })
         }
     }
 

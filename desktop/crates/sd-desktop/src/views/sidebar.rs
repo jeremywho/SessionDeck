@@ -10,8 +10,9 @@ use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Icon, VirtualListScrollHandle, v_virtual_list};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, App, ClickEvent, Context, DispatchPhase, Entity, FontWeight, HitboxBehavior, Hsla, MouseButton,
-    Pixels, Point, ScrollEvent, SharedString, Size, Subscription, Window, canvas, div, px, relative, size, white,
+    AnyElement, AnyView, App, ClickEvent, Context, DismissEvent, DispatchPhase, Entity, EntityId, FontWeight,
+    HitboxBehavior, Hsla, MouseButton, Pixels, Point, ScrollEvent, SharedString, Size, Subscription, WeakEntity, Window,
+    canvas, div, px, relative, size, white,
 };
 use sd_protocol::{DesktopSessionEntry, ROW_ORDER_NAME, ROW_ORDER_STATE, SessionGroup, Settings};
 
@@ -21,13 +22,13 @@ use crate::theme::DeckPalette;
 pub const ROW_HEIGHT: f32 = 46.0;
 pub const GROUP_HEADER_HEIGHT: f32 = 30.0;
 pub const NAME_LINE_HEIGHT: f32 = 1.3;
-pub const ZOOM_STEP: f32 = 0.1;
 pub const DRAG_MIN_DISTANCE: f32 = 14.0;
 pub const DRAG_MIN_HOLD: Duration = Duration::from_millis(180);
 
 const GLYPH_WIDTH: f32 = 40.0;
 const END_WIDTH: f32 = 44.0;
 const ROW_GROUP: &str = "sd-sidebar-row";
+pub const TIP_SELECTOR: &str = "sd-sidebar-tip";
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum FlatItem {
@@ -304,12 +305,7 @@ pub fn drag_meant(distance: f32, held: Duration) -> bool {
 }
 
 pub fn wheel_zoom(zoom: f32, delta_y: f32) -> Option<f32> {
-    if delta_y == 0.0 || !delta_y.is_finite() {
-        return None;
-    }
-    let step = if delta_y > 0.0 { ZOOM_STEP } else { -ZOOM_STEP };
-    let next = (crate::state::clamp_zoom(zoom + step) * 100.0).round() / 100.0;
-    ((next - zoom).abs() > f32::EPSILON).then_some(next)
+    crate::state::wheel_step(zoom, delta_y, crate::state::clamp_zoom)
 }
 
 #[derive(Clone, Debug)]
@@ -509,6 +505,37 @@ fn list_menu(menu: PopupMenu, state: &Entity<AppState>, sink: &AppActionSink, cx
     sort_items(menu.separator().item(PopupMenuItem::label("Sort rows")), by_name, sink)
 }
 
+fn tip(text: impl Into<SharedString>) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
+    let text = text.into();
+    move |window, cx| {
+        let text = text.clone();
+        Tooltip::element(move |_, _| div().debug_selector(|| TIP_SELECTOR.into()).child(text.clone())).build(window, cx)
+    }
+}
+
+type MenuBuilder = dyn Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu;
+
+/// gpui paints tooltips above popups and the menu's backdrop does not cover the rows, so a row's tooltip would open
+/// over its own menu: the sidebar learns of every menu it opens and draws no tooltips until that menu goes.
+fn tracked(
+    sidebar: &WeakEntity<SidebarView>,
+    build: impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static,
+) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
+    let build: Rc<MenuBuilder> = Rc::new(build);
+    let sidebar = sidebar.clone();
+    move |menu, window, cx| {
+        let built = build(menu, window, cx);
+        let (opened, sidebar) = (cx.weak_entity(), sidebar.clone());
+        // The menu entity does not exist until this builder returns.
+        cx.defer(move |cx| {
+            if let Some(menu) = opened.upgrade() {
+                let _ = sidebar.update(cx, |this, cx| this.menu_opened(&menu, cx));
+            }
+        });
+        built
+    }
+}
+
 type Press = (Point<Pixels>, Instant);
 
 pub struct SidebarView {
@@ -521,6 +548,8 @@ pub struct SidebarView {
     zoom: f32,
     scroll: VirtualListScrollHandle,
     press: Rc<Cell<Option<Press>>>,
+    open_menu: Option<EntityId>,
+    _menu_watch: Vec<Subscription>,
     _state_changed: Subscription,
 }
 
@@ -540,6 +569,8 @@ impl SidebarView {
             zoom: 1.0,
             scroll: VirtualListScrollHandle::new(),
             press: Rc::default(),
+            open_menu: None,
+            _menu_watch: Vec::new(),
             _state_changed,
         };
         this.rebuild(cx);
@@ -552,6 +583,29 @@ impl SidebarView {
 
     pub fn sink(&self) -> &AppActionSink {
         &self.sink
+    }
+
+    pub fn menu_open(&self) -> bool {
+        self.open_menu.is_some()
+    }
+
+    fn menu_opened(&mut self, menu: &Entity<PopupMenu>, cx: &mut Context<Self>) {
+        let id = menu.entity_id();
+        self.open_menu = Some(id);
+        // A menu released without a dismiss (its trigger re-rendered away) must not leave tooltips off for good.
+        self._menu_watch = vec![
+            cx.subscribe(menu, move |this, _, _: &DismissEvent, cx| this.menu_closed(id, cx)),
+            cx.observe_release(menu, move |this, _, cx| this.menu_closed(id, cx)),
+        ];
+        cx.notify();
+    }
+
+    /// Only the menu still recorded closes: right-clicking a second row opens its menu before the first one goes.
+    fn menu_closed(&mut self, id: EntityId, cx: &mut Context<Self>) {
+        if self.open_menu == Some(id) {
+            self.open_menu = None;
+            cx.notify();
+        }
     }
 
     /// The list is flattened once per state change, not per frame, so scrolling stays O(viewport).
@@ -696,7 +750,9 @@ impl SidebarView {
                 cx.new(|_| DragPreview { label, p })
             });
         self.with_drop_targets(header, DropOn::Header(name.to_string()), &p, cx)
-            .context_menu(move |menu, window, cx| group_menu(menu, &menu_state, &menu_sink, &menu_name, window, cx))
+            .context_menu(tracked(&cx.weak_entity(), move |menu, window, cx| {
+                group_menu(menu, &menu_state, &menu_sink, &menu_name, window, cx)
+            }))
             .into_any_element()
     }
 
@@ -821,6 +877,7 @@ impl SidebarView {
     fn render_end_cell(&self, row: &DesktopSessionEntry, p: &DeckPalette) -> impl IntoElement {
         let host = row.host_id.clone();
         let exited = row.host_exited;
+        let tips = self.open_menu.is_none();
         let sink = self.sink.clone();
         let red = p.red;
         div().debug_selector(|| "sd-row-end".into()).w(self.z(END_WIDTH)).h_full().flex_none().flex().items_center().justify_center().child(
@@ -835,9 +892,7 @@ impl SidebarView {
                 .when(!exited, |d| d.opacity(0.).group_hover(ROW_GROUP, |s| s.opacity(1.)))
                 .hover(move |s| s.bg(red))
                 .child(Icon::new(IconName::X).size(self.z(12.)).text_color(p.fg2))
-                .tooltip(move |window, cx| {
-                    Tooltip::new(if exited { "Session ended — remove" } else { "End this session" }).build(window, cx)
-                })
+                .when(tips, |d| d.tooltip(tip(if exited { "Session ended — remove" } else { "End this session" })))
                 // The press stops here so the row never starts a click or a drag from it.
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(move |_, _, cx| {
@@ -891,9 +946,8 @@ impl SidebarView {
                     cx.new(|_| DragPreview { label, p })
                 },
             );
-        if !row.row_tooltip.is_empty() {
-            let tip = SharedString::from(row.row_tooltip.clone());
-            el = el.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx));
+        if !row.row_tooltip.is_empty() && self.open_menu.is_none() {
+            el = el.tooltip(tip(row.row_tooltip.clone()));
         }
         let el = self.with_drop_targets(
             el,
@@ -908,7 +962,9 @@ impl SidebarView {
         let host = row.host_id.clone();
         let (menu_state, menu_sink, menu_host) = (self.state.clone(), self.sink.clone(), row.host_id.clone());
         el.on_click(move |_, _, _| open(AppCommand::OpenSession(host.clone())))
-            .context_menu(move |menu, window, cx| row_menu(menu, &menu_state, &menu_sink, &menu_host, window, cx))
+            .context_menu(tracked(&cx.weak_entity(), move |menu, window, cx| {
+                row_menu(menu, &menu_state, &menu_sink, &menu_host, window, cx)
+            }))
             .into_any_element()
     }
 
@@ -963,7 +1019,7 @@ impl Render for SidebarView {
             .on_drop(cx.listener(|this, drag: &DraggedSession, window, cx| this.drop_session(drag, &DropOn::Empty, window, cx)))
             .on_drop(cx.listener(|this, drag: &DraggedGroup, window, cx| this.drop_group(drag, &DropOn::Empty, window, cx)))
         };
-        let list = list.context_menu(move |menu, _, cx| list_menu(menu, &menu_state, &menu_sink, cx));
+        let list = list.context_menu(tracked(&cx.weak_entity(), move |menu, _, cx| list_menu(menu, &menu_state, &menu_sink, cx)));
         div()
             .id("sd-sidebar")
             .relative()
@@ -1253,5 +1309,110 @@ mod tests {
         let (_, pill, end) = draw_sidebar(entry("h1", "s1", "a session"));
         assert!(pill.is_none());
         assert!(end.is_some(), "the control shows the row was drawn");
+    }
+
+    type Sent = Arc<std::sync::Mutex<Vec<AppCommand>>>;
+
+    fn recording_sink() -> (AppActionSink, Sent) {
+        let sent: Sent = Arc::default();
+        let into = sent.clone();
+        (Arc::new(move |cmd| into.lock().unwrap().push(cmd)), sent)
+    }
+
+    fn zooms(sent: &Sent) -> Vec<f32> {
+        sent.lock().unwrap().iter().filter_map(|c| if let AppCommand::SetZoom(z) = c { Some(*z) } else { None }).collect()
+    }
+
+    fn wheel(cx: &mut gpui_test::VisualTestContext, at: Point<Pixels>, lines: f32, control: bool) {
+        cx.simulate_event(ScrollEvent {
+            position: at,
+            delta: gpui_kit::ScrollDelta::Lines(point(0., lines)),
+            modifiers: gpui_kit::Modifiers { control, ..Default::default() },
+            ..Default::default()
+        });
+    }
+
+    #[test]
+    fn ctrl_wheel_over_a_row_zooms_by_a_tenth_and_leaves_the_list_where_it_was() {
+        let mut app = TestAppContext::single();
+        app.update(gpui_kit::init);
+        let cx = app.add_empty_window();
+        let (sink, sent) = recording_sink();
+        let rows = (0..30).map(|i| entry(&format!("h{i}"), &format!("s{i}"), &format!("session {i}"))).collect();
+        let sidebar = cx.update(|window, cx| {
+            let state = cx.new(|_| state_with(rows, vec![]));
+            cx.new(|cx| SidebarView::new(state, sink, window, cx))
+        });
+        cx.draw(point(px(0.), px(0.)), size(px(360.), px(400.)), |_, _| sidebar.clone().into_any_element());
+        let over_a_row = point(px(120.), px(ROW_HEIGHT * 2.5));
+        let offset = |cx: &mut gpui_test::VisualTestContext| sidebar.read_with(cx, |s, _| s.scroll.offset().y);
+
+        wheel(cx, over_a_row, 3.0, true);
+        assert_eq!(zooms(&sent), vec![1.1], "Windows reports the wheel turned up as positive lines: that zooms in");
+        wheel(cx, over_a_row, -3.0, true);
+        assert_eq!(zooms(&sent), vec![1.1, 0.9]);
+        assert_eq!(offset(cx), px(0.), "the list does not scroll while zooming");
+
+        wheel(cx, over_a_row, -3.0, false);
+        assert_eq!(zooms(&sent).len(), 2, "a plain wheel is not a zoom");
+        assert!(offset(cx) < px(0.), "a plain wheel still scrolls the list");
+    }
+
+    fn frame(cx: &mut gpui_test::VisualTestContext) {
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+    }
+
+    fn tip_shown_after_hover(cx: &mut gpui_test::VisualTestContext, at: Point<Pixels>) -> bool {
+        cx.simulate_mouse_move(point(px(300.), px(380.)), None, gpui_kit::Modifiers::default());
+        frame(cx);
+        cx.simulate_mouse_move(at, None, gpui_kit::Modifiers::default());
+        frame(cx);
+        cx.executor().advance_clock(Duration::from_millis(800));
+        frame(cx);
+        cx.debug_bounds(TIP_SELECTOR).is_some()
+    }
+
+    #[test]
+    fn no_row_tooltip_opens_over_an_open_context_menu() {
+        let mut app = TestAppContext::single();
+        app.update(gpui_kit::init);
+        let tipped = |host: &str, name: &str| {
+            let mut row = entry(host, &format!("s-{host}"), name);
+            row.row_tooltip = format!("tip for {name}");
+            row
+        };
+        let rows = vec![tipped("h1", "first"), tipped("h2", "second")];
+        let (sidebar, cx) = app.add_window_view(|window, cx| {
+            let state = cx.new(|_| state_with(rows, vec![]));
+            let sink: AppActionSink = Arc::new(|_| {});
+            SidebarView::new(state, sink, window, cx)
+        });
+        frame(cx);
+        let first = point(px(20.), px(ROW_HEIGHT * 0.5));
+        let second = point(px(20.), px(ROW_HEIGHT * 1.5));
+        assert!(tip_shown_after_hover(cx, first), "a row shows its tooltip when no menu is open");
+
+        let press = point(px(120.), px(ROW_HEIGHT * 0.5));
+        cx.simulate_mouse_down(press, MouseButton::Right, gpui_kit::Modifiers::default());
+        cx.simulate_mouse_up(press, MouseButton::Right, gpui_kit::Modifiers::default());
+        frame(cx);
+        assert!(sidebar.read_with(cx, |s, _| s.menu_open()), "the row's menu is recorded as open");
+        assert!(!tip_shown_after_hover(cx, first), "the row under the menu shows no tooltip");
+        assert!(!tip_shown_after_hover(cx, second), "nor does any other row");
+
+        let press = point(px(120.), px(ROW_HEIGHT * 1.5));
+        cx.simulate_mouse_down(press, MouseButton::Right, gpui_kit::Modifiers::default());
+        cx.simulate_mouse_up(press, MouseButton::Right, gpui_kit::Modifiers::default());
+        frame(cx);
+        assert!(sidebar.read_with(cx, |s, _| s.menu_open()), "the first menu going as the second opens leaves the second open");
+        assert!(!tip_shown_after_hover(cx, first));
+
+        cx.simulate_keystrokes("escape");
+        frame(cx);
+        assert!(!sidebar.read_with(cx, |s, _| s.menu_open()), "dismissing the menu clears it");
+        assert!(tip_shown_after_hover(cx, first), "tooltips come back once the menu is gone");
     }
 }

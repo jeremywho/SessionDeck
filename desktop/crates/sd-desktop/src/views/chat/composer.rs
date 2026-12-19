@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
-use gpui_kit::component::input::{InputEvent, MoveDown, MoveUp, IndentInline, Escape, Textarea, TextareaState};
+use gpui_kit::component::input::{Escape, IndentInline, InputEvent, MoveDown, MoveUp, Paste, Textarea, TextareaState};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::*;
 use gpui_kit::{
@@ -647,7 +647,7 @@ impl ChatView {
         }
         self.model.add_pending_user(&text, images, docs, audios);
         self.set_box("", window, cx);
-        self.jump_to_latest(cx);
+        self.jump_to_latest(window, cx);
         self.after_model_change(cx);
     }
 
@@ -750,7 +750,7 @@ impl ChatView {
         }
     }
 
-    fn prepare_image_bytes(&mut self, name: String, bytes: Vec<u8>, cx: &mut Context<Self>) {
+    pub(super) fn prepare_image_bytes(&mut self, name: String, bytes: Vec<u8>, cx: &mut Context<Self>) {
         let size = bytes.len() as u64;
         let id = self.add_shot(AttachKind::Image, name, size);
         let job = cx.background_executor().spawn(async move {
@@ -772,14 +772,13 @@ impl ChatView {
         cx.notify();
     }
 
-    fn paste_image(&mut self, cx: &mut Context<Self>) -> bool {
-        match crate::clipboard::read_clipboard_image_png() {
-            Some(png) => {
-                self.prepare_image_bytes(String::new(), png, cx);
-                true
-            }
-            None => false,
+    /// Taken ahead of the box's own paste, which opens the clipboard three times and tries each open once.
+    fn on_paste(&mut self, _: &Paste, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.can_type() {
+            return;
         }
+        self.paste_into_composer(window, cx);
+        cx.stop_propagation();
     }
 
     pub(super) fn attach_paths(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
@@ -876,7 +875,7 @@ impl ChatView {
     }
 
     pub(super) fn render_composer(&mut self, p: &DeckPalette, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let width = super::column_width(super::chosen_width(), f32::INFINITY);
+        let width = self.column();
         div().w_full().flex().justify_center().px_4().pb_3().pt_1().child(
             div()
                 .w(px(width))
@@ -1258,7 +1257,6 @@ impl ChatView {
     }
 
     fn render_box(&mut self, p: &DeckPalette, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let weak = cx.entity().downgrade();
         let ended = self.model.state() == ChatState::Ended;
         let placeholder = if self.composer.resume.is_some() {
             "Type to filter, Enter to open, Esc to close".to_string()
@@ -1271,15 +1269,7 @@ impl ChatView {
             self.composer.placeholder = placeholder.clone();
             self.composer.input.update(cx, |s, cx| s.set_placeholder(placeholder, window, cx));
         }
-        let textarea = Textarea::new(&self.composer.input)
-            .appearance(false)
-            .disabled(ended)
-            .on_paste(move |_, _, cx| {
-                if !crate::clipboard::clipboard_has_image_without_text() {
-                    return false;
-                }
-                weak.update(cx, |this, cx| this.paste_image(cx)).unwrap_or(false)
-            });
+        let textarea = Textarea::new(&self.composer.input).appearance(false).disabled(ended);
 
         div()
             .relative()
@@ -1297,9 +1287,10 @@ impl ChatView {
             .capture_action(cx.listener(Self::on_move_down))
             .capture_action(cx.listener(Self::on_tab))
             .capture_action(cx.listener(Self::on_escape))
+            .capture_action(cx.listener(Self::on_paste))
             .children(self.render_menu(p, cx))
             .children(self.render_shelf(p, cx))
-            .child(chat_body(div()).w_full().child(textarea))
+            .child(chat_body(div(), self.zoom).w_full().child(textarea))
             .child(self.render_controls(p, window, cx))
             .children(self.render_picker(p, cx))
     }
@@ -1452,7 +1443,7 @@ impl ChatView {
                     .hover(|s| s.bg(p.chat_over))
                     .child(div().w(px(12.)).text_color(p.chat_accent).child(if on { "✓" } else { "" }))
                     .child(label)
-                    .on_click(cx.listener(move |this, _, _, cx| {
+                    .on_click(cx.listener(move |this, _, window, cx| {
                         let line = match kind {
                             PickerKind::Model => {
                                 this.composer.picked_model = value.clone();
@@ -1463,6 +1454,7 @@ impl ChatView {
                         };
                         this.send_line(line);
                         this.composer.picker = None;
+                        this.focus_composer(window, cx);
                         cx.notify();
                     })),
             );
