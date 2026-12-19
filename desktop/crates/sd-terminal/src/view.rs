@@ -176,6 +176,7 @@ pub struct TerminalView {
     reported_size: Option<(usize, usize)>,
     drag: Option<Drag>,
     reporting_mouse: Option<MouseButtonKind>,
+    last_motion_cell: Option<(usize, usize)>,
     hovered_link: Option<(LinkSpan, String)>,
     wheel_remainder: f32,
     marked_text: Option<String>,
@@ -197,6 +198,7 @@ impl TerminalView {
             reported_size: None,
             drag: None,
             reporting_mouse: None,
+            last_motion_cell: None,
             hovered_link: None,
             wheel_remainder: 0.0,
             marked_text: None,
@@ -342,6 +344,8 @@ impl TerminalView {
             shift: stroke.modifiers.shift,
             meta: stroke.modifiers.platform,
         };
+        // An `Ignored` key is left to propagate: a handled WM_SYSKEYDOWN never reaches DefWindowProc, so consuming
+        // Alt+F4 would keep the window open.
         // Printable text arrives through the input handler (WM_CHAR, IME, dictation); handling it here too would
         // type it twice, since a handled key down suppresses WM_CHAR.
         if keys::is_text_input(&input) {
@@ -362,7 +366,7 @@ impl TerminalView {
                 let lines = (self.emulator.rows() as i32 - 1).max(1);
                 self.emulator.scroll_lines(pages * lines);
             }
-            TerminalKeyAction::Ignored => {}
+            TerminalKeyAction::Ignored => return,
         }
         cx.stop_propagation();
         cx.notify();
@@ -428,6 +432,7 @@ impl TerminalView {
                 Self::mouse_mods(&event.modifiers),
             ) {
                 self.reporting_mouse = Some(kind);
+                self.last_motion_cell = Some((col, row));
                 (self.callbacks.on_input)(bytes);
             }
             return;
@@ -501,6 +506,9 @@ impl TerminalView {
         let (col, row, side) = geometry.cell_at(event.position);
 
         if let Some(kind) = self.reporting_mouse {
+            if self.last_motion_cell.replace((col, row)) == Some((col, row)) {
+                return;
+            }
             let mode = self.emulator.mode();
             if let Some(bytes) = mouse_report(
                 mode,
@@ -534,13 +542,16 @@ impl TerminalView {
 
         if hovered && event.pressed_button.is_none() && self.reports_mouse(event.modifiers.shift) {
             let mode = self.emulator.mode();
-            if let Some(bytes) = mouse_report(
-                mode,
-                MouseReportKind::Move,
-                col,
-                row,
-                Self::mouse_mods(&event.modifiers),
-            ) {
+            let moved_cell = self.last_motion_cell.replace((col, row)) != Some((col, row));
+            if moved_cell
+                && let Some(bytes) = mouse_report(
+                    mode,
+                    MouseReportKind::Move,
+                    col,
+                    row,
+                    Self::mouse_mods(&event.modifiers),
+                )
+            {
                 (self.callbacks.on_input)(bytes);
             }
         }

@@ -58,12 +58,14 @@ pub struct KeyModes {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TerminalKeyAction {
     WriteBytes(Vec<u8>),
+    /// Copies the selection if there is one; the key is the terminal's either way, as deck.html swallows it.
     CopySelection,
     /// The caller reads the clipboard: text goes through [`encode_paste`]; anything else (an image) is a bare
     /// `0x16`, so the CLI reads the clipboard itself.
     RequestPaste,
     ListKey(String),
     ScrollPages(i32),
+    /// Not the terminal's: the caller lets the key go on (to the window, or the OS for Alt+F4 and Alt+Space).
     Ignored,
 }
 
@@ -93,6 +95,12 @@ pub fn is_text_input(input: &KeyInput) -> bool {
     (!input.ctrl && !input.alt) || (input.ctrl && input.alt)
 }
 
+/// Alt+F4 closes the window and Alt+Space opens its system menu; both have to reach the OS, as they do from
+/// deck.html's browser and Windows Terminal.
+fn is_system_chord(input: &KeyInput, key: &str) -> bool {
+    input.alt && !input.ctrl && !input.meta && (key == "f4" || (key == "space" && !input.shift))
+}
+
 /// Encodes a key the way deck.html's xterm.js panes do: the Windows Terminal bindings deck.html adds first,
 /// then xterm.js's own encoding.
 pub fn encode_key(input: &KeyInput, modes: KeyModes) -> TerminalKeyAction {
@@ -105,6 +113,10 @@ pub fn encode_key(input: &KeyInput, modes: KeyModes) -> TerminalKeyAction {
         return TerminalKeyAction::ListKey(format!("F{n}"));
     }
 
+    if is_system_chord(input, key) {
+        return TerminalKeyAction::Ignored;
+    }
+
     let is_paste =
         (input.ctrl && !input.alt && key == "v") || (input.shift && !input.ctrl && key == "insert");
     if is_paste {
@@ -114,11 +126,7 @@ pub fn encode_key(input: &KeyInput, modes: KeyModes) -> TerminalKeyAction {
     let is_copy = (input.ctrl && !input.alt && key == "c" && (input.shift || modes.has_selection))
         || (input.ctrl && !input.shift && key == "insert");
     if is_copy {
-        return if modes.has_selection {
-            TerminalKeyAction::CopySelection
-        } else {
-            TerminalKeyAction::Ignored
-        };
+        return TerminalKeyAction::CopySelection;
     }
 
     if input.alt && !input.ctrl && key == "v" {
@@ -379,14 +387,14 @@ mod tests {
     fn ctrl_shift_c_always_copies_and_never_interrupts() {
         let k = KeyInput::new("c").ctrl().shift();
         assert_eq!(encode_key(&k, SEL), TerminalKeyAction::CopySelection);
-        assert_eq!(encode_key(&k, NONE), TerminalKeyAction::Ignored);
+        assert_eq!(encode_key(&k, NONE), TerminalKeyAction::CopySelection);
     }
 
     #[test]
     fn ctrl_insert_copies() {
         let k = KeyInput::new("insert").ctrl();
         assert_eq!(encode_key(&k, SEL), TerminalKeyAction::CopySelection);
-        assert_eq!(encode_key(&k, NONE), TerminalKeyAction::Ignored);
+        assert_eq!(encode_key(&k, NONE), TerminalKeyAction::CopySelection);
     }
 
     #[test]
@@ -646,12 +654,37 @@ mod tests {
             b"\x1b."
         );
         assert_eq!(
-            bytes(encode_key(&KeyInput::new("space").alt(), NONE)),
+            bytes(encode_key(&KeyInput::new("space").alt().shift(), NONE)),
             b"\x1b "
         );
         assert_eq!(
             bytes(encode_key(&KeyInput::new("x").alt().ctrl(), NONE)),
             vec![0x1b, 0x18]
+        );
+    }
+
+    #[test]
+    fn system_chords_go_to_the_os() {
+        assert_eq!(
+            encode_key(&KeyInput::new("f4").alt(), NONE),
+            TerminalKeyAction::Ignored
+        );
+        assert_eq!(
+            encode_key(&KeyInput::new("space").alt(), NONE),
+            TerminalKeyAction::Ignored
+        );
+        assert_eq!(
+            encode_key(&KeyInput::new("f4").alt().shift(), SEL),
+            TerminalKeyAction::Ignored
+        );
+        assert_eq!(bytes(encode_key(&KeyInput::new("f4"), NONE)), b"\x1bOS");
+        assert_eq!(
+            bytes(encode_key(&KeyInput::new("f4").ctrl().alt(), NONE)),
+            b"\x1b[1;7S"
+        );
+        assert_eq!(
+            bytes(encode_key(&KeyInput::new("space").ctrl().alt(), NONE)),
+            vec![0x1b, 0]
         );
     }
 

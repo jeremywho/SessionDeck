@@ -237,7 +237,8 @@ pub fn mouse_report(
     }
 }
 
-/// `lines` is negative for a wheel turned up (back into history).
+/// `lines` is negative for a wheel turned up (back into history). A program gets one report or one arrow key
+/// per wheel event whatever the line count, as xterm.js sends them.
 pub fn wheel_action(
     mode: TermMode,
     lines: i32,
@@ -250,8 +251,7 @@ pub fn wheel_action(
     }
     if mode.intersects(TermMode::MOUSE_MODE) {
         let button = if lines < 0 { 64 } else { 65 } + mods_bits(mods);
-        let one = encode_mouse(mode, button, false, col, row);
-        return WheelAction::Write(one.repeat(lines.unsigned_abs() as usize));
+        return WheelAction::Write(encode_mouse(mode, button, false, col, row));
     }
     if mode.contains(TermMode::ALT_SCREEN) {
         let prefix: &[u8] = if mode.contains(TermMode::APP_CURSOR) {
@@ -262,7 +262,7 @@ pub fn wheel_action(
         let letter = if lines < 0 { b'A' } else { b'B' };
         let mut seq = prefix.to_vec();
         seq.push(letter);
-        return WheelAction::Write(seq.repeat(lines.unsigned_abs() as usize));
+        return WheelAction::Write(seq);
     }
     WheelAction::Scroll(lines)
 }
@@ -1123,8 +1123,8 @@ mod tests {
             WheelAction::Scroll(-3)
         );
         assert_eq!(
-            wheel_action(TermMode::ALT_SCREEN, -2, 0, 0, none),
-            WheelAction::Write(b"\x1b[A\x1b[A".to_vec())
+            wheel_action(TermMode::ALT_SCREEN, -3, 0, 0, none),
+            WheelAction::Write(b"\x1b[A".to_vec())
         );
         assert_eq!(
             wheel_action(TermMode::ALT_SCREEN | TermMode::APP_CURSOR, 1, 0, 0, none),
@@ -1136,7 +1136,7 @@ mod tests {
             WheelAction::Write(b"\x1b[<64;5;3M".to_vec())
         );
         assert_eq!(
-            wheel_action(sgr, 1, 0, 0, none),
+            wheel_action(sgr, 3, 0, 0, none),
             WheelAction::Write(b"\x1b[<65;1;1M".to_vec())
         );
         assert_eq!(
