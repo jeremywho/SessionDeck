@@ -1,0 +1,750 @@
+
+use std::io::Cursor;
+use std::path::{Path, PathBuf};
+
+use sha2::{Digest, Sha256};
+
+pub const APP_USER_MODEL_ID: &str = "com.jeremywho.sessiondeck";
+pub const WINDOW_TITLE: &str = "Session Deck";
+/// gpui-pre-windows registers every window under this class.
+pub const GPUI_WINDOW_CLASS: &str = "Zed::Window";
+/// Must match `Settings.InstanceMutexName` in the WPF app.
+pub const LEGACY_MUTEX_BASE: &str = "SessionDeck_SingleInstance";
+pub const DESKTOP_MUTEX_BASE: &str = "SessionDeckDesktop_SingleInstance";
+pub const CUTOVER_ENV: &str = "SD_DESKTOP_CUTOVER";
+pub const CUTOVER_FLAG: &str = "--cutover";
+pub const UPDATED_FLAG: &str = "--updated";
+pub const RUN_VALUE_NAME: &str = "SessionDeck";
+
+const APP_ICON: &[u8] = include_bytes!("../../../../app.ico");
+const TRAY_ICON_SIDE: u32 = 32;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ListNavKey {
+    PrevRow,
+    NextRow,
+    PrevUnread,
+    NextUnread,
+}
+
+impl ListNavKey {
+    pub const ALL: [ListNavKey; 4] = [Self::PrevRow, Self::NextRow, Self::PrevUnread, Self::NextUnread];
+
+    pub fn virtual_key(self) -> u32 {
+        match self {
+            Self::PrevRow => 0x7C,
+            Self::NextRow => 0x7D,
+            Self::PrevUnread => 0x7E,
+            Self::NextUnread => 0x7F,
+        }
+    }
+
+    pub fn hotkey_id(self) -> i32 {
+        match self {
+            Self::PrevRow => 0x5D01,
+            Self::NextRow => 0x5D02,
+            Self::PrevUnread => 0x5D03,
+            Self::NextUnread => 0x5D04,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::PrevRow => "F13",
+            Self::NextRow => "F14",
+            Self::PrevUnread => "F15",
+            Self::NextUnread => "F16",
+        }
+    }
+
+    pub fn from_hotkey_id(id: i32) -> Option<Self> {
+        Self::ALL.into_iter().find(|k| k.hotkey_id() == id)
+    }
+
+    pub fn from_key_name(key: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|k| k.name().eq_ignore_ascii_case(key))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NativeShellCommand {
+    ShowWindow,
+    OpenSettings,
+    CheckUpdates,
+    ListKey(ListNavKey),
+    Quit,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct NativeShellStatus {
+    pub tray_active: bool,
+    /// The keys registered here; the rest belong to another app (the WPF deck, side by side).
+    pub hotkeys_owned: Vec<ListNavKey>,
+}
+
+pub struct NativeShellGuard {
+    #[cfg(windows)]
+    thread_id: u32,
+}
+
+#[cfg(windows)]
+impl Drop for NativeShellGuard {
+    fn drop(&mut self) {
+        use windows::Win32::Foundation::{LPARAM, WPARAM};
+        use windows::Win32::UI::WindowsAndMessaging::{PostThreadMessageW, WM_QUIT};
+        if self.thread_id != 0 {
+            let _ = unsafe { PostThreadMessageW(self.thread_id, WM_QUIT, WPARAM(0), LPARAM(0)) };
+        }
+    }
+}
+
+pub struct SingleInstanceGuard {
+    #[cfg(windows)]
+    handle: windows::Win32::Foundation::HANDLE,
+    pub mutex_name: String,
+}
+
+#[cfg(windows)]
+impl Drop for SingleInstanceGuard {
+    fn drop(&mut self) {
+        if !self.handle.is_invalid() {
+            let _ = unsafe { windows::Win32::Foundation::CloseHandle(self.handle) };
+        }
+    }
+}
+
+pub fn resolve_data_dir() -> PathBuf {
+    if let Some(dir) = data_dir_override() {
+        return dir;
+    }
+    let appdata = std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+    appdata.join("SessionDeck")
+}
+
+fn data_dir_override() -> Option<PathBuf> {
+    std::env::var_os("SD_DATA_DIR").filter(|v| !v.is_empty()).map(PathBuf::from)
+}
+
+pub fn cutover_requested(args: &[String], env_value: Option<&str>) -> bool {
+    args.iter().any(|a| a == CUTOVER_FLAG) || env_value.is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+}
+
+fn cutover_from_process() -> bool {
+    let args: Vec<String> = std::env::args().collect();
+    cutover_requested(&args, std::env::var(CUTOVER_ENV).ok().as_deref())
+}
+
+/// Hashed as `Settings.InstanceMutexName` does, so after cutover both apps share one lock per data dir.
+pub fn instance_mutex_name(data_dir_override: Option<&Path>, cutover: bool) -> String {
+    let base = if cutover { LEGACY_MUTEX_BASE } else { DESKTOP_MUTEX_BASE };
+    let Some(dir) = data_dir_override else { return base.to_string() };
+    let full = std::path::absolute(dir).unwrap_or_else(|_| dir.to_path_buf());
+    let upper = full.to_string_lossy().to_uppercase();
+    let digest = Sha256::digest(upper.as_bytes());
+    let hex: String = digest.iter().map(|b| format!("{b:02X}")).collect();
+    format!("{base}_{}", &hex[..16])
+}
+
+#[cfg(windows)]
+fn wide(s: &str) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+    std::ffi::OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
+}
+
+#[cfg(windows)]
+pub fn configure_process_identity() {
+    use windows::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID;
+    use windows::core::PCWSTR;
+    let id = wide(APP_USER_MODEL_ID);
+    let _ = unsafe { SetCurrentProcessExplicitAppUserModelID(PCWSTR(id.as_ptr())) };
+}
+
+#[cfg(not(windows))]
+pub fn configure_process_identity() {}
+
+/// After `--updated` the old instance may still be exiting, so the lock is retried for 8 s.
+#[cfg(windows)]
+pub fn acquire_single_instance(data_dir: &Path, window_title: &str) -> Option<SingleInstanceGuard> {
+    use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError};
+    use windows::Win32::System::Threading::CreateMutexW;
+    use windows::core::PCWSTR;
+
+    let override_dir = data_dir_override().map(|_| data_dir.to_path_buf());
+    let mutex_name = instance_mutex_name(override_dir.as_deref(), cutover_from_process());
+    let name = wide(&mutex_name);
+    let retries = if std::env::args().any(|a| a == UPDATED_FLAG) { 80 } else { 0 };
+    for attempt in 0..=retries {
+        unsafe {
+            let handle = CreateMutexW(None, false, PCWSTR(name.as_ptr())).ok()?;
+            if GetLastError() != ERROR_ALREADY_EXISTS {
+                return Some(SingleInstanceGuard { handle, mutex_name });
+            }
+            let _ = CloseHandle(handle);
+        }
+        if attempt < retries {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    }
+    focus_existing_gpui_window(window_title);
+    None
+}
+
+#[cfg(not(windows))]
+pub fn acquire_single_instance(data_dir: &Path, _window_title: &str) -> Option<SingleInstanceGuard> {
+    Some(SingleInstanceGuard { mutex_name: instance_mutex_name(Some(data_dir), false) })
+}
+
+/// The 32 px entry of `app.ico` as RGBA. Every entry of the icon is PNG-compressed.
+pub fn decode_tray_icon_rgba() -> Option<(Vec<u8>, u32, u32)> {
+    let png = ico_png_entry(APP_ICON, TRAY_ICON_SIDE)?;
+    let mut decoder = png::Decoder::new(Cursor::new(png));
+    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let mut reader = decoder.read_info().ok()?;
+    let mut buf = vec![0u8; reader.output_buffer_size()?];
+    let info = reader.next_frame(&mut buf).ok()?;
+    let raw = &buf[..info.buffer_size()];
+    let rgba = match info.color_type {
+        png::ColorType::Rgba => raw.to_vec(),
+        png::ColorType::Rgb => raw.as_chunks::<3>().0.iter().flat_map(|&[r, g, b]| [r, g, b, 0xFF]).collect(),
+        png::ColorType::GrayscaleAlpha => raw.as_chunks::<2>().0.iter().flat_map(|&[v, a]| [v, v, v, a]).collect(),
+        png::ColorType::Grayscale => raw.iter().flat_map(|&v| [v, v, v, 0xFF]).collect(),
+        png::ColorType::Indexed => return None,
+    };
+    Some((rgba, info.width, info.height))
+}
+
+fn ico_png_entry(ico: &[u8], side: u32) -> Option<&[u8]> {
+    let count = u16::from_le_bytes([*ico.get(4)?, *ico.get(5)?]) as usize;
+    let mut best: Option<(u32, &[u8])> = None;
+    for i in 0..count {
+        let e = ico.get(6 + i * 16..22 + i * 16)?;
+        let w = if e[0] == 0 { 256 } else { u32::from(e[0]) };
+        let size = u32::from_le_bytes([e[8], e[9], e[10], e[11]]) as usize;
+        let offset = u32::from_le_bytes([e[12], e[13], e[14], e[15]]) as usize;
+        let data = ico.get(offset..offset.checked_add(size)?)?;
+        if !data.starts_with(b"\x89PNG") {
+            continue;
+        }
+        let better = match best {
+            None => true,
+            Some((bw, _)) => (w >= side && (bw < side || w < bw)) || (bw < side && w > bw),
+        };
+        if better {
+            best = Some((w, data));
+        }
+    }
+    best.map(|(_, d)| d)
+}
+
+#[cfg(windows)]
+pub fn init_native_shell() -> (NativeShellStatus, async_channel::Receiver<NativeShellCommand>, NativeShellGuard) {
+    use windows::Win32::System::Threading::GetCurrentThreadId;
+
+    let (cmd_tx, cmd_rx) = async_channel::unbounded::<NativeShellCommand>();
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel::<(NativeShellStatus, u32)>();
+    let spawned = std::thread::Builder::new().name("sd-native-shell".into()).spawn(move || {
+        let thread_id = unsafe { GetCurrentThreadId() };
+        let tray = build_tray(&cmd_tx);
+        let owned = register_list_hotkeys();
+        let status = NativeShellStatus { tray_active: tray.is_some(), hotkeys_owned: owned.clone() };
+        let _ = ready_tx.send((status, thread_id));
+        run_message_loop(&cmd_tx);
+        unregister_list_hotkeys(&owned);
+        drop(tray);
+    });
+    let (status, thread_id) = match spawned {
+        Ok(_) => ready_rx.recv().unwrap_or_default(),
+        Err(_) => (NativeShellStatus::default(), 0),
+    };
+    (status, cmd_rx, NativeShellGuard { thread_id })
+}
+
+#[cfg(not(windows))]
+pub fn init_native_shell() -> (NativeShellStatus, async_channel::Receiver<NativeShellCommand>, NativeShellGuard) {
+    let (_tx, rx) = async_channel::unbounded();
+    (NativeShellStatus::default(), rx, NativeShellGuard {})
+}
+
+#[cfg(windows)]
+fn build_tray(cmd_tx: &async_channel::Sender<NativeShellCommand>) -> Option<tray_icon::TrayIcon> {
+    use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
+    use tray_icon::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+
+    let open = MenuItem::new("Open", true, None);
+    let settings = MenuItem::new("Settings\u{2026}", true, None);
+    let updates = MenuItem::new("Check for updates\u{2026}", true, None);
+    let exit = MenuItem::new("Exit", true, None);
+    let routes = [
+        (open.id().clone(), NativeShellCommand::ShowWindow),
+        (settings.id().clone(), NativeShellCommand::OpenSettings),
+        (updates.id().clone(), NativeShellCommand::CheckUpdates),
+        (exit.id().clone(), NativeShellCommand::Quit),
+    ];
+    let menu = Menu::new();
+    let _ = menu.append(&open);
+    let _ = menu.append(&settings);
+    let _ = menu.append(&updates);
+    let _ = menu.append(&PredefinedMenuItem::separator());
+    let _ = menu.append(&exit);
+
+    let menu_tx = cmd_tx.clone();
+    MenuEvent::set_event_handler(Some(std::sync::Arc::new(move |event: MenuEvent| {
+        if let Some((_, cmd)) = routes.iter().find(|(id, _)| *id == event.id) {
+            let _ = menu_tx.try_send(*cmd);
+        }
+    })));
+    let click_tx = cmd_tx.clone();
+    TrayIconEvent::set_event_handler(Some(move |event: TrayIconEvent| {
+        if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = event {
+            let _ = click_tx.try_send(NativeShellCommand::ShowWindow);
+        }
+    }));
+
+    let (rgba, w, h) = decode_tray_icon_rgba()?;
+    let icon = tray_icon::Icon::from_rgba(rgba, w, h).ok()?;
+    TrayIconBuilder::new()
+        .with_tooltip(WINDOW_TITLE)
+        .with_menu(Box::new(menu))
+        .with_menu_on_left_click(false)
+        .with_icon(icon)
+        .build()
+        .ok()
+}
+
+/// A null window registers the keys to this thread, which then gets `WM_HOTKEY` in its queue.
+/// A key another app owns fails to register and is left to it.
+#[cfg(windows)]
+fn register_list_hotkeys() -> Vec<ListNavKey> {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{MOD_NOREPEAT, RegisterHotKey};
+    ListNavKey::ALL
+        .into_iter()
+        .filter(|k| unsafe { RegisterHotKey(None, k.hotkey_id(), MOD_NOREPEAT, k.virtual_key()) }.is_ok())
+        .collect()
+}
+
+#[cfg(windows)]
+fn unregister_list_hotkeys(owned: &[ListNavKey]) {
+    use windows::Win32::UI::Input::KeyboardAndMouse::UnregisterHotKey;
+    for k in owned {
+        let _ = unsafe { UnregisterHotKey(None, k.hotkey_id()) };
+    }
+}
+
+#[cfg(windows)]
+fn run_message_loop(cmd_tx: &async_channel::Sender<NativeShellCommand>) {
+    use windows::Win32::UI::WindowsAndMessaging::{DispatchMessageW, GetMessageW, MSG, TranslateMessage, WM_HOTKEY};
+    let mut msg = MSG::default();
+    while unsafe { GetMessageW(&mut msg, None, 0, 0) }.as_bool() {
+        if msg.message == WM_HOTKEY && msg.hwnd.0.is_null() {
+            if let Some(key) = ListNavKey::from_hotkey_id(msg.wParam.0 as i32) {
+                let _ = cmd_tx.try_send(NativeShellCommand::ListKey(key));
+            }
+            continue;
+        }
+        unsafe {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+}
+
+#[cfg(windows)]
+mod win {
+    use windows::Win32::Foundation::{HWND, LPARAM, RECT};
+    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, HMONITOR, MONITORINFO};
+    use windows::core::BOOL;
+
+    use super::GPUI_WINDOW_CLASS;
+
+    pub fn find_main_hwnd(title: &str) -> Option<HWND> {
+        use windows::Win32::System::Threading::GetCurrentProcessId;
+        use windows::Win32::UI::WindowsAndMessaging::{EnumWindows, GetClassNameW, GetWindowTextW, GetWindowThreadProcessId};
+
+        struct Search<'a> {
+            pid: u32,
+            title: &'a str,
+            found: Option<HWND>,
+        }
+
+        unsafe extern "system" fn visit(hwnd: HWND, lparam: LPARAM) -> BOOL {
+            let search = unsafe { &mut *(lparam.0 as *mut Search<'_>) };
+            let mut pid = 0u32;
+            unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+            if pid != search.pid {
+                return BOOL(1);
+            }
+            let mut class = [0u16; 64];
+            let class_len = unsafe { GetClassNameW(hwnd, &mut class) };
+            if class_len <= 0 || String::from_utf16_lossy(&class[..class_len as usize]) != GPUI_WINDOW_CLASS {
+                return BOOL(1);
+            }
+            let mut text = [0u16; 256];
+            let len = unsafe { GetWindowTextW(hwnd, &mut text) };
+            if search.title.is_empty() || (len > 0 && String::from_utf16_lossy(&text[..len as usize]) == search.title) {
+                search.found = Some(hwnd);
+                return BOOL(0);
+            }
+            BOOL(1)
+        }
+
+        let mut search = Search { pid: unsafe { GetCurrentProcessId() }, title, found: None };
+        let _ = unsafe { EnumWindows(Some(visit), LPARAM((&mut search as *mut Search<'_>) as isize)) };
+        search.found
+    }
+
+    /// Restoring a minimized window and keeping a maximized one maximized: a bare `SW_RESTORE`
+    /// would un-maximize a window that was hidden to the tray.
+    pub fn activate(hwnd: HWND) {
+        use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            ASFW_ANY, AllowSetForegroundWindow, BringWindowToTop, GetForegroundWindow, GetWindowThreadProcessId,
+            IsIconic, SW_RESTORE, SW_SHOW, SetForegroundWindow, ShowWindow,
+        };
+        unsafe {
+            let _ = ShowWindow(hwnd, if IsIconic(hwnd).as_bool() { SW_RESTORE } else { SW_SHOW });
+            let _ = AllowSetForegroundWindow(ASFW_ANY);
+            let fg = GetForegroundWindow();
+            let fg_tid = if fg.0.is_null() { 0 } else { GetWindowThreadProcessId(fg, None) };
+            let cur_tid = GetCurrentThreadId();
+            let attached = fg_tid != 0 && fg_tid != cur_tid && AttachThreadInput(fg_tid, cur_tid, true).as_bool();
+            let _ = BringWindowToTop(hwnd);
+            let _ = SetForegroundWindow(hwnd);
+            if attached {
+                let _ = AttachThreadInput(fg_tid, cur_tid, false);
+            }
+        }
+    }
+
+    pub fn monitor_offset(monitor: HMONITOR) -> (i32, i32) {
+        let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        if unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool() {
+            (info.rcWork.left - info.rcMonitor.left, info.rcWork.top - info.rcMonitor.top)
+        } else {
+            (0, 0)
+        }
+    }
+
+    pub fn is_tool_window(hwnd: HWND) -> bool {
+        use windows::Win32::UI::WindowsAndMessaging::{GWL_EXSTYLE, GetWindowLongPtrW, WS_EX_TOOLWINDOW};
+        let ex = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) };
+        ex & WS_EX_TOOLWINDOW.0 as isize != 0
+    }
+
+    pub fn rect_size(r: &RECT) -> (i32, i32) {
+        (r.right - r.left, r.bottom - r.top)
+    }
+}
+
+#[cfg(windows)]
+fn focus_existing_gpui_window(window_title: &str) {
+    use windows::Win32::UI::WindowsAndMessaging::FindWindowW;
+    use windows::core::PCWSTR;
+    let class = wide(GPUI_WINDOW_CLASS);
+    let title = wide(window_title);
+    if let Ok(hwnd) = unsafe { FindWindowW(PCWSTR(class.as_ptr()), PCWSTR(title.as_ptr())) } {
+        win::activate(hwnd);
+    }
+}
+
+/// `cx.hide()` is a no-op on gpui-pre-windows, so the deck hides itself to the tray here.
+pub fn hide_main_window(title: &str) {
+    #[cfg(windows)]
+    if let Some(hwnd) = win::find_main_hwnd(title) {
+        use windows::Win32::UI::WindowsAndMessaging::{SW_HIDE, ShowWindow};
+        let _ = unsafe { ShowWindow(hwnd, SW_HIDE) };
+    }
+    #[cfg(not(windows))]
+    let _ = title;
+}
+
+pub fn show_and_focus_main_window(title: &str) {
+    #[cfg(windows)]
+    if let Some(hwnd) = win::find_main_hwnd(title) {
+        win::activate(hwnd);
+    }
+    #[cfg(not(windows))]
+    let _ = title;
+}
+
+pub fn is_main_window_visible(title: &str) -> bool {
+    #[cfg(windows)]
+    {
+        use windows::Win32::UI::WindowsAndMessaging::{IsIconic, IsWindowVisible};
+        win::find_main_hwnd(title)
+            .is_some_and(|hwnd| unsafe { IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() })
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = title;
+        true
+    }
+}
+
+pub fn set_always_on_top(title: &str, topmost: bool) -> bool {
+    #[cfg(windows)]
+    {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowPos,
+        };
+        let Some(hwnd) = win::find_main_hwnd(title) else { return false };
+        let after = if topmost { HWND_TOPMOST } else { HWND_NOTOPMOST };
+        unsafe { SetWindowPos(hwnd, Some(after), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE) }.is_ok()
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (title, topmost);
+        false
+    }
+}
+
+/// The taskbar reads a window's extended style only as it is shown, so a visible window is hidden
+/// around the change and shown again without activating it.
+pub fn set_show_in_taskbar(title: &str, show: bool) -> bool {
+    #[cfg(windows)]
+    {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GWL_EXSTYLE, GetWindowLongPtrW, IsWindowVisible, SW_HIDE, SW_SHOWNA, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+            SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos, ShowWindow, WS_EX_APPWINDOW,
+            WS_EX_TOOLWINDOW,
+        };
+        let Some(hwnd) = win::find_main_hwnd(title) else { return false };
+        unsafe {
+            let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+            let (tool, app) = (WS_EX_TOOLWINDOW.0 as isize, WS_EX_APPWINDOW.0 as isize);
+            let next = if show { (ex & !tool) | app } else { (ex & !app) | tool };
+            if next == ex {
+                return true;
+            }
+            let visible = IsWindowVisible(hwnd).as_bool();
+            if visible {
+                let _ = ShowWindow(hwnd, SW_HIDE);
+            }
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next);
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            );
+            if visible {
+                let _ = ShowWindow(hwnd, SW_SHOWNA);
+            }
+        }
+        true
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (title, show);
+        false
+    }
+}
+
+/// In DIPs, the units WPF kept in `Settings.Window*`.
+pub fn get_window_placement_rect(title: &str) -> Option<(f64, f64, f64, f64, bool)> {
+    #[cfg(windows)]
+    {
+        use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromWindow};
+        use windows::Win32::UI::HiDpi::GetDpiForWindow;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetWindowPlacement, GetWindowRect, IsIconic, IsZoomed, SW_SHOWMAXIMIZED, WINDOWPLACEMENT,
+        };
+        let hwnd = win::find_main_hwnd(title)?;
+        let mut wp = WINDOWPLACEMENT { length: std::mem::size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
+        unsafe { GetWindowPlacement(hwnd, &mut wp) }.ok()?;
+        let maximized = wp.showCmd == SW_SHOWMAXIMIZED.0 as u32 || unsafe { IsZoomed(hwnd) }.as_bool();
+        let iconic = unsafe { IsIconic(hwnd) }.as_bool();
+        let rect = if !maximized && !iconic {
+            let mut r = Default::default();
+            unsafe { GetWindowRect(hwnd, &mut r) }.ok()?;
+            r
+        } else {
+            // rcNormalPosition is in workspace coordinates (screen minus the taskbar's edge) unless
+            // the window is a tool window.
+            let mut r = wp.rcNormalPosition;
+            if !win::is_tool_window(hwnd) {
+                let (dx, dy) = win::monitor_offset(unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) });
+                r.left += dx;
+                r.right += dx;
+                r.top += dy;
+                r.bottom += dy;
+            }
+            r
+        };
+        let dpi = unsafe { GetDpiForWindow(hwnd) };
+        let scale = if dpi == 0 { 1.0 } else { f64::from(dpi) / 96.0 };
+        let (w, h) = win::rect_size(&rect);
+        Some((
+            f64::from(rect.left) / scale,
+            f64::from(rect.top) / scale,
+            f64::from(w) / scale,
+            f64::from(h) / scale,
+            maximized,
+        ))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = title;
+        None
+    }
+}
+
+pub fn apply_window_placement(title: &str, left: f64, top: f64, width: f64, height: f64, maximized: bool) -> bool {
+    #[cfg(windows)]
+    {
+        use windows::Win32::Foundation::{POINT, RECT};
+        use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromPoint};
+        use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            IsWindowVisible, SW_HIDE, SW_SHOWMAXIMIZED, SW_SHOWNORMAL, SetWindowPlacement, WINDOWPLACEMENT,
+        };
+        if !(width > 0.0 && height > 0.0 && left.is_finite() && top.is_finite()) {
+            return false;
+        }
+        let Some(hwnd) = win::find_main_hwnd(title) else { return false };
+        let monitor = unsafe { MonitorFromPoint(POINT { x: left as i32, y: top as i32 }, MONITOR_DEFAULTTONEAREST) };
+        let (mut dpi_x, mut dpi_y) = (96u32, 96u32);
+        let _ = unsafe { GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) };
+        let scale = f64::from(dpi_x.max(1)) / 96.0;
+        let (dx, dy) = if win::is_tool_window(hwnd) { (0, 0) } else { win::monitor_offset(monitor) };
+        let l = (left * scale).round() as i32 - dx;
+        let t = (top * scale).round() as i32 - dy;
+        let rect = RECT { left: l, top: t, right: l + (width * scale).round() as i32, bottom: t + (height * scale).round() as i32 };
+        let visible = unsafe { IsWindowVisible(hwnd) }.as_bool();
+        let show = if !visible {
+            SW_HIDE
+        } else if maximized {
+            SW_SHOWMAXIMIZED
+        } else {
+            SW_SHOWNORMAL
+        };
+        let wp = WINDOWPLACEMENT {
+            length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+            showCmd: show.0 as u32,
+            rcNormalPosition: rect,
+            ..Default::default()
+        };
+        unsafe { SetWindowPlacement(hwnd, &wp) }.is_ok()
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (title, left, top, width, height, maximized);
+        false
+    }
+}
+
+/// The Run value is shared with the WPF deck; it belongs to whichever deck is the daily driver.
+pub fn set_run_on_login(enabled: bool, exe_path: &Path) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        use windows::Win32::System::Registry::{
+            HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ, RegCloseKey, RegCreateKeyExW,
+            RegDeleteValueW, RegSetValueExW,
+        };
+        use windows::core::PCWSTR;
+
+        let subkey = wide(r"Software\Microsoft\Windows\CurrentVersion\Run");
+        let value_name = wide(RUN_VALUE_NAME);
+        let mut hkey = HKEY::default();
+        let status = unsafe {
+            RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                PCWSTR(subkey.as_ptr()),
+                None,
+                PCWSTR::null(),
+                REG_OPTION_NON_VOLATILE,
+                KEY_SET_VALUE,
+                None,
+                &mut hkey,
+                None,
+            )
+        };
+        if status.is_err() {
+            return Err(format!("Failed to open the Windows startup key: {status:?}"));
+        }
+        let result = if enabled {
+            let quoted = wide(&format!("\"{}\"", exe_path.display()));
+            let bytes: Vec<u8> = quoted.iter().flat_map(|u| u.to_le_bytes()).collect();
+            let set = unsafe { RegSetValueExW(hkey, PCWSTR(value_name.as_ptr()), None, REG_SZ, Some(&bytes)) };
+            if set.is_err() { Err(format!("Failed to save the startup entry: {set:?}")) } else { Ok(()) }
+        } else {
+            let _ = unsafe { RegDeleteValueW(hkey, PCWSTR(value_name.as_ptr())) };
+            Ok(())
+        };
+        let _ = unsafe { RegCloseKey(hkey) };
+        result
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (enabled, exe_path);
+        Ok(())
+    }
+}
+
+/// Only a process that may set the foreground itself can hand the right on, so call it while handling input.
+pub fn allow_daemon_foreground(daemon_pid: u32) -> bool {
+    #[cfg(windows)]
+    {
+        use windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow;
+        daemon_pid != 0 && unsafe { AllowSetForegroundWindow(daemon_pid) }.is_ok()
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = daemon_pid;
+        false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_tray_icon_is_the_32_px_entry_of_app_ico() {
+        let (rgba, w, h) = decode_tray_icon_rgba().expect("app.ico has a PNG entry");
+        assert_eq!((w, h), (32, 32));
+        assert_eq!(rgba.len(), 32 * 32 * 4);
+        assert!(rgba.as_chunks::<4>().0.iter().any(|px| px[3] > 0));
+    }
+
+    #[test]
+    fn the_icon_entry_nearest_at_or_above_the_asked_size_is_picked() {
+        let png16 = ico_png_entry(APP_ICON, 16).unwrap();
+        let png20 = ico_png_entry(APP_ICON, 20).unwrap();
+        let png256 = ico_png_entry(APP_ICON, 1000).unwrap();
+        assert!(png16.len() < png20.len());
+        assert!(png256.len() > png20.len());
+        assert!(ico_png_entry(b"\0\0\x01\0", 16).is_none());
+    }
+
+    #[test]
+    fn list_keys_map_f13_to_f16_as_list_hot_keys_does() {
+        assert_eq!(ListNavKey::PrevRow.virtual_key(), 0x7C);
+        assert_eq!(ListNavKey::NextUnread.virtual_key(), 0x7F);
+        assert_eq!(ListNavKey::from_hotkey_id(0x5D02), Some(ListNavKey::NextRow));
+        assert_eq!(ListNavKey::from_hotkey_id(1), None);
+        assert_eq!(ListNavKey::from_key_name("f15"), Some(ListNavKey::PrevUnread));
+        assert_eq!(ListNavKey::from_key_name("f12"), None);
+    }
+
+    #[test]
+    fn the_mutex_name_is_distinct_side_by_side_and_shared_after_cutover() {
+        assert_eq!(instance_mutex_name(None, false), "SessionDeckDesktop_SingleInstance");
+        assert_eq!(instance_mutex_name(None, true), "SessionDeck_SingleInstance");
+        let dir = Path::new(r"C:\Temp\sd-iso");
+        assert_eq!(instance_mutex_name(Some(dir), true), "SessionDeck_SingleInstance_5AC162D6740D8002");
+        assert_eq!(instance_mutex_name(Some(dir), false), "SessionDeckDesktop_SingleInstance_5AC162D6740D8002");
+    }
+
+    #[test]
+    fn cutover_is_opt_in_by_flag_or_environment() {
+        let args = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert!(!cutover_requested(&args(&["deck.exe"]), None));
+        assert!(cutover_requested(&args(&["deck.exe", "--cutover"]), None));
+        assert!(cutover_requested(&args(&["deck.exe"]), Some("1")));
+        assert!(cutover_requested(&args(&["deck.exe"]), Some("TRUE")));
+        assert!(!cutover_requested(&args(&["deck.exe"]), Some("0")));
+    }
+}

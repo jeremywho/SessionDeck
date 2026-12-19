@@ -1,0 +1,1330 @@
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use sd_deck::{DeckModel, DeckTab, DropSide, HostRef};
+use sd_protocol::{
+    AdoptRequest, Board, DeckLayout, DesktopEvent, DesktopSessionEntry, DesktopSnapshot, DesktopStartRequest,
+    DeviceInfo, ExternalSessionEntry, FirewallResult, HostLaunchResult, HostRestartResult, MachineLoad, McpAuthRequest,
+    PairCodeResponse, ProfilesResult, ROW_ORDER_NAME, ROW_ORDER_STATE, RelayStatus, SessionGroup, Settings,
+    SettingsPatch, UsageSnapshot, VisibilityRequest,
+};
+
+use crate::platform::ListNavKey;
+
+pub const MIN_ZOOM: f32 = 0.6;
+pub const MAX_ZOOM: f32 = 2.5;
+pub const DEFAULT_SIDEBAR_WIDTH: f32 = 420.0;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TabItem {
+    pub host_id: String,
+    pub session_id: String,
+    pub provider: String,
+    pub title: String,
+    pub kind: String,
+    pub port: u16,
+    pub token: String,
+    pub exited: bool,
+}
+
+impl TabItem {
+    pub fn from_entry(e: &DesktopSessionEntry) -> Self {
+        Self {
+            host_id: e.host_id.clone(),
+            session_id: e.session_id.clone(),
+            provider: e.provider.clone(),
+            title: if e.title.is_empty() { e.name.clone() } else { e.title.clone() },
+            kind: e.kind.clone(),
+            port: e.port,
+            token: e.token.clone(),
+            exited: e.host_exited,
+        }
+    }
+
+    pub fn from_launch(r: &HostLaunchResult) -> Self {
+        Self {
+            host_id: r.host_id.clone(),
+            provider: r.provider.clone(),
+            title: r.provider.clone(),
+            kind: r.kind.clone(),
+            port: r.port,
+            token: r.token.clone(),
+            ..Self::default()
+        }
+    }
+
+    pub fn is_chat(&self) -> bool {
+        self.kind == "chat"
+    }
+}
+
+impl HostRef for TabItem {
+    fn host_id(&self) -> &str {
+        &self.host_id
+    }
+
+    fn session_id(&self) -> &str {
+        &self.session_id
+    }
+}
+
+impl DeckTab for TabItem {
+    type Host = TabItem;
+
+    fn host(&self) -> &TabItem {
+        self
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum GroupPrompt {
+    #[default]
+    New,
+    Rename {
+        current: String,
+    },
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum ActiveOverlay {
+    #[default]
+    None,
+    Settings,
+    GroupPrompt(GroupPrompt),
+}
+
+/// `group_idx` and `at` index [`DeckModel::groups`]; `pinned_group` and `DropSpacer::group_idx` count pinned columns only.
+#[derive(Clone, Debug, PartialEq)]
+pub enum AppCommand {
+    OpenSession(String),
+    StartSession(DesktopStartRequest),
+    RestartSession(String),
+    EndSession(String),
+    RemoveSession(String),
+    /// Session id and whether to adopt it as a chat.
+    AdoptExternal(String, bool),
+    /// Host id and MCP server name.
+    SpawnMcpAuth(String, String),
+    MarkRead(String),
+    MarkAllRead,
+
+    UpdateGroups(Vec<SessionGroup>),
+    OpenNewGroupPrompt,
+    OpenRenameGroupPrompt(String),
+    SetRowOrder(String),
+    UpdateColumns { visible: BTreeMap<String, bool>, order: BTreeMap<String, i32>, width: BTreeMap<String, f64> },
+    SetZoom(f32),
+    ListKey(ListNavKey),
+
+    ActivateTab(String),
+    CloseTab(String),
+    CloseOtherTabs(String),
+    CloseAllTabsInGroup(usize),
+    SplitTabRight(String),
+    MoveTab { host_id: String, group_idx: usize, index: usize },
+    DropTab { host_id: String, pinned_group: usize, side: DropSide },
+    DropSpacer { group_idx: usize, pinned_group: usize, side: DropSide },
+    AddSpacer { at: usize },
+    RemoveSpacer(usize),
+    AddPrPane { at: usize },
+    RemovePrPane,
+    PinGroup(usize),
+    UnpinGroup(usize),
+    OpenFlyout(Option<usize>),
+    ApplyFractions(Vec<f64>),
+    CycleTab(i32),
+    CloseActiveTab,
+
+    RefreshPrs,
+    TogglePrSection(String),
+    TogglePrSeries(String),
+    FocusSessionById(String),
+
+    OpenSettings,
+    CloseOverlay,
+    PatchSettings(Box<SettingsPatch>),
+    IssuePairCode,
+    RevokeDevice(String),
+    AllowFirewall(Option<u16>),
+    OpenLink(String),
+    CopyText(String),
+    ToggleAlwaysOnTop,
+    CheckUpdates,
+    Quit,
+}
+
+pub type AppActionSink = Arc<dyn Fn(AppCommand) + Send + Sync>;
+
+pub fn channel_sink(tx: async_channel::Sender<AppCommand>) -> AppActionSink {
+    Arc::new(move |cmd| {
+        let _ = tx.try_send(cmd);
+    })
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum DaemonRequest {
+    StartSession(DesktopStartRequest),
+    RestartSession { host_id: String, force: bool },
+    EndSession(String),
+    RemoveSession(String),
+    Adopt(AdoptRequest),
+    McpAuth(McpAuthRequest),
+    MarkRead(String),
+    MarkAllRead,
+    PutGroups(Vec<SessionGroup>),
+    PutLayout(DeckLayout),
+    PatchSettings(Box<SettingsPatch>),
+    Visibility(VisibilityRequest),
+    RefreshPrs,
+    TogglePrSection(String),
+    TogglePrSeries(String),
+    OpenLink(String),
+    FocusExternal(String),
+    IssuePairCode,
+    RevokeDevice(String),
+    AllowFirewall(Option<u16>),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum DaemonInbound {
+    Connected(bool),
+    Snapshot(Box<DesktopSnapshot>),
+    Event(Box<DesktopEvent>),
+    Launched(HostLaunchResult),
+    Restarted(HostRestartResult),
+    PairCode(PairCodeResponse),
+    Firewall(FirewallResult),
+    PrBoard(Board),
+    Groups(Vec<SessionGroup>),
+    Settings(Box<Settings>),
+    Failed { request: String, error: String },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PlatformEffect {
+    ShowWindow,
+    SetAlwaysOnTop(bool),
+    SetShowInTaskbar(bool),
+    SetRunOnLogin(bool),
+    ApplyTheme { dark: bool },
+    CopyText(String),
+    AllowDaemonForeground,
+    CheckUpdates,
+    Quit,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Effect {
+    Daemon(DaemonRequest),
+    Platform(PlatformEffect),
+}
+
+/// A section of the session list: one named group, or the sessions in none (`name` empty).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SidebarSection<'a> {
+    pub name: &'a str,
+    pub collapsed: bool,
+    pub rows: Vec<&'a DesktopSessionEntry>,
+}
+
+pub struct AppState {
+    pub sessions: Vec<DesktopSessionEntry>,
+    pub external: Vec<ExternalSessionEntry>,
+    pub external_count: usize,
+    pub groups: Vec<SessionGroup>,
+    pub settings: Settings,
+    pub usage: UsageSnapshot,
+    pub prs: Board,
+    pub machine: Option<MachineLoad>,
+    pub relay: Option<RelayStatus>,
+    pub profiles: ProfilesResult,
+    pub folders: Vec<String>,
+    pub devices: Vec<DeviceInfo>,
+    pub deck: DeckModel<TabItem>,
+    pub active_flyout: Option<usize>,
+    pub overlay: ActiveOverlay,
+    pub sidebar_width: f32,
+    pub zoom: f32,
+    pub daemon_connected: bool,
+    pub status_message: Option<String>,
+    pub pair_code: Option<PairCodeResponse>,
+}
+
+impl Default for AppState {
+    fn default() -> Self {
+        Self {
+            sessions: Vec::new(),
+            external: Vec::new(),
+            external_count: 0,
+            groups: Vec::new(),
+            settings: Settings::default(),
+            usage: UsageSnapshot::default(),
+            prs: Board::default(),
+            machine: None,
+            relay: None,
+            profiles: ProfilesResult::default(),
+            folders: Vec::new(),
+            devices: Vec::new(),
+            deck: DeckModel::new(),
+            active_flyout: None,
+            overlay: ActiveOverlay::None,
+            sidebar_width: DEFAULT_SIDEBAR_WIDTH,
+            zoom: 1.0,
+            daemon_connected: false,
+            status_message: None,
+            pair_code: None,
+        }
+    }
+}
+
+impl AppState {
+    pub fn new(settings: Settings) -> Self {
+        let zoom = clamp_zoom(settings.zoom as f32);
+        Self { groups: settings.session_groups.clone(), settings, zoom, ..Self::default() }
+    }
+
+    pub fn from_snapshot(snapshot: DesktopSnapshot) -> Self {
+        let mut state = Self::default();
+        state.apply_snapshot(snapshot);
+        state
+    }
+
+    pub fn session(&self, host_id: &str) -> Option<&DesktopSessionEntry> {
+        self.sessions.iter().find(|s| s.host_id == host_id)
+    }
+
+    pub fn session_by_session_id(&self, session_id: &str) -> Option<&DesktopSessionEntry> {
+        if session_id.is_empty() {
+            return None;
+        }
+        let mut matching = self.sessions.iter().filter(|s| s.session_id == session_id);
+        let first = matching.clone().next();
+        matching.find(|s| !s.host_exited).or(first)
+    }
+
+    pub fn unread_count(&self) -> usize {
+        self.sessions.iter().filter(|s| s.is_unread && !s.is_background_agent).count()
+    }
+
+    pub fn live_count(&self) -> usize {
+        self.sessions.iter().filter(|s| !s.host_exited && !s.is_background_agent).count()
+    }
+
+    pub fn is_name_order(&self) -> bool {
+        self.settings.row_order == ROW_ORDER_NAME
+    }
+
+    pub fn sorted_sessions(&self) -> Vec<&DesktopSessionEntry> {
+        let by_name = self.is_name_order();
+        let mut rows: Vec<&DesktopSessionEntry> = self.sessions.iter().collect();
+        rows.sort_by(|a, b| {
+            a.group_order
+                .cmp(&b.group_order)
+                .then_with(|| {
+                    if by_name { a.host_exited.cmp(&b.host_exited) } else { a.sort_priority.cmp(&b.sort_priority) }
+                })
+                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+                .then_with(|| a.name.cmp(&b.name))
+        });
+        rows
+    }
+
+    pub fn sidebar_sections(&self) -> Vec<SidebarSection<'_>> {
+        let mut sections: Vec<SidebarSection<'_>> = Vec::new();
+        for row in self.sorted_sessions() {
+            match sections.iter_mut().find(|s| s.name == row.group) {
+                Some(section) => section.rows.push(row),
+                None => sections.push(SidebarSection {
+                    name: row.group.as_str(),
+                    collapsed: self.is_group_collapsed(&row.group),
+                    rows: vec![row],
+                }),
+            }
+        }
+        for g in &self.groups {
+            if !sections.iter().any(|s| s.name == g.name) {
+                sections.push(SidebarSection { name: g.name.as_str(), collapsed: g.collapsed, rows: Vec::new() });
+            }
+        }
+        sections
+    }
+
+    pub fn is_group_collapsed(&self, name: &str) -> bool {
+        !name.is_empty() && self.groups.iter().any(|g| g.name == name && g.collapsed)
+    }
+
+    pub fn active_host_id(&self) -> Option<&str> {
+        self.deck.focused_group().and_then(|g| g.active_id())
+    }
+
+    pub fn layout(&self) -> DeckLayout {
+        self.deck.snapshot(
+            |h| h.session_id.clone(),
+            |h| self.session(&h.host_id).is_some_and(|s| !s.host_exited),
+        )
+    }
+
+    pub fn visibility(&self, visible: bool, focused: bool) -> VisibilityRequest {
+        VisibilityRequest {
+            visible,
+            focused,
+            active_host_id: self.active_host_id().unwrap_or_default().to_string(),
+            has_pr_pane: self.deck.pr_pane().is_some(),
+        }
+    }
+
+    pub fn apply_snapshot(&mut self, snapshot: DesktopSnapshot) {
+        let DesktopSnapshot {
+            sessions,
+            external,
+            external_count,
+            groups,
+            deck,
+            settings,
+            usage,
+            prs,
+            machine,
+            relay,
+            profiles,
+            folders,
+            devices,
+        } = snapshot;
+        self.sessions = sessions;
+        self.external = external;
+        self.external_count = external_count.max(0) as usize;
+        self.groups = groups;
+        self.zoom = clamp_zoom(settings.zoom as f32);
+        self.settings = settings;
+        self.usage = usage;
+        self.prs = prs;
+        self.machine = machine;
+        self.relay = relay;
+        self.profiles = profiles;
+        self.folders = folders;
+        self.devices = devices;
+        let hosts: Vec<TabItem> =
+            self.sessions.iter().filter(|s| !s.is_background_agent).map(TabItem::from_entry).collect();
+        self.deck.restore(&deck, &hosts, |h| h);
+        self.sync_tabs();
+    }
+
+    pub fn apply_event(&mut self, event: DesktopEvent) {
+        match event {
+            DesktopEvent::Sessions(payload) => {
+                self.sessions = payload.sessions;
+                self.external = payload.external;
+                self.external_count = payload.external_count.max(0) as usize;
+                self.sync_tabs();
+            }
+            DesktopEvent::Usage { usage } => self.usage = usage,
+            DesktopEvent::Prs { board } => self.prs = board,
+            DesktopEvent::PrsFetched { fetched_at, error } => {
+                self.prs.fetched_at = fetched_at;
+                self.prs.error = error;
+            }
+            DesktopEvent::Machine { machine } => self.machine = machine,
+            DesktopEvent::Relay { relay } => self.relay = relay,
+            DesktopEvent::Settings { settings } => self.replace_settings(settings),
+            DesktopEvent::HostReplaced { old_host_id, new_host_id, host } => {
+                self.replace_host(&old_host_id, &new_host_id, host);
+            }
+        }
+    }
+
+    pub fn apply_inbound(&mut self, inbound: DaemonInbound) -> Vec<Effect> {
+        let before = WindowLook::of(&self.settings);
+        let mut effects = self.take_inbound(inbound);
+        effects.extend(before.changes_to(WindowLook::of(&self.settings)));
+        effects
+    }
+
+    fn take_inbound(&mut self, inbound: DaemonInbound) -> Vec<Effect> {
+        match inbound {
+            DaemonInbound::Connected(connected) => {
+                self.daemon_connected = connected;
+                if connected {
+                    self.status_message = None;
+                }
+            }
+            DaemonInbound::Snapshot(snapshot) => {
+                self.daemon_connected = true;
+                self.apply_snapshot(*snapshot);
+            }
+            DaemonInbound::Event(event) => self.apply_event(*event),
+            DaemonInbound::Launched(result) => {
+                if !result.host_id.is_empty() {
+                    match self.session(&result.host_id) {
+                        Some(entry) => {
+                            let tab = TabItem::from_entry(entry);
+                            if self.deck.find_by_host(&tab.host_id).is_none() {
+                                self.deck.add(tab, true);
+                            }
+                        }
+                        None => self.deck.add(TabItem::from_launch(&result), true),
+                    }
+                    self.deck.activate(&result.host_id);
+                    return vec![self.persist_layout()];
+                }
+            }
+            DaemonInbound::Restarted(result) => {
+                let host = self.session(&result.new_host_id).cloned();
+                self.replace_host(&result.old_host_id, &result.new_host_id, host);
+            }
+            DaemonInbound::PairCode(code) => self.pair_code = Some(code),
+            DaemonInbound::Firewall(result) => {
+                self.status_message = Some(if result.ok {
+                    "Firewall rule added".to_string()
+                } else {
+                    format!("Firewall rule failed: {}", result.error)
+                });
+            }
+            DaemonInbound::PrBoard(board) => self.prs = board,
+            DaemonInbound::Groups(groups) => {
+                self.settings.session_groups = groups.clone();
+                self.groups = groups;
+            }
+            DaemonInbound::Settings(settings) => self.replace_settings(*settings),
+            DaemonInbound::Failed { request, error } => {
+                self.status_message = Some(if error.is_empty() { format!("{request} failed") } else { format!("{request}: {error}") });
+            }
+        }
+        Vec::new()
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct WindowLook {
+    dark: bool,
+    always_on_top: bool,
+    show_in_taskbar: bool,
+}
+
+impl WindowLook {
+    fn of(s: &Settings) -> Self {
+        Self {
+            dark: crate::theme::is_dark_theme(&s.theme),
+            always_on_top: s.always_on_top,
+            show_in_taskbar: s.show_in_taskbar,
+        }
+    }
+
+    fn changes_to(self, after: Self) -> Vec<Effect> {
+        let mut effects = Vec::new();
+        if after.dark != self.dark {
+            effects.push(Effect::Platform(PlatformEffect::ApplyTheme { dark: after.dark }));
+        }
+        if after.always_on_top != self.always_on_top {
+            effects.push(Effect::Platform(PlatformEffect::SetAlwaysOnTop(after.always_on_top)));
+        }
+        if after.show_in_taskbar != self.show_in_taskbar {
+            effects.push(Effect::Platform(PlatformEffect::SetShowInTaskbar(after.show_in_taskbar)));
+        }
+        effects
+    }
+}
+
+impl AppState {
+    fn replace_settings(&mut self, settings: Settings) {
+        self.groups = settings.session_groups.clone();
+        self.zoom = clamp_zoom(settings.zoom as f32);
+        self.settings = settings;
+    }
+
+    fn sync_tabs(&mut self) {
+        let held: Vec<String> = self.deck.all_tabs().map(|t| t.host_id.clone()).collect();
+        for id in held {
+            if let Some(entry) = self.session(&id) {
+                let fresh = TabItem::from_entry(entry);
+                if self.deck.find_by_host(&id) != Some(&fresh) {
+                    self.deck.replace_host(&id, fresh, |h| h);
+                }
+            }
+        }
+        let joining: Vec<TabItem> = self
+            .sessions
+            .iter()
+            .filter(|s| !s.host_exited && !s.is_background_agent)
+            .filter(|s| self.deck.find_by_host(&s.host_id).is_none() && !self.deck.is_closed(&s.host_id))
+            .map(TabItem::from_entry)
+            .collect();
+        for tab in joining {
+            self.deck.add(tab, false);
+        }
+        self.check_flyout();
+    }
+
+    fn replace_host(&mut self, old_host_id: &str, new_host_id: &str, host: Option<DesktopSessionEntry>) {
+        let tab = match &host {
+            Some(entry) => TabItem::from_entry(entry),
+            None => {
+                let mut tab = self.deck.find_by_host(old_host_id).cloned().unwrap_or_default();
+                tab.host_id = new_host_id.to_string();
+                tab.exited = false;
+                tab
+            }
+        };
+        if let Some(entry) = host {
+            match self.sessions.iter_mut().find(|s| s.host_id == old_host_id || s.host_id == new_host_id) {
+                Some(slot) => *slot = entry,
+                None => self.sessions.push(entry),
+            }
+        }
+        self.deck.replace_host(old_host_id, tab, |h| h);
+    }
+
+    fn check_flyout(&mut self) {
+        if let Some(i) = self.active_flyout
+            && !self.deck.group(i).is_some_and(|g| g.is_unpinned())
+        {
+            self.active_flyout = None;
+        }
+    }
+
+    fn persist_layout(&self) -> Effect {
+        Effect::Daemon(DaemonRequest::PutLayout(self.layout()))
+    }
+
+    fn deck_changed(&mut self, changed: bool) -> Vec<Effect> {
+        self.check_flyout();
+        if changed { vec![self.persist_layout()] } else { Vec::new() }
+    }
+
+    fn mark_read(&mut self, session_id: &str) -> Vec<Effect> {
+        if session_id.is_empty() {
+            return Vec::new();
+        }
+        for s in self.sessions.iter_mut().filter(|s| s.session_id == session_id) {
+            s.is_unread = false;
+        }
+        vec![Effect::Daemon(DaemonRequest::MarkRead(session_id.to_string()))]
+    }
+
+    fn patch(&mut self, patch: SettingsPatch) -> Vec<Effect> {
+        let mut effects = Vec::new();
+        if let Some(v) = patch.always_on_top {
+            effects.push(Effect::Platform(PlatformEffect::SetAlwaysOnTop(v)));
+        }
+        if let Some(v) = patch.show_in_taskbar {
+            effects.push(Effect::Platform(PlatformEffect::SetShowInTaskbar(v)));
+        }
+        if let Some(v) = patch.run_on_login {
+            effects.push(Effect::Platform(PlatformEffect::SetRunOnLogin(v)));
+        }
+        if let Some(theme) = &patch.theme {
+            effects.push(Effect::Platform(PlatformEffect::ApplyTheme { dark: crate::theme::is_dark_theme(theme) }));
+        }
+        apply_settings_patch(&mut self.settings, &patch);
+        self.zoom = clamp_zoom(self.settings.zoom as f32);
+        effects.push(Effect::Daemon(DaemonRequest::PatchSettings(Box::new(patch))));
+        effects
+    }
+
+    pub fn handle(&mut self, cmd: AppCommand) -> Vec<Effect> {
+        use AppCommand as C;
+        use DaemonRequest as D;
+        let daemon = |r: DaemonRequest| vec![Effect::Daemon(r)];
+        match cmd {
+            C::OpenSession(host_id) => self.open_session(&host_id),
+            C::StartSession(req) => daemon(D::StartSession(req)),
+            C::RestartSession(host_id) => daemon(D::RestartSession { host_id, force: false }),
+            C::EndSession(host_id) => daemon(D::EndSession(host_id)),
+            C::RemoveSession(host_id) => {
+                let closed = self.deck.close(&host_id).is_some();
+                self.sessions.retain(|s| s.host_id != host_id);
+                let mut effects = vec![Effect::Daemon(D::RemoveSession(host_id))];
+                effects.extend(self.deck_changed(closed));
+                effects
+            }
+            C::AdoptExternal(session_id, chat) => {
+                daemon(D::Adopt(AdoptRequest { session_id, chat, ..AdoptRequest::default() }))
+            }
+            C::SpawnMcpAuth(host_id, server) => daemon(D::McpAuth(McpAuthRequest { host_id, server })),
+            C::MarkRead(session_id) => self.mark_read(&session_id),
+            C::MarkAllRead => {
+                for s in self.sessions.iter_mut().filter(|s| s.state == "Completed") {
+                    s.is_unread = false;
+                }
+                daemon(D::MarkAllRead)
+            }
+
+            C::UpdateGroups(groups) => {
+                self.groups = groups.clone();
+                self.settings.session_groups = groups.clone();
+                self.overlay = ActiveOverlay::None;
+                daemon(D::PutGroups(groups))
+            }
+            C::OpenNewGroupPrompt => {
+                self.overlay = ActiveOverlay::GroupPrompt(GroupPrompt::New);
+                Vec::new()
+            }
+            C::OpenRenameGroupPrompt(current) => {
+                self.overlay = ActiveOverlay::GroupPrompt(GroupPrompt::Rename { current });
+                Vec::new()
+            }
+            C::SetRowOrder(order) => {
+                if order != ROW_ORDER_STATE && order != ROW_ORDER_NAME {
+                    return Vec::new();
+                }
+                self.patch(SettingsPatch { row_order: Some(order), ..SettingsPatch::default() })
+            }
+            C::UpdateColumns { visible, order, width } => self.patch(SettingsPatch {
+                column_visible: Some(visible),
+                column_order: Some(order),
+                column_width: Some(width),
+                ..SettingsPatch::default()
+            }),
+            C::SetZoom(zoom) => {
+                let zoom = clamp_zoom(zoom);
+                self.patch(SettingsPatch { zoom: Some(f64::from(zoom)), ..SettingsPatch::default() })
+            }
+            C::ListKey(key) => {
+                let mut effects = vec![Effect::Platform(PlatformEffect::ShowWindow)];
+                if let Some(host_id) = self.list_target(key) {
+                    effects.extend(self.open_session(&host_id));
+                }
+                effects
+            }
+
+            C::ActivateTab(host_id) => {
+                let changed = self.deck.activate(&host_id);
+                let mut effects = self.deck_changed(changed);
+                if let Some(sid) = self.session(&host_id).filter(|s| s.is_unread).map(|s| s.session_id.clone()) {
+                    effects.extend(self.mark_read(&sid));
+                }
+                effects
+            }
+            C::CloseTab(host_id) => {
+                let changed = self.deck.close(&host_id).is_some();
+                self.deck_changed(changed)
+            }
+            C::CloseOtherTabs(host_id) => {
+                let Some(gi) = self.deck.group_of(&host_id) else { return Vec::new() };
+                let others: Vec<String> =
+                    self.deck.groups()[gi].tabs().iter().map(|t| t.host_id.clone()).filter(|id| *id != host_id).collect();
+                for id in &others {
+                    self.deck.close(id);
+                }
+                self.deck.activate(&host_id);
+                self.deck_changed(!others.is_empty())
+            }
+            C::CloseAllTabsInGroup(gi) => {
+                let ids: Vec<String> =
+                    self.deck.group(gi).map(|g| g.tabs().iter().map(|t| t.host_id.clone()).collect()).unwrap_or_default();
+                for id in &ids {
+                    self.deck.close(id);
+                }
+                self.deck_changed(!ids.is_empty())
+            }
+            C::SplitTabRight(host_id) => {
+                let Some(gi) = self.deck.group_of(&host_id) else { return Vec::new() };
+                let changed = self.deck.split_at(&host_id, gi + 1, gi);
+                self.deck_changed(changed)
+            }
+            C::MoveTab { host_id, group_idx, index } => {
+                let changed = self.deck.move_to(&host_id, group_idx, index);
+                self.deck_changed(changed)
+            }
+            C::DropTab { host_id, pinned_group, side } => {
+                let changed = self.deck.drop_tab(&host_id, pinned_group, side);
+                self.deck_changed(changed)
+            }
+            C::DropSpacer { group_idx, pinned_group, side } => {
+                let changed = self.deck.drop_spacer(group_idx, pinned_group, side);
+                self.deck_changed(changed)
+            }
+            C::AddSpacer { at } => {
+                self.deck.add_spacer(at);
+                self.deck_changed(true)
+            }
+            C::RemoveSpacer(gi) => {
+                let changed = self.deck.remove_spacer(gi);
+                self.deck_changed(changed)
+            }
+            C::AddPrPane { at } => {
+                let changed = self.deck.add_pr_pane(at).is_some();
+                self.deck_changed(changed)
+            }
+            C::RemovePrPane => {
+                let changed = self.deck.remove_pr_pane();
+                self.deck_changed(changed)
+            }
+            C::PinGroup(gi) => {
+                let changed = self.deck.pin(gi);
+                if self.active_flyout == Some(gi) {
+                    self.active_flyout = None;
+                }
+                self.deck_changed(changed)
+            }
+            C::UnpinGroup(gi) => {
+                let changed = self.deck.unpin(gi);
+                self.deck_changed(changed)
+            }
+            C::OpenFlyout(target) => {
+                self.active_flyout = target.filter(|&i| self.deck.group(i).is_some_and(|g| g.is_unpinned()));
+                Vec::new()
+            }
+            C::ApplyFractions(fractions) => {
+                self.deck.apply_pinned_fractions(&fractions);
+                self.deck_changed(true)
+            }
+            C::CycleTab(delta) => {
+                let Some(id) = self.deck.cycle_target(delta as isize).map(|t| t.host_id.clone()) else {
+                    return Vec::new();
+                };
+                self.handle(C::ActivateTab(id))
+            }
+            C::CloseActiveTab => match self.active_host_id().map(str::to_string) {
+                Some(id) => self.handle(C::CloseTab(id)),
+                None => Vec::new(),
+            },
+
+            C::RefreshPrs => daemon(D::RefreshPrs),
+            C::TogglePrSection(name) => daemon(D::TogglePrSection(name)),
+            C::TogglePrSeries(key) => daemon(D::TogglePrSeries(key)),
+            C::FocusSessionById(session_id) => {
+                if let Some(host_id) =
+                    self.session_by_session_id(&session_id).filter(|s| !s.host_exited).map(|s| s.host_id.clone())
+                {
+                    return self.open_session(&host_id);
+                }
+                if self.external.iter().any(|e| e.session_id == session_id) {
+                    return vec![
+                        Effect::Platform(PlatformEffect::AllowDaemonForeground),
+                        Effect::Daemon(D::FocusExternal(session_id)),
+                    ];
+                }
+                Vec::new()
+            }
+
+            C::OpenSettings => {
+                self.overlay = ActiveOverlay::Settings;
+                vec![Effect::Platform(PlatformEffect::ShowWindow)]
+            }
+            C::CloseOverlay => {
+                self.overlay = ActiveOverlay::None;
+                Vec::new()
+            }
+            C::PatchSettings(patch) => self.patch(*patch),
+            C::IssuePairCode => daemon(D::IssuePairCode),
+            C::RevokeDevice(id) => {
+                self.devices.retain(|d| d.id != id);
+                daemon(D::RevokeDevice(id))
+            }
+            C::AllowFirewall(port) => daemon(D::AllowFirewall(port)),
+            C::OpenLink(uri) => daemon(D::OpenLink(uri)),
+            C::CopyText(text) => vec![Effect::Platform(PlatformEffect::CopyText(text))],
+            C::ToggleAlwaysOnTop => {
+                let next = !self.settings.always_on_top;
+                self.patch(SettingsPatch { always_on_top: Some(next), ..SettingsPatch::default() })
+            }
+            C::CheckUpdates => vec![Effect::Platform(PlatformEffect::CheckUpdates)],
+            C::Quit => vec![Effect::Platform(PlatformEffect::Quit)],
+        }
+    }
+
+    fn open_session(&mut self, host_id: &str) -> Vec<Effect> {
+        let Some(entry) = self.session(host_id).cloned() else {
+            if self.deck.activate(host_id) {
+                return self.deck_changed(true);
+            }
+            return Vec::new();
+        };
+        if !self.deck.activate(host_id) {
+            self.deck.add(TabItem::from_entry(&entry), true);
+        }
+        let mut effects = self.deck_changed(true);
+        if let Some(gi) = self.deck.group_of(host_id).filter(|&gi| self.deck.groups()[gi].is_unpinned()) {
+            self.active_flyout = Some(gi);
+        }
+        if entry.is_unread {
+            effects.extend(self.mark_read(&entry.session_id));
+        }
+        effects
+    }
+
+    fn list_target(&self, key: ListNavKey) -> Option<String> {
+        let ordered: Vec<&DesktopSessionEntry> =
+            self.sorted_sessions().into_iter().filter(|r| !r.is_background_agent).collect();
+        let front = self.active_host_id().unwrap_or_default();
+        let current = ordered.iter().position(|r| r.host_id == front);
+        let unread: Vec<bool> = ordered.iter().map(|r| r.is_unread).collect();
+        let target = match key {
+            ListNavKey::PrevRow => list_step(ordered.len(), current, -1),
+            ListNavKey::NextRow => list_step(ordered.len(), current, 1),
+            ListNavKey::PrevUnread => next_unread(&unread, current, -1),
+            ListNavKey::NextUnread => next_unread(&unread, current, 1),
+        }?;
+        (Some(target) != current).then(|| ordered[target].host_id.clone())
+    }
+}
+
+pub fn clamp_zoom(zoom: f32) -> f32 {
+    if zoom.is_finite() { zoom.clamp(MIN_ZOOM, MAX_ZOOM) } else { 1.0 }
+}
+
+pub fn list_step(count: usize, current: Option<usize>, delta: i32) -> Option<usize> {
+    if count == 0 || delta == 0 {
+        return None;
+    }
+    match current.filter(|&at| at < count) {
+        None => Some(if delta > 0 { 0 } else { count - 1 }),
+        Some(at) => Some((at as i64 + i64::from(delta)).clamp(0, count as i64 - 1) as usize),
+    }
+}
+
+pub fn next_unread(unread: &[bool], current: Option<usize>, direction: i32) -> Option<usize> {
+    let count = unread.len() as i64;
+    if count == 0 || direction == 0 {
+        return None;
+    }
+    let step: i64 = if direction > 0 { 1 } else { -1 };
+    let start = match current {
+        Some(at) if (at as i64) < count => at as i64,
+        _ if step > 0 => -1,
+        _ => count,
+    };
+    let mut index = start + step;
+    while (0..count).contains(&index) {
+        if unread[index as usize] {
+            return Some(index as usize);
+        }
+        index += step;
+    }
+    let end = if step > 0 { count - 1 } else { 0 };
+    (end != start).then_some(end as usize)
+}
+
+pub fn apply_settings_patch(s: &mut Settings, p: &SettingsPatch) {
+    fn set<T: Clone>(target: &mut T, value: &Option<T>) {
+        if let Some(v) = value {
+            *target = v.clone();
+        }
+    }
+    set(&mut s.theme, &p.theme);
+    set(&mut s.always_on_top, &p.always_on_top);
+    set(&mut s.window_width, &p.window_width);
+    set(&mut s.window_height, &p.window_height);
+    set(&mut s.window_left, &p.window_left);
+    set(&mut s.window_top, &p.window_top);
+    set(&mut s.window_maximized, &p.window_maximized);
+    set(&mut s.zoom, &p.zoom);
+    set(&mut s.show_in_taskbar, &p.show_in_taskbar);
+    set(&mut s.terminal_font, &p.terminal_font);
+    set(&mut s.terminal_font_size, &p.terminal_font_size);
+    set(&mut s.terminal_scheme, &p.terminal_scheme);
+    set(&mut s.auto_restart_on_update, &p.auto_restart_on_update);
+    set(&mut s.row_order, &p.row_order);
+    set(&mut s.resume_flags, &p.resume_flags);
+    set(&mut s.codex_flags, &p.codex_flags);
+    set(&mut s.run_on_login, &p.run_on_login);
+    set(&mut s.column_visible, &p.column_visible);
+    set(&mut s.column_order, &p.column_order);
+    set(&mut s.column_width, &p.column_width);
+    set(&mut s.pr_repo_roots, &p.pr_repo_roots);
+    set(&mut s.recent_folders, &p.recent_folders);
+    set(&mut s.pr_pane_introduced, &p.pr_pane_introduced);
+    set(&mut s.pr_expanded_series, &p.pr_expanded_series);
+    set(&mut s.pr_collapsed_sections, &p.pr_collapsed_sections);
+    if let Some(g) = &p.gateway {
+        set(&mut s.gateway.enabled, &g.enabled);
+        set(&mut s.gateway.port, &g.port);
+        if let Some(r) = &g.relay {
+            let relay = &mut s.gateway.relay;
+            set(&mut relay.enabled, &r.enabled);
+            set(&mut relay.ssh_host, &r.ssh_host);
+            set(&mut relay.ssh_port, &r.ssh_port);
+            set(&mut relay.ssh_user, &r.ssh_user);
+            set(&mut relay.remote_port, &r.remote_port);
+            set(&mut relay.public_url, &r.public_url);
+            set(&mut relay.key, &r.key);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sd_protocol::{DeckColumn, DesktopSessionsPayload, GatewayPatch};
+
+    fn entry(host: &str, session: &str, name: &str) -> DesktopSessionEntry {
+        DesktopSessionEntry {
+            host_id: host.into(),
+            session_id: session.into(),
+            name: name.into(),
+            provider: "Claude".into(),
+            kind: "chat".into(),
+            state: "Working".into(),
+            port: 4100,
+            token: format!("tok-{host}"),
+            group_order: 100,
+            ..Default::default()
+        }
+    }
+
+    fn state_with(sessions: Vec<DesktopSessionEntry>) -> AppState {
+        let mut state = AppState::default();
+        state.apply_snapshot(DesktopSnapshot { sessions, ..Default::default() });
+        state
+    }
+
+    fn layouts(effects: &[Effect]) -> usize {
+        effects.iter().filter(|e| matches!(e, Effect::Daemon(DaemonRequest::PutLayout(_)))).count()
+    }
+
+    #[test]
+    fn a_tab_item_is_a_host_ref_and_a_deck_tab() {
+        let mut e = entry("h1", "s1", "alpha");
+        e.title = "Alpha title".into();
+        let tab = TabItem::from_entry(&e);
+        assert_eq!(HostRef::host_id(&tab), "h1");
+        assert_eq!(HostRef::session_id(&tab), "s1");
+        assert_eq!(DeckTab::host(&tab), &tab);
+        assert_eq!(tab.title, "Alpha title");
+        assert!(tab.is_chat());
+        assert_eq!((tab.port, tab.token.as_str()), (4100, "tok-h1"));
+
+        let mut deck: DeckModel<TabItem> = DeckModel::new();
+        deck.add(tab.clone(), true);
+        let layout = deck.snapshot(|h| h.session_id.clone(), |_| true);
+        assert_eq!(layout.columns[0].hosts, vec!["h1"]);
+        assert_eq!(layout.columns[0].sessions, vec!["s1"]);
+
+        let mut renamed = tab.clone();
+        renamed.host_id = "h2".into();
+        let mut restored: DeckModel<TabItem> = DeckModel::new();
+        restored.restore(&layout, &[renamed], |h| h);
+        assert_eq!(restored.groups()[0].active_id(), Some("h2"), "a slot is found again by its session");
+    }
+
+    #[test]
+    fn sessions_are_found_by_host_and_by_session_preferring_the_live_host() {
+        let mut old = entry("h-old", "s1", "alpha");
+        old.host_exited = true;
+        let state = state_with(vec![old, entry("h-new", "s1", "alpha"), entry("h2", "s2", "beta")]);
+        assert_eq!(state.session("h2").map(|s| s.name.as_str()), Some("beta"));
+        assert!(state.session("nope").is_none());
+        assert_eq!(state.session_by_session_id("s1").map(|s| s.host_id.as_str()), Some("h-new"));
+        assert!(state.session_by_session_id("").is_none());
+    }
+
+    #[test]
+    fn unread_counts_skip_background_agents_and_mark_read_is_optimistic() {
+        let mut a = entry("h1", "s1", "a");
+        a.is_unread = true;
+        let mut b = entry("h2", "s2", "b");
+        b.is_unread = true;
+        b.is_background_agent = true;
+        let mut c = entry("h3", "s3", "c");
+        c.is_unread = true;
+        c.state = "Completed".into();
+        let mut state = state_with(vec![a, b, c]);
+        assert_eq!(state.unread_count(), 2);
+
+        let effects = state.handle(AppCommand::MarkRead("s1".into()));
+        assert_eq!(effects, vec![Effect::Daemon(DaemonRequest::MarkRead("s1".into()))]);
+        assert_eq!(state.unread_count(), 1);
+
+        let effects = state.handle(AppCommand::MarkAllRead);
+        assert_eq!(effects, vec![Effect::Daemon(DaemonRequest::MarkAllRead)]);
+        assert_eq!(state.unread_count(), 0);
+    }
+
+    #[test]
+    fn rows_sort_by_group_then_state_band_or_ended_last_then_name() {
+        let mut a = entry("h1", "s1", "zeta");
+        a.sort_priority = 0;
+        let mut b = entry("h2", "s2", "Alpha");
+        b.sort_priority = 2;
+        b.host_exited = true;
+        let mut c = entry("h3", "s3", "beta");
+        c.sort_priority = 2;
+        let mut d = entry("h4", "s4", "gamma");
+        d.group = "Work".into();
+        d.group_order = 0;
+        let mut state = state_with(vec![a, b, c, d]);
+        state.groups = vec![
+            SessionGroup { name: "Work".into(), ..Default::default() },
+            SessionGroup { name: "Empty".into(), collapsed: true, ..Default::default() },
+        ];
+        let names = |s: &AppState| s.sorted_sessions().iter().map(|r| r.name.clone()).collect::<Vec<_>>();
+        assert_eq!(names(&state), vec!["gamma", "zeta", "Alpha", "beta"]);
+
+        state.handle(AppCommand::SetRowOrder("Name".into()));
+        assert_eq!(names(&state), vec!["gamma", "beta", "zeta", "Alpha"]);
+
+        let sections = state.sidebar_sections();
+        let shape: Vec<(&str, bool, usize)> = sections.iter().map(|s| (s.name, s.collapsed, s.rows.len())).collect();
+        assert_eq!(shape, vec![("Work", false, 1), ("", false, 3), ("Empty", true, 0)]);
+    }
+
+    #[test]
+    fn row_order_accepts_only_the_two_known_orders() {
+        let mut state = AppState::default();
+        assert!(state.handle(AppCommand::SetRowOrder("Bogus".into())).is_empty());
+        let effects = state.handle(AppCommand::SetRowOrder("Name".into()));
+        assert_eq!(state.settings.row_order, "Name");
+        assert!(matches!(&effects[..], [Effect::Daemon(DaemonRequest::PatchSettings(p))] if p.row_order.as_deref() == Some("Name")));
+    }
+
+    #[test]
+    fn a_snapshot_restores_the_deck_and_new_hosts_join_without_taking_the_front() {
+        let layout = DeckLayout {
+            columns: vec![DeckColumn {
+                hosts: vec!["h1".into(), "h2".into()],
+                sessions: vec!["s1".into(), "s2".into()],
+                active: "h2".into(),
+                fraction: 1.0,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let mut state = AppState::default();
+        state.apply_snapshot(DesktopSnapshot {
+            sessions: vec![entry("h1", "s1", "a"), entry("h2", "s2", "b")],
+            deck: layout,
+            ..Default::default()
+        });
+        assert_eq!(state.active_host_id(), Some("h2"));
+
+        let mut renamed = entry("h1", "s1", "a");
+        renamed.title = "Renamed".into();
+        state.apply_event(DesktopEvent::Sessions(DesktopSessionsPayload {
+            sessions: vec![renamed, entry("h2", "s2", "b"), entry("h3", "s3", "c")],
+            external: vec![],
+            external_count: 0,
+        }));
+        assert_eq!(state.deck.find_by_host("h1").map(|t| t.title.as_str()), Some("Renamed"));
+        assert!(state.deck.find_by_host("h3").is_some());
+        assert_eq!(state.active_host_id(), Some("h2"));
+    }
+
+    #[test]
+    fn a_replaced_host_keeps_its_tab_place() {
+        let mut state = state_with(vec![entry("h1", "s1", "a"), entry("h2", "s2", "b")]);
+        state.handle(AppCommand::ActivateTab("h1".into()));
+        state.apply_event(DesktopEvent::HostReplaced {
+            old_host_id: "h1".into(),
+            new_host_id: "h9".into(),
+            host: Some(entry("h9", "s1", "a")),
+        });
+        assert_eq!(state.active_host_id(), Some("h9"));
+        assert!(state.deck.find_by_host("h1").is_none());
+        assert!(state.session("h9").is_some());
+        assert!(state.session("h1").is_none());
+    }
+
+    #[test]
+    fn opening_a_session_brings_its_tab_forward_marks_it_read_and_persists() {
+        let mut b = entry("h2", "s2", "b");
+        b.is_unread = true;
+        let mut state = state_with(vec![entry("h1", "s1", "a"), b]);
+        state.handle(AppCommand::CloseTab("h2".into()));
+        assert!(state.deck.find_by_host("h2").is_none());
+
+        let effects = state.handle(AppCommand::OpenSession("h2".into()));
+        assert_eq!(state.active_host_id(), Some("h2"));
+        assert_eq!(layouts(&effects), 1);
+        assert!(effects.contains(&Effect::Daemon(DaemonRequest::MarkRead("s2".into()))));
+        assert_eq!(state.unread_count(), 0);
+        assert!(state.handle(AppCommand::OpenSession("missing".into())).is_empty());
+    }
+
+    #[test]
+    fn deck_commands_change_the_model_and_ask_to_save_the_layout() {
+        let mut state = state_with(vec![entry("h1", "s1", "a"), entry("h2", "s2", "b"), entry("h3", "s3", "c")]);
+        assert_eq!(state.deck.groups().len(), 1);
+
+        let effects = state.handle(AppCommand::SplitTabRight("h3".into()));
+        assert_eq!(layouts(&effects), 1);
+        assert_eq!(state.deck.groups().len(), 2);
+        assert_eq!(state.deck.group_of("h3"), Some(1));
+
+        state.handle(AppCommand::ActivateTab("h1".into()));
+        state.handle(AppCommand::CycleTab(1));
+        assert_eq!(state.active_host_id(), Some("h2"));
+
+        state.handle(AppCommand::CloseOtherTabs("h2".into()));
+        assert_eq!(state.deck.groups()[0].tabs().len(), 1);
+
+        state.handle(AppCommand::CloseActiveTab);
+        assert!(state.deck.find_by_host("h2").is_none());
+
+        state.handle(AppCommand::AddPrPane { at: 0 });
+        assert_eq!(state.deck.pr_pane(), Some(0));
+        assert!(state.visibility(true, true).has_pr_pane);
+        assert!(state.handle(AppCommand::AddPrPane { at: 0 }).is_empty(), "only one PR column");
+        state.handle(AppCommand::RemovePrPane);
+        assert_eq!(state.deck.pr_pane(), None);
+
+        let layout = state.layout();
+        assert_eq!(layout.closed_hosts.len(), 2, "closed tabs of live hosts are remembered");
+    }
+
+    #[test]
+    fn a_flyout_opens_only_on_an_unpinned_column_and_closes_when_it_is_pinned() {
+        let mut state = state_with(vec![entry("h1", "s1", "a"), entry("h2", "s2", "b")]);
+        state.handle(AppCommand::SplitTabRight("h2".into()));
+        state.handle(AppCommand::OpenFlyout(Some(1)));
+        assert_eq!(state.active_flyout, None);
+
+        state.handle(AppCommand::UnpinGroup(1));
+        state.handle(AppCommand::OpenFlyout(Some(1)));
+        assert_eq!(state.active_flyout, Some(1));
+
+        state.handle(AppCommand::PinGroup(1));
+        assert_eq!(state.active_flyout, None);
+    }
+
+    #[test]
+    fn list_keys_step_through_rows_and_jump_to_unread_from_the_front_tab() {
+        let mut c = entry("h3", "s3", "c");
+        c.is_unread = true;
+        let mut state = state_with(vec![entry("h1", "s1", "a"), entry("h2", "s2", "b"), c]);
+        state.handle(AppCommand::ActivateTab("h1".into()));
+
+        let effects = state.handle(AppCommand::ListKey(ListNavKey::NextRow));
+        assert_eq!(effects[0], Effect::Platform(PlatformEffect::ShowWindow));
+        assert_eq!(state.active_host_id(), Some("h2"));
+
+        state.handle(AppCommand::ListKey(ListNavKey::NextUnread));
+        assert_eq!(state.active_host_id(), Some("h3"));
+        assert_eq!(state.unread_count(), 0);
+
+        let effects = state.handle(AppCommand::ListKey(ListNavKey::NextRow));
+        assert_eq!(effects, vec![Effect::Platform(PlatformEffect::ShowWindow)], "already at the bottom");
+    }
+
+    #[test]
+    fn list_navigation_matches_the_csharp_rules() {
+        assert_eq!(list_step(0, None, 1), None);
+        assert_eq!(list_step(3, None, 1), Some(0));
+        assert_eq!(list_step(3, None, -1), Some(2));
+        assert_eq!(list_step(3, Some(2), 1), Some(2));
+        assert_eq!(list_step(3, Some(1), -1), Some(0));
+        assert_eq!(list_step(3, Some(9), 1), Some(0));
+
+        let unread = [false, true, false, false, true];
+        assert_eq!(next_unread(&unread, Some(0), 1), Some(1));
+        assert_eq!(next_unread(&unread, Some(1), 1), Some(4));
+        assert_eq!(next_unread(&unread, Some(4), 1), None);
+        assert_eq!(next_unread(&unread, Some(3), -1), Some(1));
+        assert_eq!(next_unread(&unread, Some(1), -1), Some(0));
+        assert_eq!(next_unread(&unread, Some(0), -1), None);
+        assert_eq!(next_unread(&unread, None, 1), Some(1));
+        assert_eq!(next_unread(&unread, None, -1), Some(4));
+        assert_eq!(next_unread(&[false, false], Some(0), 1), Some(1));
+        assert_eq!(next_unread(&[], None, 1), None);
+    }
+
+    #[test]
+    fn settings_patches_apply_locally_and_raise_platform_effects() {
+        let mut state = AppState::default();
+        let effects = state.handle(AppCommand::ToggleAlwaysOnTop);
+        assert!(state.settings.always_on_top);
+        assert_eq!(effects[0], Effect::Platform(PlatformEffect::SetAlwaysOnTop(true)));
+
+        let patch = SettingsPatch {
+            theme: Some("Light".into()),
+            show_in_taskbar: Some(false),
+            gateway: Some(GatewayPatch { port: Some(7500), ..Default::default() }),
+            ..Default::default()
+        };
+        let effects = state.handle(AppCommand::PatchSettings(Box::new(patch.clone())));
+        assert!(effects.contains(&Effect::Platform(PlatformEffect::ApplyTheme { dark: false })));
+        assert!(effects.contains(&Effect::Platform(PlatformEffect::SetShowInTaskbar(false))));
+        assert_eq!(effects.last(), Some(&Effect::Daemon(DaemonRequest::PatchSettings(Box::new(patch)))));
+        assert_eq!(state.settings.theme, "Light");
+        assert_eq!(state.settings.gateway.port, 7500);
+        assert!(state.settings.gateway.enabled, "unset gateway keys stay");
+
+        state.handle(AppCommand::SetZoom(9.0));
+        assert_eq!(state.zoom, MAX_ZOOM);
+        assert_eq!(state.settings.zoom, f64::from(MAX_ZOOM));
+    }
+
+    #[test]
+    fn settings_from_the_daemon_move_the_window_only_when_they_change() {
+        let mut state = AppState::default();
+        let same = state.settings.clone();
+        assert!(state.apply_inbound(DaemonInbound::Settings(Box::new(same))).is_empty());
+
+        let mut changed = state.settings.clone();
+        changed.theme = "Light".into();
+        changed.always_on_top = !changed.always_on_top;
+        changed.show_in_taskbar = !changed.show_in_taskbar;
+        let effects = state.apply_inbound(DaemonInbound::Event(Box::new(DesktopEvent::Settings {
+            settings: changed.clone(),
+        })));
+        assert_eq!(
+            effects,
+            vec![
+                Effect::Platform(PlatformEffect::ApplyTheme { dark: false }),
+                Effect::Platform(PlatformEffect::SetAlwaysOnTop(changed.always_on_top)),
+                Effect::Platform(PlatformEffect::SetShowInTaskbar(changed.show_in_taskbar)),
+            ]
+        );
+        assert_eq!(state.settings, changed);
+    }
+
+    #[test]
+    fn groups_and_prompts_round_trip_through_the_overlay() {
+        let mut state = AppState::default();
+        state.handle(AppCommand::OpenRenameGroupPrompt("Work".into()));
+        assert_eq!(state.overlay, ActiveOverlay::GroupPrompt(GroupPrompt::Rename { current: "Work".into() }));
+        let groups = vec![SessionGroup { name: "Home".into(), ..Default::default() }];
+        let effects = state.handle(AppCommand::UpdateGroups(groups.clone()));
+        assert_eq!(effects, vec![Effect::Daemon(DaemonRequest::PutGroups(groups.clone()))]);
+        assert_eq!(state.overlay, ActiveOverlay::None);
+        assert_eq!(state.settings.session_groups, groups);
+    }
+
+    #[test]
+    fn focusing_by_session_prefers_a_deck_tab_then_an_external_terminal() {
+        let mut state = state_with(vec![entry("h1", "s1", "a")]);
+        state.external = vec![ExternalSessionEntry { session_id: "ext".into(), ..Default::default() }];
+        state.handle(AppCommand::CloseTab("h1".into()));
+        state.handle(AppCommand::FocusSessionById("s1".into()));
+        assert_eq!(state.active_host_id(), Some("h1"));
+
+        let effects = state.handle(AppCommand::FocusSessionById("ext".into()));
+        assert_eq!(
+            effects,
+            vec![
+                Effect::Platform(PlatformEffect::AllowDaemonForeground),
+                Effect::Daemon(DaemonRequest::FocusExternal("ext".into())),
+            ]
+        );
+        assert!(state.handle(AppCommand::FocusSessionById("nobody".into())).is_empty());
+    }
+
+    #[test]
+    fn a_launched_host_opens_at_the_front_before_its_first_scan() {
+        let mut state = state_with(vec![entry("h1", "s1", "a")]);
+        let effects = state.apply_inbound(DaemonInbound::Launched(HostLaunchResult {
+            host_id: "h7".into(),
+            port: 4200,
+            token: "t".into(),
+            kind: "chat".into(),
+            provider: "Agy".into(),
+        }));
+        assert_eq!(layouts(&effects), 1);
+        assert_eq!(state.active_host_id(), Some("h7"));
+        assert_eq!(state.deck.find_by_host("h7").map(|t| t.port), Some(4200));
+
+        state.apply_inbound(DaemonInbound::Failed { request: "restart".into(), error: "busy".into() });
+        assert_eq!(state.status_message.as_deref(), Some("restart: busy"));
+        state.apply_inbound(DaemonInbound::Connected(true));
+        assert_eq!(state.status_message, None);
+    }
+
+    #[test]
+    fn a_channel_sink_delivers_commands_in_order() {
+        let (tx, rx) = async_channel::unbounded();
+        let sink = channel_sink(tx);
+        sink(AppCommand::OpenSettings);
+        sink(AppCommand::Quit);
+        assert_eq!(rx.try_recv(), Ok(AppCommand::OpenSettings));
+        assert_eq!(rx.try_recv(), Ok(AppCommand::Quit));
+    }
+}

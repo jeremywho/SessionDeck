@@ -4,6 +4,10 @@ version.workspace = true
 edition.workspace = true
 build = "build.rs"
 
+[lib]
+name = "sd_desktop"
+path = "src/lib.rs"
+
 [[bin]]
 name = "sessiondeck-desktop"
 path = "src/main.rs"
@@ -30,7 +34,7 @@ qrcode = { workspace = true }
 rfd = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
-windows = { workspace = true }
+windows = { workspace = true, features = ["Win32_UI_HiDpi"] }
 
 [target.'cfg(windows)'.build-dependencies]
 embed-resource = { workspace = true }
