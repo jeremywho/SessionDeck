@@ -67,6 +67,22 @@ public class GatewayProcessTests : IDisposable
     }
 
     [Fact]
+    public void A_record_from_before_the_desktop_listener_reads_with_no_desktop_port_and_admin_goes_to_the_phone_port()
+    {
+        string path = Path.Combine(_dir, "gateway.json");
+        File.WriteAllText(path, "{\"Pid\":5,\"StartTicks\":1,\"Port\":7420,\"Exe\":\"x\",\"AdminToken\":\"a\"}");
+        var old = GatewayProcess.ReadRecord(path)!;
+        Assert.Equal((0, 7420), (old.DesktopPort, old.AdminPort));
+
+        GatewayProcess.WriteRecord(path, new GatewayRecord(6, 2, 0, "y", "b", DesktopPort: 51000));
+        var loopbackOnly = GatewayProcess.ReadRecord(path)!;
+        Assert.Equal((0, 51000, 51000), (loopbackOnly.Port, loopbackOnly.DesktopPort, loopbackOnly.AdminPort));
+        Assert.DoesNotContain("AdminPort", File.ReadAllText(path));
+
+        Assert.Equal(51000, (loopbackOnly with { Port = 7420 }).AdminPort);
+    }
+
+    [Fact]
     public void Relay_is_not_started_without_a_key()
     {
         var noKey = new Settings();

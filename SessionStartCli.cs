@@ -168,7 +168,8 @@ internal static class SessionStartCli
         try
         {
             using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(15) };
-            using var msg = new HttpRequestMessage(HttpMethod.Post, $"http://127.0.0.1:{gw.Port}/sessions")
+            if (gw.AdminPort <= 0) return (false, false, "", null);
+            using var msg = new HttpRequestMessage(HttpMethod.Post, $"http://127.0.0.1:{gw.AdminPort}/sessions")
             {
                 Content = new StringContent(JsonSerializer.Serialize(request, Json), Encoding.UTF8, "application/json"),
             };

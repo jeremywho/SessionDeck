@@ -22,7 +22,7 @@ internal static class Program
 
         // A CLI hook: forward the event JSON on stdin to this session's host. Never fails the CLI:
         // any error is swallowed and the exit code is 0.
-        if (args.Length > 0 && args[0] == "--gateway")
+        if (args.Length > 0 && args[0] is "--gateway" or "--daemon")
         {
             Environment.Exit(Gateway.GatewayProcess.Run());
             return;

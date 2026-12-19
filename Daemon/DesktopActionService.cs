@@ -65,6 +65,11 @@ internal sealed class DesktopActionService
 
     readonly HashSet<string> _restarting = new(StringComparer.Ordinal);
 
+    public bool IsRestarting(string hostId)
+    {
+        lock (_restarting) return _restarting.Contains(hostId);
+    }
+
     // ---------------- start ----------------
 
     public HostLaunchResult? StartSession(DesktopStartRequest request, Settings settings, Action<string>? rememberFolder = null)

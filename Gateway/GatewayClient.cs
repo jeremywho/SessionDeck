@@ -41,13 +41,15 @@ internal sealed class GatewayClient
     public GatewayClient(GatewayRecord record)
     {
         _record = record;
-        _http = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{record.Port}/"), Timeout = TimeSpan.FromSeconds(3) };
+        _http = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{record.AdminPort}/"), Timeout = TimeSpan.FromSeconds(3) };
         _http.DefaultRequestHeaders.Add("X-Admin-Token", record.AdminToken);
     }
 
+    /// <summary>The running gateway while it serves phones; null while its phone listener is off, since a pairing code needs one.</summary>
     public static GatewayClient? Running() =>
-        GatewayProcess.ReadRecord() is { } r && GatewayProcess.IsAlive(r) ? new GatewayClient(r) : null;
+        GatewayProcess.ReadRecord() is { Port: > 0 } r && GatewayProcess.IsAlive(r) ? new GatewayClient(r) : null;
 
+    /// <summary>The phone listener's port, which goes in the pairing QR.</summary>
     public int Port => _record.Port;
 
     public async Task<(string Code, DateTime ExpiresUtc)?> IssueCodeAsync()

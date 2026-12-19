@@ -2,19 +2,29 @@ using System.Diagnostics;
 using System.IO;
 using System.Net;
 using System.Net.Http;
+using System.Net.Sockets;
 using System.Security.Cryptography;
 using System.Text.Json;
+using System.Text.Json.Serialization;
+using SessionDeck.Daemon;
 using SessionDeck.Host;
 
 namespace SessionDeck.Gateway;
 
-/// <summary>What the running gateway wrote about itself: <c>gateway.json</c> under the data dir.</summary>
-internal sealed record GatewayRecord(int Pid, long StartTicks, int Port, string Exe, string AdminToken);
+/// <summary>
+/// What the running gateway wrote about itself: <c>gateway.json</c> under the data dir. <see cref="Port"/> is the phone
+/// listener (0 while it is off); <see cref="DesktopPort"/> the loopback admin listener (0 in records from before it).
+/// </summary>
+internal sealed record GatewayRecord(int Pid, long StartTicks, int Port, string Exe, string AdminToken, int DesktopPort = 0)
+{
+    /// <summary>Where this machine's own admin requests go: the loopback listener when there is one.</summary>
+    [JsonIgnore] public int AdminPort => DesktopPort > 0 ? DesktopPort : Port;
+}
 
 /// <summary>
-/// The gateway runs as <c>SessionDeck.exe --gateway</c> from a stamped copy, like a host, so an app
-/// update never finds its exe in use. The deck starts it when none is alive and replaces one that
-/// runs an older copy; the gateway itself outlives the deck window.
+/// The gateway runs as <c>SessionDeck.exe --gateway</c> (or <c>--daemon</c>) from a stamped copy, like a host, so an app
+/// update never finds its exe in use. The deck starts it when none is alive and replaces one that runs an older copy;
+/// the gateway itself outlives the deck window.
 /// </summary>
 internal static class GatewayProcess
 {
@@ -30,7 +40,9 @@ internal static class GatewayProcess
         catch (Exception ex) when (ex is JsonException or IOException) { return null; }
     }
 
-    public static void WriteRecord(GatewayRecord r) => AtomicFile.Write(RecordPath, JsonSerializer.Serialize(r, new JsonSerializerOptions { WriteIndented = true }));
+    public static void WriteRecord(GatewayRecord r) => WriteRecord(RecordPath, r);
+
+    internal static void WriteRecord(string path, GatewayRecord r) => AtomicFile.Write(path, JsonSerializer.Serialize(r, new JsonSerializerOptions { WriteIndented = true }));
 
     public static bool IsAlive(GatewayRecord r)
     {
@@ -120,10 +132,11 @@ internal static class GatewayProcess
 
     public static void AskToQuit(GatewayRecord r)
     {
+        if (r.AdminPort <= 0) return;
         try
         {
             using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(2) };
-            using var req = new HttpRequestMessage(HttpMethod.Post, $"http://127.0.0.1:{r.Port}/admin/quit") { Content = new StringContent("") };
+            using var req = new HttpRequestMessage(HttpMethod.Post, $"http://127.0.0.1:{r.AdminPort}/admin/quit") { Content = new StringContent("") };
             req.Headers.Add("X-Admin-Token", r.AdminToken);
             http.Send(req);
         }
@@ -143,144 +156,164 @@ internal static class GatewayProcess
         try { File.AppendAllText(LogPath, $"{DateTime.Now:O} [{Environment.ProcessId}] {line}{Environment.NewLine}"); } catch { }
     }
 
-    /// <summary>The <c>--gateway</c> entry point: serve until asked to quit. Returns the exit code.</summary>
+    /// <summary>
+    /// The <c>--gateway</c> / <c>--daemon</c> entry point: serve until asked to quit. Returns the exit code. The loopback
+    /// desktop listener always runs; the phone listener and the relay run while the settings turn the gateway on.
+    /// </summary>
     public static int Run()
     {
         using var mutex = new Mutex(true, MutexName, out bool isNew);
         if (!isNew) { Log("another gateway holds the mutex; exiting"); return 0; }
         var settings = Settings.Peek();
-        if (!settings.Gateway.Enabled) { Log("gateway disabled in settings; exiting"); return 0; }
+        string dataDir = Settings.DataDir;
 
-        var devices = new DeviceStore(Path.Combine(Settings.DataDir, "devices.json"));
+        var devices = new DeviceStore(Path.Combine(dataDir, "devices.json"));
         string adminToken = Convert.ToHexString(RandomNumberGenerator.GetBytes(16));
-        var catalog = new SessionCatalog();
-        var phoneRead = new PhoneReadStore(Path.Combine(Settings.DataDir, PhoneReadStore.FileName));
-        var phoneEnded = new PhoneEndStore(Path.Combine(Settings.DataDir, PhoneEndStore.FileName));
-        var hosts = new Dictionary<string, HostRecord>(StringComparer.OrdinalIgnoreCase);
-        var gate = new object();
-        List<CatalogEntry> current = new();
-
-        string activePath = Path.Combine(Settings.DataDir, "active-sessions.json");
-        (DateTime WriteUtc, long Length) activeStamp = default;
-        Dictionary<string, long> settledAt = new(StringComparer.OrdinalIgnoreCase);
-        IReadOnlyDictionary<string, long> SettledSnapshot()
-        {
-            try
-            {
-                var fi = new FileInfo(activePath);
-                var stamp = fi.Exists ? (fi.LastWriteTimeUtc, fi.Length) : default;
-                if (stamp != activeStamp)
-                {
-                    settledAt = fi.Exists ? SessionRegistry.ReadSettled(activePath) : new(StringComparer.OrdinalIgnoreCase);
-                    activeStamp = stamp;
-                }
-            }
-            catch { }
-            return settledAt;
-        }
-
-        List<CatalogEntry> BuildCatalog(bool probeCodex)
-        {
-            if (probeCodex) CodexScanner.Probe();
-            var pairs = SessionPipeline.Pair(SessionPipeline.Scan(prune: false));
-            var built = catalog.Build(pairs, Settings.Peek(), DateTime.UtcNow, phoneRead.Snapshot(), SettledSnapshot());
-            lock (gate)
-            {
-                hosts.Clear();
-                foreach (var (h, _) in pairs) hosts[h.Id] = h;
-                current = built;
-            }
-            return built;
-        }
-
-        GatewayServer? server = null;
-        var quit = new TaskCompletionSource();
+        var phoneRead = new PhoneReadStore(Path.Combine(dataDir, PhoneReadStore.FileName));
+        var phoneEnded = new PhoneEndStore(Path.Combine(dataDir, PhoneEndStore.FileName));
         var machine = new MachineLoadMonitor();
-        var loop = new CatalogLoop(
-            () => BuildCatalog(probeCodex: true),
-            _ => server?.CatalogChanged(),
-            () => server?.Subscribers ?? 0,
-            alsoWatch: () => machine.Signature);
+        var quit = new TaskCompletionSource();
 
-        server = new GatewayServer(IPAddress.Any, settings.Gateway.Port, devices,
-            () => { lock (gate) return current; },
-            id => { lock (gate) return hosts.GetValueOrDefault(id); },
-            name => typeof(GatewayServer).Assembly.GetManifestResourceStream("www/" + name),
-            adminToken, settings.Gateway.Relay.Key);
-        server.QuitRequested += () => quit.TrySetResult();
-        server.SubscriberConnected += () => loop.Wake();
-        server.Folders = () => SessionStarter.Folders(Settings.Peek());
+        // Not owned until a desktop client claims it: the WPF window may be running and writing the same files.
+        var state = new DesktopStateService(phoneRead: phoneRead, desktopOwned: false);
+        var actions = new DesktopActionService();
+        var usage = new UsageService();
+        var prs = new PrBoardService(state.SettingsSnapshot, state.MutateSettings, () => PrSessionView.SourcesFrom(state.PrSessions()), state.DescribeSession);
+        GatewayServer server = null!;
+        DesktopDaemonContext context = null!;
+        var upkeep = new UpkeepService(
+            d => context.AutoRestartAsync(d),
+            () => server.DesktopSubscribers > 0 && state.SettingsSnapshot().AutoRestartOnUpdate,
+            () => context.UpkeepCandidates());
+        upkeep.VersionsChanged += state.DebouncedRefresh;
+        ShutdownFreeze? freeze = null;
+        Timer? machineWatch = null;
+        MobileSide? mobile = null;
+        var self = Process.GetCurrentProcess();
+
+        try
+        {
+            server = new GatewayServer(IPAddress.Any, -1, devices,
+                () => state.MobileCatalog,
+                id => state.HostsById.GetValueOrDefault(id),
+                name => typeof(GatewayServer).Assembly.GetManifestResourceStream("www/" + name),
+                adminToken, settings.Gateway.Relay.Key, desktopPort: 0);
+            mobile = new MobileSide(server, dataDir, (s, port, onStatus) => StartRelay(s, port, dataDir, onStatus),
+                (mobilePort, desktopPort) => WriteRecord(new GatewayRecord(self.Id, self.StartTime.ToUniversalTime().Ticks, mobilePort, Environment.ProcessPath ?? "", adminToken, desktopPort)));
+            var side = mobile;
+            context = new DesktopDaemonContext(state, actions, usage, prs, upkeep, devices)
+            {
+                Machine = () => machine.Latest,
+                Relay = () => side.RelayStatus,
+                MobilePort = () => server.Port,
+                ApplyGateway = side.ApplyAsync,
+            };
+            context.Attach(server);
+            WirePhone(server, state, phoneRead, phoneEnded, dataDir);
+            server.Machine = () => machine.Latest;
+            server.QuitRequested += () => quit.TrySetResult();
+            Console.CancelKeyPress += (_, e) => { e.Cancel = true; quit.TrySetResult(); };
+            state.OwnershipTaken += () =>
+            {
+                Log("a desktop client took ownership of settings and the session registry");
+                freeze ??= new ShutdownFreeze();
+                if (!freeze.Start()) Log("shutdown listener did not start");
+            };
+
+            // A fast first list from host records, without waiting on the slow Codex handle probe, so both listeners answer at once.
+            try { state.Rebuild(prune: false); }
+            catch (Exception ex) { App.LogError(ex); Log($"initial fast catalog build failed: {ex.Message}"); }
+            try { server.StartAsync().GetAwaiter().GetResult(); }
+            catch (Exception ex)
+            {
+                Log($"desktop listen failed: {ex.Message}");
+                return 1;
+            }
+            mobile.ApplyAsync(settings).GetAwaiter().GetResult();
+            Log($"listening: desktop 127.0.0.1:{server.DesktopPort}, phones {(server.Port > 0 ? $"port {server.Port}" : "off")}");
+
+            state.RegisterShutdownHandler();
+            state.StartWatchers();
+            state.StartPolling();
+            state.StartCodexProbe();
+            usage.Start();
+            prs.Start();
+            upkeep.Start();
+            string lastMachine = "";
+            machineWatch = new Timer(_ =>
+            {
+                string signature = machine.Signature;
+                if (signature == lastMachine) return;
+                lastMachine = signature;
+                server.CatalogChanged();
+                server.MachineChanged();
+            }, null, TimeSpan.FromSeconds(5), TimeSpan.FromSeconds(5));
+
+            quit.Task.GetAwaiter().GetResult();
+            Log("quit requested");
+            return 0;
+        }
+        finally
+        {
+            machineWatch?.Dispose();
+            upkeep.Dispose();
+            prs.Dispose();
+            usage.Dispose();
+            freeze?.Dispose();
+            try { mobile?.StopRelayAsync().GetAwaiter().GetResult(); } catch (Exception ex) { App.LogError(ex); }
+            try { server?.DisposeAsync().AsTask().GetAwaiter().GetResult(); } catch (Exception ex) { App.LogError(ex); }
+            state.Dispose();
+            try { if (ReadRecord()?.Pid == self.Id) File.Delete(RecordPath); } catch { }
+        }
+    }
+
+    /// <summary>What a phone can ask of the daemon beyond reading: mark read, end, start. Unchanged from the gateway's own.</summary>
+    static void WirePhone(GatewayServer server, DesktopStateService state, PhoneReadStore phoneRead, PhoneEndStore phoneEnded, string dataDir)
+    {
+        void RebuildAfter(TimeSpan wait) => Task.Run(() =>
+        {
+            if (wait > TimeSpan.Zero) Thread.Sleep(wait);
+            try { state.Rebuild(); } catch (Exception ex) { App.LogError(ex); }
+        });
+
+        server.SubscriberConnected += state.DebouncedRefresh;
+        server.Folders = () => SessionStarter.Folders(state.SettingsSnapshot());
         // Read when asked, so naming a page (or taking it away) needs no restart.
-        string pageFile = Path.Combine(Settings.DataDir, PhonePage.FileName);
+        string pageFile = Path.Combine(dataDir, PhonePage.FileName);
         server.Pages = () => PhonePage.LoadAll(pageFile);
         server.MarkRead = sessionId =>
         {
-            // The other phones learn at once; the deck folds the file in on its next refresh.
-            if (phoneRead.Mark(sessionId, DateTime.UtcNow)) Task.Run(() => { try { loop.Tick(); } catch (Exception ex) { App.LogError(ex); } });
+            // Through the shared store, not the ledger: the window folds the file in, and the ledger is the window's until a desktop client claims it.
+            if (phoneRead.Mark(sessionId, DateTime.UtcNow)) RebuildAfter(TimeSpan.Zero);
             return true;
         };
-        server.Machine = () => machine.Latest;
         server.EndSession = hostId =>
         {
-            HostRecord? host;
-            lock (gate) host = hosts.GetValueOrDefault(hostId);
+            var host = state.HostsById.GetValueOrDefault(hostId);
             if (host == null) return false;
             // Written before the host is told: the deck forgets the session even if the gateway goes away now.
             phoneEnded.Mark(host.Id, host.SessionId, DateTime.UtcNow);
             if (!host.HasExited) HostManager.Kill(host);
             Log($"a phone ended host {host.Id}");
-            Task.Run(() => { Thread.Sleep(1500); try { loop.Tick(); } catch (Exception ex) { App.LogError(ex); } });
+            RebuildAfter(TimeSpan.FromMilliseconds(1500));
             return true;
         };
         server.StartSession = request =>
         {
             StartPlan? plan;
             // A chat needs claude.exe itself; without it there is nothing to start and the phone is told so.
-            try { plan = SessionStarter.Plan(request, Settings.Peek()); }
+            try { plan = SessionStarter.Plan(request, state.SettingsSnapshot()); }
             catch (InvalidOperationException ex) { Log($"a phone asked for a session that cannot be started: {ex.Message}"); return null; }
             if (plan == null) return null;
             var host = SessionStarter.Start(plan);
             Log($"started {plan.Provider} host {host.Id} in {plan.Cwd} for a phone");
-            Task.Run(() => { Thread.Sleep(1500); try { loop.Tick(); } catch (Exception ex) { App.LogError(ex); } });
+            RebuildAfter(TimeSpan.FromMilliseconds(1500));
             return host.Id;
         };
-        Console.CancelKeyPress += (_, e) => { e.Cancel = true; quit.TrySetResult(); };
-
-        // Seed immediately from host records without blocking on the slow Codex handle probe so
-        // port 7420 and the relay come up right away; CatalogLoop enriches with CodexProbe in the background.
-        try { BuildCatalog(probeCodex: false); }
-        catch (Exception ex) { App.LogError(ex); Log($"initial fast catalog build failed: {ex.Message}"); }
-        try
-        {
-            server.StartAsync().GetAwaiter().GetResult();
-        }
-        catch (Exception ex)
-        {
-            Log($"listen failed on port {settings.Gateway.Port}: {ex.Message}");
-            return 1;
-        }
-        var self = Process.GetCurrentProcess();
-        WriteRecord(new GatewayRecord(self.Id, self.StartTime.ToUniversalTime().Ticks, server.Port, Environment.ProcessPath ?? "", adminToken));
-        Log($"listening on port {server.Port}");
-
-        using var cts = new CancellationTokenSource();
-        var relay = StartRelay(settings, server.Port, Settings.DataDir);
-        var relayRunning = relay != null ? Task.Run(() => relay.RunAsync(cts.Token)) : null;
-        var running = Task.Run(() => loop.RunAsync(cts.Token));
-        quit.Task.GetAwaiter().GetResult();
-        Log("quit requested");
-        cts.Cancel();
-        try { running.Wait(TimeSpan.FromSeconds(5)); } catch { }
-        try { relayRunning?.Wait(TimeSpan.FromSeconds(5)); } catch { }
-        relay?.DisposeAsync().AsTask().GetAwaiter().GetResult();
-        server.DisposeAsync().AsTask().GetAwaiter().GetResult();
-        try { if (ReadRecord()?.Pid == self.Id) File.Delete(RecordPath); } catch { }
-        try { if (relay != null) File.Delete(RelayTunnel.StatusPath(Settings.DataDir)); } catch { }
-        return 0;
     }
 
     /// <summary>The tunnel to the VPS, when the settings turn it on and hold a key; its status lands in <c>relay.json</c> and in the log when it changes.</summary>
-    internal static RelayTunnel? StartRelay(Settings settings, int gatewayPort, string dataDir)
+    internal static RelayTunnel? StartRelay(Settings settings, int gatewayPort, string dataDir, Action<RelayStatus>? onStatus = null)
     {
         var relay = settings.Gateway.Relay;
         if (!relay.Enabled || relay.Key.Trim().Length == 0) { Log("relay off"); return null; }
@@ -292,6 +325,7 @@ internal static class GatewayProcess
                 try { RelayTunnel.WriteStatus(dataDir, status); } catch (Exception ex) { App.LogError(ex); }
                 string line = status.Reason == null ? status.State : $"{status.State}: {status.Reason}";
                 if (line != last) { last = line; Log($"relay {line}"); }
+                onStatus?.Invoke(status);
             });
         }
         catch (Exception ex)
@@ -301,5 +335,86 @@ internal static class GatewayProcess
             App.LogError(ex);
             return null;
         }
+    }
+}
+
+/// <summary>
+/// The phone side of the daemon: its listener, the relay that fronts it, and the record that says where both are.
+/// Applied at startup and again whenever the gateway settings change, one change at a time, without touching the
+/// desktop listener.
+/// </summary>
+internal sealed class MobileSide
+{
+    readonly GatewayServer _server;
+    readonly string _dataDir;
+    readonly Func<Settings, int, Action<RelayStatus>, RelayTunnel?> _startRelay;
+    readonly Action<int, int> _writeRecord;
+    readonly SemaphoreSlim _switch = new(1, 1);
+    RelayTunnel? _relay;
+    CancellationTokenSource? _relayStop;
+    Task? _relayRun;
+    volatile RelayStatus? _status;
+
+    public MobileSide(GatewayServer server, string dataDir, Func<Settings, int, Action<RelayStatus>, RelayTunnel?> startRelay, Action<int, int> writeRecord)
+    {
+        _server = server;
+        _dataDir = dataDir;
+        _startRelay = startRelay;
+        _writeRecord = writeRecord;
+    }
+
+    public RelayStatus? RelayStatus => _status;
+
+    /// <summary>A port that cannot be bound leaves phones off, logged, rather than taking the desktop listener down too.</summary>
+    public async Task ApplyAsync(Settings settings)
+    {
+        await _switch.WaitAsync();
+        try
+        {
+            await StopRelayCoreAsync();
+            var gateway = settings.Gateway;
+            try { await _server.SetMobileListenerAsync(gateway.Enabled, gateway.Port, gateway.Relay.Key); }
+            catch (Exception ex) when (ex is SocketException or IOException) { GatewayProcess.Log($"listen failed on port {gateway.Port}: {ex.Message}"); }
+            _writeRecord(_server.Port, _server.DesktopPort);
+            if (_server.Port > 0 && _startRelay(settings, _server.Port, Publish) is { } relay)
+            {
+                var stop = new CancellationTokenSource();
+                _relay = relay;
+                _relayStop = stop;
+                _relayRun = Task.Run(() => relay.RunAsync(stop.Token));
+            }
+        }
+        finally { _switch.Release(); }
+    }
+
+    void Publish(RelayStatus status)
+    {
+        _status = status;
+        _server.RelayChanged(status);
+    }
+
+    public async Task StopRelayAsync()
+    {
+        await _switch.WaitAsync();
+        try { await StopRelayCoreAsync(); }
+        finally { _switch.Release(); }
+    }
+
+    async Task StopRelayCoreAsync()
+    {
+        var relay = _relay;
+        var stop = _relayStop;
+        var run = _relayRun;
+        _relay = null;
+        _relayStop = null;
+        _relayRun = null;
+        if (relay == null) return;
+        stop?.Cancel();
+        if (run != null) { try { await run.WaitAsync(TimeSpan.FromSeconds(5)); } catch { } }
+        await relay.DisposeAsync();
+        stop?.Dispose();
+        try { File.Delete(RelayTunnel.StatusPath(_dataDir)); } catch { }
+        _status = null;
+        _server.RelayChanged(null);
     }
 }

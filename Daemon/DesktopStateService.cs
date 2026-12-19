@@ -33,6 +33,12 @@ internal sealed class DesktopStateService : IDisposable
     readonly HashSet<string> _phoneEndsDone = new(StringComparer.OrdinalIgnoreCase);
     Dictionary<string, string> _chatSessions = new(StringComparer.OrdinalIgnoreCase);
     List<SessionInfo> _external = new();
+    List<SessionInfo> _unowned = new();
+    HashSet<SessionInfo> _insideDeck = new();
+    volatile bool _owned;
+    (DateTime WriteUtc, long Length) _settingsStamp;
+    (DateTime WriteUtc, long Length) _settledStamp;
+    Dictionary<string, long> _settledFromFile = new(StringComparer.OrdinalIgnoreCase);
 
     IReadOnlyList<CatalogEntry> _mobile = Array.Empty<CatalogEntry>();
     DesktopSessionsPayload _desktop = DesktopSessionsPayload.Empty;
@@ -59,12 +65,14 @@ internal sealed class DesktopStateService : IDisposable
     /// <param name="dataDir">Where <c>phone-read.json</c>, <c>phone-ended.json</c> and <c>hosts\</c> are; defaults to <see cref="Settings.DataDir"/>.</param>
     /// <param name="mirrorPhoneRead">Also writes desktop read marks to <c>phone-read.json</c>, which the WPF window still folds in while both run.</param>
     /// <param name="phoneRead">The gateway's own store, so the two write that file through one map; see <see cref="PhoneRead"/>.</param>
-    public DesktopStateService(string? settingsPath = null, Func<bool, ScanResult>? scan = null, bool manageRegistry = true, string? dataDir = null, bool mirrorPhoneRead = true, PhoneReadStore? phoneRead = null)
+    /// <param name="desktopOwned">False while the WPF window may still own <c>settings.json</c> and <c>active-sessions.json</c>; see <see cref="DesktopOwned"/>.</param>
+    public DesktopStateService(string? settingsPath = null, Func<bool, ScanResult>? scan = null, bool manageRegistry = true, string? dataDir = null, bool mirrorPhoneRead = true, PhoneReadStore? phoneRead = null, bool desktopOwned = true)
     {
         _dataDir = dataDir ?? Settings.DataDir;
         _settingsPath = settingsPath ?? Path.Combine(_dataDir, "settings.json");
         _scan = scan ?? SessionPipeline.Scan;
         _manageRegistry = manageRegistry;
+        _owned = desktopOwned;
         if (manageRegistry)
         {
             SettledAt = SessionRegistry.SettledAt;
@@ -73,11 +81,84 @@ internal sealed class DesktopStateService : IDisposable
             ForgetHost = HostManager.Forget;
         }
 
-        _settings = Settings.Load(_settingsPath);
+        // Load fills in new defaults and saves them, and sets aside a file that does not parse: both are writes.
+        _settings = desktopOwned ? Settings.Load(_settingsPath) : PeekSettings();
         var phoneMarks = PhoneReadStore.Read(PhoneReadPath);
         if (_settings.ReadAt != null && phoneMarks.Count > 0 && new ReadLedger(_settings.ReadAt).Merge(phoneMarks)) SaveSettings();
         _mirrorPhoneRead = mirrorPhoneRead;
         PhoneRead = phoneRead;
+    }
+
+    /// <summary>
+    /// Whether this service owns <c>settings.json</c>, <c>active-sessions.json</c> and the phone-end cleanup. Until a
+    /// desktop client claims it (<see cref="TakeOwnership"/>), the WPF window may be running and writing those files, so
+    /// this service only reads them: settings are re-read from disk when they change, nothing is saved, no record is
+    /// pruned, and the crash-recovery registry is left alone.
+    /// </summary>
+    public bool DesktopOwned => _owned;
+
+    /// <summary>Raised once, outside the lock, when <see cref="TakeOwnership"/> first succeeds.</summary>
+    public event Action? OwnershipTaken;
+
+    /// <summary>Become the single writer, starting from the settings on disk now. Returns false when already the owner.</summary>
+    public bool TakeOwnership()
+    {
+        if (_owned) return false;
+        var fresh = Settings.Load(_settingsPath);
+        bool changed;
+        lock (_gate)
+        {
+            if (_owned) return false;
+            _settings = fresh;
+            _owned = true;
+            changed = Project();
+        }
+        try { OwnershipTaken?.Invoke(); }
+        catch (Exception ex) { App.LogError(ex); }
+        SettingsChanged?.Invoke();
+        if (changed) Changed?.Invoke();
+        return true;
+    }
+
+    Settings PeekSettings()
+    {
+        _settingsStamp = Stamp(_settingsPath);
+        return Settings.Peek(_settingsPath);
+    }
+
+    static (DateTime, long) Stamp(string path)
+    {
+        try
+        {
+            var fi = new FileInfo(path);
+            return fi.Exists ? (fi.LastWriteTimeUtc, fi.Length) : default;
+        }
+        catch (IOException) { return default; }
+    }
+
+    /// <summary>Not owned: the settings as the window last saved them, or null when the file has not changed.</summary>
+    Settings? ReloadIfChanged()
+    {
+        if (_owned) return null;
+        var stamp = Stamp(_settingsPath);
+        if (stamp == _settingsStamp) return null;
+        _settingsStamp = stamp;
+        return Settings.Peek(_settingsPath);
+    }
+
+    /// <summary>Not owned: settled times as the window last wrote them, re-read when the file changes, like the old gateway.</summary>
+    DateTime SettledFromFile(string sessionId)
+    {
+        string path = Path.Combine(_dataDir, "active-sessions.json");
+        var stamp = Stamp(path);
+        if (stamp != _settledStamp)
+        {
+            _settledFromFile = stamp == default ? new(StringComparer.OrdinalIgnoreCase) : SessionRegistry.ReadSettled(path);
+            _settledStamp = stamp;
+        }
+        return sessionId.Length > 0 && _settledFromFile.TryGetValue(sessionId, out var ms) && ms > 0
+            ? DateTimeOffset.FromUnixTimeMilliseconds(ms).LocalDateTime
+            : DateTime.MinValue;
     }
 
     /// <summary>
@@ -130,7 +211,7 @@ internal sealed class DesktopStateService : IDisposable
             if (!Monitor.TryEnter(_scanGate)) return;
             try
             {
-                while (Interlocked.Exchange(ref _wanted, 0) == 1 && !_disposed) Apply(_scan(prune));
+                while (Interlocked.Exchange(ref _wanted, 0) == 1 && !_disposed) Apply(_scan(prune && _owned));
             }
             finally { Monitor.Exit(_scanGate); }
             if (Volatile.Read(ref _wanted) == 0 || _disposed) return;
@@ -148,8 +229,12 @@ internal sealed class DesktopStateService : IDisposable
         var claimed = new HashSet<SessionInfo>();
         var pairs = SessionPipeline.Pair(scan, claimed);
         var external = scan.Sessions.Where(s => !claimed.Contains(s)).ToList();
+        var insideDeck = InsideDeck(external, scan.Hosts, scan.Parents);
         var phoneRead = PhoneReadStore.Read(PhoneReadPath);
         var now = UtcNow();
+        var reloaded = ReloadIfChanged();
+        bool owned = _owned;
+        var settledAt = owned || !_manageRegistry ? SettledAt : SettledFromFile;
 
         bool save = false;
         bool changed;
@@ -161,6 +246,7 @@ internal sealed class DesktopStateService : IDisposable
         List<HostRecord> hosts;
         lock (_gate)
         {
+            if (reloaded != null && !_owned) _settings = reloaded;
             var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             foreach (var (host, info) in pairs)
             {
@@ -168,11 +254,13 @@ internal sealed class DesktopStateService : IDisposable
                 if (_rows.TryGetValue(host.Id, out var row)) { row.Update(info, host); continue; }
                 row = new SessionRow(host, info);
                 if (_successors.Remove(host.Id, out var from)) row.Inherit(from.GroupedAs, from.LastChanged, from.SortPriority);
-                else if (SettledAt != null && row.LiveSessionId.Length > 0) row.Hold(SettledAt(row.LiveSessionId));
+                else if (settledAt != null && row.LiveSessionId.Length > 0) row.Hold(settledAt(row.LiveSessionId));
                 _rows[host.Id] = row;
             }
             foreach (var gone in _rows.Keys.Where(k => !seen.Contains(k)).ToList()) _rows.Remove(gone);
             _external = external;
+            _insideDeck = insideDeck;
+            _unowned = scan.Unowned;
 
             if (SessionGroup.Apply(_settings.SessionGroups, _rows.Values)) save = true;
 
@@ -212,13 +300,26 @@ internal sealed class DesktopStateService : IDisposable
         }
 
         if (save) SaveSettings();
-        if (_manageRegistry)
+        if (_manageRegistry && owned)
         {
             SessionRegistry.Snapshot(restorable, s => settled.GetValueOrDefault(s), s => profileOf.GetValueOrDefault(s) ?? "", s => kindOf.GetValueOrDefault(s) ?? "");
             foreach (string left in SessionRegistry.LeftBehind(chatsBefore, chatsNow)) SessionRegistry.Forget(left);
         }
-        if (ApplyPhoneEnds(hosts)) Interlocked.Exchange(ref _wanted, 1);
+        if (owned && ApplyPhoneEnds(hosts)) Interlocked.Exchange(ref _wanted, 1);
         if (changed) Changed?.Invoke();
+    }
+
+    /// <summary>
+    /// External sessions that run inside a deck host's process tree (a Codex exec under an AGY pane, a second CLI in a
+    /// shell tab). Their nearest window is a deck window, so they are never focused or adopted as "elsewhere".
+    /// </summary>
+    static HashSet<SessionInfo> InsideDeck(List<SessionInfo> external, List<HostRecord> hosts, Dictionary<int, int> parents)
+    {
+        var inside = new HashSet<SessionInfo>();
+        var roots = hosts.SelectMany(h => new[] { h.HostPid, h.ChildPid }).Where(p => p > 0).Append(Environment.ProcessId).Distinct().ToList();
+        foreach (var s in external)
+            if (s.Pid > 0 && roots.Any(root => SessionPipeline.DescendsFrom(s.Pid, root, parents))) inside.Add(s);
+        return inside;
     }
 
     /// <summary>Is this a session a human sits in front of, and could therefore want back after a reboot? Matches the window's rule.</summary>
@@ -265,6 +366,45 @@ internal sealed class DesktopStateService : IDisposable
             if (!_rows.TryGetValue(oldHostId, out var row)) return false;
             _successors[newHostId] = new Succession(row.GroupedAs, row.LastChanged, row.SortPriority);
             return true;
+        }
+    }
+
+    /// <summary>A deck host's record, its scanned session, and the conversation it runs now (which follows <c>/resume</c>; the record's id does not).</summary>
+    public (HostRecord Host, SessionInfo Info, string LiveSessionId)? HostDetail(string hostId)
+    {
+        lock (_gate)
+            return _rows.TryGetValue(hostId ?? "", out var row) ? (row.Host, row.Info, row.LiveSessionId) : null;
+    }
+
+    /// <summary>
+    /// A live session outside the deck by id, as the last scan found it, or null. Never a deck host's session and never
+    /// one running inside a deck host's process tree, so its process id is safe to kill or to look up a window for.
+    /// </summary>
+    public SessionInfo? ExternalSession(string sessionId)
+    {
+        if (string.IsNullOrEmpty(sessionId)) return null;
+        lock (_gate)
+            return _external.FirstOrDefault(s => !_insideDeck.Contains(s) && s.Pid > 0 && string.Equals(s.SessionId, sessionId, StringComparison.OrdinalIgnoreCase));
+    }
+
+    /// <summary>Every session the pull requests board may attribute work to: deck rows, sessions elsewhere, and headless threads no session claimed.</summary>
+    public IReadOnlyList<SessionInfo> PrSessions()
+    {
+        lock (_gate) return _rows.Values.Select(r => r.Info).Concat(_external).Concat(_unowned).ToList();
+    }
+
+    /// <summary>How the pull requests board names a session, as the window's <c>DescribeSession</c> does.</summary>
+    public AgentView? DescribeSession(string sessionId)
+    {
+        lock (_gate)
+        {
+            var row = _rows.Values.FirstOrDefault(r => string.Equals(r.LiveSessionId, sessionId, StringComparison.OrdinalIgnoreCase));
+            if (row != null) return new AgentView(row.Name, row.Info.Provider.ToString(), PrSessionView.StateToken(row.State));
+            if (_external.FirstOrDefault(s => string.Equals(s.SessionId, sessionId, StringComparison.OrdinalIgnoreCase)) is { } external)
+                return new AgentView(external.DisplayName, external.Provider.ToString(),
+                    PrSessionView.StateToken(external.ApiError ? SessionState.Error : SessionStateMap.FromStatus(external.Status)));
+            return _unowned.FirstOrDefault(s => string.Equals(s.SessionId, sessionId, StringComparison.OrdinalIgnoreCase)) is { } unowned
+                ? PrSessionView.DescribeUnowned(unowned) : null;
         }
     }
 
@@ -524,6 +664,7 @@ internal sealed class DesktopStateService : IDisposable
     /// </summary>
     void SaveSettings()
     {
+        if (!_owned) return;
         string json;
         long seq;
         lock (_gate)

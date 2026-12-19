@@ -3,6 +3,30 @@ using System.Text.Json;
 
 namespace SessionDeck.Daemon;
 
+/// <summary>How live sessions feed the pull requests board; shared by the window's controller and the daemon.</summary>
+internal static class PrSessionView
+{
+    internal static string StateToken(SessionState state) => state switch
+    {
+        SessionState.Working => "working",
+        SessionState.Awaiting => "awaiting",
+        SessionState.Error => "error",
+        SessionState.Scheduled => "scheduled",
+        _ => "idle",
+    };
+
+    internal static List<SessionSource> SourcesFrom(IEnumerable<SessionInfo> sessions) =>
+        sessions.Where(s => s.SessionId.Length > 0 && s.TranscriptPath.Length > 0)
+            .GroupBy(s => s.SessionId, StringComparer.OrdinalIgnoreCase)
+            .Select(g => g.First())
+            .Select(s => new SessionSource(s.SessionId, s.Provider, s.Kind, s.Cwd, s.UpdatedAt, s.TranscriptPath,
+                s.FoldedThreads.Select(f => new FoldedSource(f.TranscriptPath, f.Provider, f.Kind, f.Cwd, f.UpdatedAt)).ToList()))
+            .ToList();
+
+    internal static AgentView DescribeUnowned(SessionInfo s) =>
+        new(s.Provider == SessionProvider.Codex ? $"Codex {s.Kind} {s.ShortId}" : s.DisplayName, s.Provider.ToString(), "working", Clickable: false);
+}
+
 /// <summary>A board to show. <see cref="FullChange"/> is false when only <see cref="Board.FetchedAt"/> or
 /// <see cref="Board.Error"/> moved, which a client updates in place (the page's <c>prsFetched</c>).</summary>
 internal sealed record PrBoardUpdate(Board Board, bool FullChange, string Signature);

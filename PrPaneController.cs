@@ -90,25 +90,11 @@ internal sealed class PrPaneController
     /// <summary>What decides a re-render: everything but when it was fetched and the last error, which the page updates in place.</summary>
     internal static string Signature(Board board) => JsonSerializer.Serialize(board with { FetchedAt = null, Error = "" }, BoardJson);
 
-    internal static string StateToken(SessionState state) => state switch
-    {
-        SessionState.Working => "working",
-        SessionState.Awaiting => "awaiting",
-        SessionState.Error => "error",
-        SessionState.Scheduled => "scheduled",
-        _ => "idle",
-    };
+    internal static string StateToken(SessionState state) => Daemon.PrSessionView.StateToken(state);
 
-    internal static List<SessionSource> SourcesFrom(IEnumerable<SessionInfo> sessions) =>
-        sessions.Where(s => s.SessionId.Length > 0 && s.TranscriptPath.Length > 0)
-            .GroupBy(s => s.SessionId, StringComparer.OrdinalIgnoreCase)
-            .Select(g => g.First())
-            .Select(s => new SessionSource(s.SessionId, s.Provider, s.Kind, s.Cwd, s.UpdatedAt, s.TranscriptPath,
-                s.FoldedThreads.Select(f => new FoldedSource(f.TranscriptPath, f.Provider, f.Kind, f.Cwd, f.UpdatedAt)).ToList()))
-            .ToList();
+    internal static List<SessionSource> SourcesFrom(IEnumerable<SessionInfo> sessions) => Daemon.PrSessionView.SourcesFrom(sessions);
 
-    internal static AgentView DescribeUnowned(SessionInfo s) =>
-        new(s.Provider == SessionProvider.Codex ? $"Codex {s.Kind} {s.ShortId}" : s.DisplayName, s.Provider.ToString(), "working", Clickable: false);
+    internal static AgentView DescribeUnowned(SessionInfo s) => Daemon.PrSessionView.DescribeUnowned(s);
 
     void RequestGithub(bool force)
     {

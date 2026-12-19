@@ -9,6 +9,7 @@ using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using System.Threading.Channels;
+using SessionDeck.Daemon;
 using SessionDeck.Host;
 
 namespace SessionDeck.Gateway;
@@ -37,15 +38,20 @@ internal sealed class GatewayServer : IAsyncDisposable
     readonly List<StagedShare> _shares = new();
     readonly ConcurrentDictionary<string, StaticAsset> _staticCache = new(StringComparer.Ordinal);
 
+    const int MaxDesktopBody = 4 * 1024 * 1024;
+
     readonly IPAddress _bind;
     readonly int _requestedPort;
+    readonly int _requestedDesktopPort;
     readonly DeviceStore _devices;
     readonly Func<IReadOnlyList<CatalogEntry>> _catalog;
     readonly Func<string, HostRecord?> _hostById;
     readonly Func<string, Stream?> _embedded;
     readonly string _adminToken;
-    readonly string _relayKey;
+    volatile string _relayKey;
     readonly ConcurrentDictionary<Connection, byte> _connections = new();
+    readonly object _desktopFrames = new();
+    readonly SemaphoreSlim _mobileSwitch = new(1, 1);
 
     /// <summary>The one device that is a key in the settings rather than a row in devices.json: the phone build that comes in through the relay.</summary>
     internal const string RelayDeviceId = "relay";
@@ -75,6 +81,9 @@ internal sealed class GatewayServer : IAsyncDisposable
     readonly CancellationTokenSource _stop = new();
     TcpListener? _listener;
     Task? _accept;
+    CancellationTokenSource? _mobileStop;
+    TcpListener? _desktopListener;
+    Task? _desktopAccept;
 
     sealed class Connection
     {
@@ -82,13 +91,17 @@ internal sealed class GatewayServer : IAsyncDisposable
         public required WebSocket Socket;
         public required CancellationTokenSource Cancel;
         public Channel<string>? Events;
+        public bool Desktop;
     }
 
+    /// <param name="port">The phone listener on <paramref name="bind"/>; below 0 starts none (it can be started later with <see cref="SetMobileListenerAsync"/>).</param>
+    /// <param name="desktopPort">The desktop admin listener, always on loopback; below 0 starts none.</param>
     public GatewayServer(IPAddress bind, int port, DeviceStore devices, Func<IReadOnlyList<CatalogEntry>> catalog,
-                         Func<string, HostRecord?> hostById, Func<string, Stream?> embedded, string adminToken, string relayKey = "")
+                         Func<string, HostRecord?> hostById, Func<string, Stream?> embedded, string adminToken, string relayKey = "", int desktopPort = -1)
     {
         _bind = bind;
         _requestedPort = port;
+        _requestedDesktopPort = desktopPort;
         _devices = devices;
         _catalog = catalog;
         _hostById = hostById;
@@ -97,18 +110,76 @@ internal sealed class GatewayServer : IAsyncDisposable
         _relayKey = relayKey.Trim();
     }
 
+    /// <summary>The phone listener's port; 0 while it is off.</summary>
     public int Port { get; private set; }
-    public int Subscribers => _connections.Keys.Count(c => c.Events != null);
+    /// <summary>The loopback desktop listener's port; 0 when there is none.</summary>
+    public int DesktopPort { get; private set; }
+    public int Subscribers => _connections.Keys.Count(c => c.Events != null && !c.Desktop);
+    public int DesktopSubscribers => _connections.Keys.Count(c => c.Events != null && c.Desktop);
+    /// <summary>What the desktop listener serves under <c>/desktop/</c>; null serves nothing there.</summary>
+    internal IDesktopApi? Desktop { get; set; }
     public event Action? QuitRequested;
     public event Action? SubscriberConnected;
 
     public Task StartAsync()
     {
-        _listener = new TcpListener(_bind, _requestedPort);
-        _listener.Start();
-        Port = ((IPEndPoint)_listener.LocalEndpoint).Port;
-        _accept = Task.Run(AcceptLoop);
+        if (_requestedPort >= 0) StartMobile(_requestedPort);
+        if (_requestedDesktopPort >= 0)
+        {
+            var desktop = new TcpListener(IPAddress.Loopback, _requestedDesktopPort);
+            desktop.Start();
+            _desktopListener = desktop;
+            DesktopPort = ((IPEndPoint)desktop.LocalEndpoint).Port;
+            _desktopAccept = Task.Run(() => AcceptLoop(desktop, isDesktop: true, _stop.Token));
+        }
         return Task.CompletedTask;
+    }
+
+    void StartMobile(int port)
+    {
+        var listener = new TcpListener(_bind, port);
+        listener.Start();
+        var stop = CancellationTokenSource.CreateLinkedTokenSource(_stop.Token);
+        _listener = listener;
+        _mobileStop = stop;
+        Port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        _accept = Task.Run(() => AcceptLoop(listener, isDesktop: false, stop.Token));
+    }
+
+    async Task StopMobileAsync()
+    {
+        var listener = _listener;
+        var stop = _mobileStop;
+        var accept = _accept;
+        _listener = null;
+        _mobileStop = null;
+        _accept = null;
+        Port = 0;
+        stop?.Cancel();
+        try { listener?.Stop(); } catch { }
+        if (accept != null) { try { await accept; } catch { } }
+        foreach (var c in _connections.Keys.Where(c => !c.Desktop))
+        {
+            c.Cancel.Cancel();
+            await CloseAsync(c.Socket, WebSocketCloseStatus.EndpointUnavailable, "gateway moving");
+        }
+        stop?.Dispose();
+    }
+
+    /// <summary>
+    /// Turn the phone listener on, off, or onto another port, with the relay key it should accept. Phones connected to
+    /// the old listener are cut and reconnect; the desktop listener and its sockets are untouched.
+    /// </summary>
+    public async Task SetMobileListenerAsync(bool enabled, int port, string relayKey)
+    {
+        await _mobileSwitch.WaitAsync();
+        try
+        {
+            await StopMobileAsync();
+            _relayKey = (relayKey ?? "").Trim();
+            if (enabled && !_stop.IsCancellationRequested) StartMobile(port);
+        }
+        finally { _mobileSwitch.Release(); }
     }
 
     /// <summary>Tell every listening phone the list now.</summary>
@@ -116,8 +187,31 @@ internal sealed class GatewayServer : IAsyncDisposable
     {
         string frame = EventsFrame();
         foreach (var c in _connections.Keys)
-            c.Events?.Writer.TryWrite(frame);
+            if (!c.Desktop) c.Events?.Writer.TryWrite(frame);
     }
+
+    // ---------------- desktop events ----------------
+
+    /// <summary>Each frame is built under one lock with the initial frames of a socket that connects, so a socket never ends on an older state than it was sent.</summary>
+    void BroadcastDesktop(Func<string> frame)
+    {
+        lock (_desktopFrames)
+        {
+            var targets = _connections.Keys.Where(c => c.Desktop && c.Events != null).ToList();
+            if (targets.Count == 0) return;
+            string text = frame();
+            foreach (var c in targets) c.Events!.Writer.TryWrite(text);
+        }
+    }
+
+    public void DesktopSessionsChanged() { if (Desktop is { } d) BroadcastDesktop(d.SessionsFrame); }
+    public void SettingsChanged() { if (Desktop is { } d) BroadcastDesktop(d.SettingsFrame); }
+    public void UsageChanged(UsageSnapshot usage) => BroadcastDesktop(() => DesktopFrames.Usage(usage));
+    public void PrBoardChanged(PrBoardUpdate update) => BroadcastDesktop(() => DesktopFrames.Prs(update));
+    public void MachineChanged() => BroadcastDesktop(() => DesktopFrames.Machine(Machine()));
+    public void RelayChanged(RelayStatus? status) => BroadcastDesktop(() => DesktopFrames.Relay(status));
+    public void HostReplaced(string oldHostId, string newHostId, DesktopSessionEntry? host) =>
+        BroadcastDesktop(() => DesktopFrames.HostReplaced(oldHostId, newHostId, host));
 
     /// <summary>Forget a device and cut every socket it holds, so a revoked phone cannot keep typing.</summary>
     public bool Revoke(string deviceId)
@@ -134,18 +228,18 @@ internal sealed class GatewayServer : IAsyncDisposable
 
     string EventsFrame() => JsonSerializer.Serialize(new { type = "sessions", sessions = _catalog(), machine = Machine() }, Json);
 
-    async Task AcceptLoop()
+    async Task AcceptLoop(TcpListener listener, bool isDesktop, CancellationToken ct)
     {
-        while (!_stop.IsCancellationRequested)
+        while (!ct.IsCancellationRequested)
         {
             TcpClient tcp;
-            try { tcp = await _listener!.AcceptTcpClientAsync(_stop.Token); }
+            try { tcp = await listener.AcceptTcpClientAsync(ct); }
             catch { break; }
-            _ = Task.Run(() => Serve(tcp));
+            _ = Task.Run(() => Serve(tcp, isDesktop));
         }
     }
 
-    async Task Serve(TcpClient tcp)
+    async Task Serve(TcpClient tcp, bool isDesktop)
     {
         tcp.NoDelay = true;
         using var _ = tcp;
@@ -154,10 +248,110 @@ internal sealed class GatewayServer : IAsyncDisposable
         {
             var r = await MiniHttp.ReadRequest(stream);
             if (r == null) return;
-            await Route(stream, r);
+            if (isDesktop) await RouteDesktop(stream, r, tcp.Client.RemoteEndPoint);
+            else await RouteMobile(stream, r);
         }
         catch (Exception ex) when (ex is IOException or SocketException or WebSocketException or OperationCanceledException) { }
         catch (Exception ex) { App.LogError(ex); }
+    }
+
+    internal static bool IsDesktopPath(string path) =>
+        path.Equals("/desktop", StringComparison.OrdinalIgnoreCase) || path.StartsWith("/desktop/", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>The phone side never reaches a desktop route, whatever it presents.</summary>
+    async Task RouteMobile(NetworkStream s, MiniHttp.Request r)
+    {
+        if (IsDesktopPath(r.Path)) { await MiniHttp.WriteStatus(s, 404, "Not Found"); return; }
+        await Route(s, r);
+    }
+
+    /// <summary>
+    /// Loopback peers with the admin token only: the token in the header, or for a WebSocket upgrade in the query, since
+    /// a client library may not set headers on one. A native client sends no Origin; a page in a browser does, and is refused.
+    /// </summary>
+    async Task RouteDesktop(NetworkStream s, MiniHttp.Request r, EndPoint? remote)
+    {
+        if (remote is not IPEndPoint ep || !IPAddress.IsLoopback(ep.Address) || Forwarded(r)) { await MiniHttp.WriteStatus(s, 403, "Forbidden"); return; }
+        if (r.Method == "GET" && r.Path == "/health") { await MiniHttp.WriteStatus(s, 204, "No Content"); return; }
+        bool admin = IsAdmin(r) || (r.IsWebSocketUpgrade && TokenMatches(r.Query.GetValueOrDefault("adminToken") ?? "", _adminToken));
+        if (!admin) { await MiniHttp.WriteStatus(s, 401, "Unauthorized"); return; }
+        if (r.IsWebSocketUpgrade)
+        {
+            if (r.Header("Origin").Length > 0) { await MiniHttp.WriteStatus(s, 403, "Forbidden"); return; }
+            if (r.Path == "/desktop/events" && Desktop is { } events) { await DesktopEvents(s, r, events); return; }
+            await MiniHttp.WriteStatus(s, 404, "Not Found");
+            return;
+        }
+        if (IsDesktopPath(r.Path))
+        {
+            if (Desktop is not { } api) { await MiniHttp.WriteStatus(s, 404, "Not Found"); return; }
+            var body = await MiniHttp.ReadBody(s, r, MaxDesktopBody);
+            var answer = await api.HandleAsync(r.Method, r.Path, body);
+            if (answer.Json == null) await MiniHttp.WriteStatus(s, answer.Status, Reason(answer.Status));
+            else await MiniHttp.WriteJson(s, answer.Status, Reason(answer.Status), answer.Json);
+            return;
+        }
+        await Route(s, r);
+    }
+
+    static string Reason(int status) => status switch
+    {
+        200 => "OK",
+        201 => "Created",
+        202 => "Accepted",
+        204 => "No Content",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        409 => "Conflict",
+        _ => "Error",
+    };
+
+    async Task DesktopEvents(NetworkStream s, MiniHttp.Request r, IDesktopApi api)
+    {
+        api.Claim();
+        await MiniHttp.WriteUpgrade(s, r.WebSocketKey);
+        using var ws = WebSocket.CreateFromStream(s, new WebSocketCreationOptions { IsServer = true, KeepAliveInterval = TimeSpan.FromSeconds(30) });
+        var conn = new Connection { DeviceId = "", Socket = ws, Cancel = new CancellationTokenSource(), Events = Channel.CreateUnbounded<string>(), Desktop = true };
+        lock (_desktopFrames)
+        {
+            _connections[conn] = 0;
+            foreach (var frame in api.InitialFrames()) conn.Events.Writer.TryWrite(frame);
+        }
+        try { await Pump(ws, conn); }
+        finally { _connections.TryRemove(conn, out _); }
+    }
+
+    /// <summary>Send what is queued for the socket until either side closes; what the client sends is read and dropped.</summary>
+    async Task Pump(WebSocket ws, Connection conn)
+    {
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(conn.Cancel.Token, _stop.Token);
+        var send = Task.Run(async () =>
+        {
+            try
+            {
+                await foreach (var frame in conn.Events!.Reader.ReadAllAsync(linked.Token))
+                    await ws.SendAsync(Encoding.UTF8.GetBytes(frame), WebSocketMessageType.Text, true, linked.Token);
+            }
+            catch (OperationCanceledException) { }
+            catch (WebSocketException) { }
+        });
+        var buf = new byte[1024];
+        try
+        {
+            while (ws.State == WebSocketState.Open && !linked.IsCancellationRequested)
+            {
+                var res = await ws.ReceiveAsync(buf, linked.Token);
+                if (res.MessageType == WebSocketMessageType.Close) break;
+            }
+        }
+        catch (OperationCanceledException) { }
+        catch (WebSocketException) { }
+        linked.Cancel();
+        await send;
+        await CloseAsync(ws, WebSocketCloseStatus.NormalClosure, "bye");
     }
 
     async Task Route(NetworkStream s, MiniHttp.Request r)
@@ -539,31 +733,7 @@ internal sealed class GatewayServer : IAsyncDisposable
             if (!await StillPaired(conn)) return;
             conn.Events.Writer.TryWrite(EventsFrame());
             SubscriberConnected?.Invoke();
-            using var linked = CancellationTokenSource.CreateLinkedTokenSource(conn.Cancel.Token, _stop.Token);
-            var send = Task.Run(async () =>
-            {
-                try
-                {
-                    await foreach (var frame in conn.Events.Reader.ReadAllAsync(linked.Token))
-                        await ws.SendAsync(Encoding.UTF8.GetBytes(frame), WebSocketMessageType.Text, true, linked.Token);
-                }
-                catch (OperationCanceledException) { }
-                catch (WebSocketException) { }
-            });
-            var buf = new byte[1024];
-            try
-            {
-                while (ws.State == WebSocketState.Open && !linked.IsCancellationRequested)
-                {
-                    var res = await ws.ReceiveAsync(buf, linked.Token);
-                    if (res.MessageType == WebSocketMessageType.Close) break;
-                }
-            }
-            catch (OperationCanceledException) { }
-            catch (WebSocketException) { }
-            linked.Cancel();
-            await send;
-            await CloseAsync(ws, WebSocketCloseStatus.NormalClosure, "bye");
+            await Pump(ws, conn);
         }
         finally { _connections.TryRemove(conn, out _); }
     }
@@ -614,7 +784,12 @@ internal sealed class GatewayServer : IAsyncDisposable
         return r.Query.TryGetValue("token", out var t) ? t : null;
     }
 
-    bool IsAdmin(MiniHttp.Request r) => _adminToken.Length > 0 && r.Header("X-Admin-Token") == _adminToken;
+    bool IsAdmin(MiniHttp.Request r) => TokenMatches(r.Header("X-Admin-Token"), _adminToken);
+
+    /// <summary>Compared in constant time; an empty token on either side never matches.</summary>
+    static bool TokenMatches(string presented, string expected) =>
+        presented.Length > 0 && expected.Length > 0 &&
+        CryptographicOperations.FixedTimeEquals(Encoding.UTF8.GetBytes(presented), Encoding.UTF8.GetBytes(expected));
 
     /// <summary>Caddy on the relay adds this; nothing on the LAN does.</summary>
     internal static bool Forwarded(MiniHttp.Request r) => r.Header("X-Forwarded-For").Length > 0;
@@ -641,6 +816,7 @@ internal sealed class GatewayServer : IAsyncDisposable
     /// <summary>Where this gateway can be reached on the local network, so a phone that came in through the relay can take the short way next time; null when no LAN address is known.</summary>
     string? LanBase()
     {
+        if (Port <= 0) return null;
         string address = QrPayload.LanAddress();
         if (string.IsNullOrWhiteSpace(address) || address.StartsWith("127.", StringComparison.Ordinal)) return null;
         return $"http://{address}:{Port}";
@@ -678,7 +854,9 @@ internal sealed class GatewayServer : IAsyncDisposable
     {
         _stop.Cancel();
         try { _listener?.Stop(); } catch { }
+        try { _desktopListener?.Stop(); } catch { }
         foreach (var c in _connections.Keys) { c.Cancel.Cancel(); await CloseAsync(c.Socket, WebSocketCloseStatus.EndpointUnavailable, "gateway stopping"); }
         if (_accept != null) { try { await _accept; } catch { } }
+        if (_desktopAccept != null) { try { await _desktopAccept; } catch { } }
     }
 }

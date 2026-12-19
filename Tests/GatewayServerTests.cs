@@ -418,6 +418,18 @@ public class GatewayServerTests : IAsyncDisposable
     }
 
     [Fact]
+    public async Task A_server_without_a_desktop_listener_never_serves_desktop_routes()
+    {
+        Assert.Equal(0, _server.DesktopPort);
+        using var admin = Client();
+        admin.DefaultRequestHeaders.Add("X-Admin-Token", "ADMINSECRET");
+        foreach (var path in new[] { "/desktop/snapshot", "/desktop/profiles", "/Desktop/snapshot" })
+            Assert.Equal(HttpStatusCode.NotFound, (await admin.GetAsync(path)).StatusCode);
+        Assert.Equal(HttpStatusCode.NotFound, (await admin.PostAsync("/desktop/read-all", new StringContent(""))).StatusCode);
+        Assert.Equal(HttpStatusCode.OK, (await admin.GetAsync("/devices")).StatusCode);
+    }
+
+    [Fact]
     public void The_qr_payload_carries_address_port_and_code()
     {
         Assert.Equal("sessiondeck://pair?host=192.0.2.10&port=7420&code=ABCD2345", QrPayload.For("192.0.2.10", 7420, "ABCD2345"));

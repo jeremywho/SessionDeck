@@ -74,4 +74,37 @@ public class SessionStartCliTests
             try { Directory.Delete(dir, true); } catch { }
         }
     }
+
+    [Fact]
+    public async Task Posts_through_the_desktop_listener_when_phones_are_off()
+    {
+        StartRequest? received = null;
+        string dir = Path.Combine(Path.GetTempPath(), "sd-cli-test-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        try
+        {
+            var devices = new DeviceStore(Path.Combine(dir, "devices.json"));
+            const string adminToken = "test-admin-token";
+            await using var server = new GatewayServer(
+                IPAddress.Loopback, -1, devices,
+                () => Array.Empty<CatalogEntry>(), _ => null, _ => null, adminToken, desktopPort: 0);
+            server.StartSession = req => { received = req; return "host87654321"; };
+            await server.StartAsync();
+            Assert.Equal(0, server.Port);
+
+            var gw = new GatewayRecord(Environment.ProcessId, 0, server.Port, "", adminToken, server.DesktopPort);
+            var req = new StartRequest("Claude", Home, "Loopback only");
+            var (ok, hostId, via, err) = SessionStartCli.Dispatch(req, () => gw, SessionStartCli.PostToGateway, _ => throw new InvalidOperationException("should not fall back"));
+            Assert.True(ok, err);
+            Assert.Equal(("host87654321", "gateway"), (hostId, via));
+            Assert.Equal(req, received);
+
+            var wrongToken = SessionStartCli.PostToGateway(gw with { AdminToken = "nope" }, req);
+            Assert.Equal((true, false), (wrongToken.Reachable, wrongToken.Ok));
+        }
+        finally
+        {
+            try { Directory.Delete(dir, true); } catch { }
+        }
+    }
 }
