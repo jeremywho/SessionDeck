@@ -137,6 +137,7 @@ internal sealed class DesktopStateService : IDisposable
             if (!_owned) return false;
             _owned = false;
             _settingsStamp = default;
+            _savedSeq = _saveSeq;
         }
         try { OwnershipReleased?.Invoke(); }
         catch (Exception ex) { App.LogError(ex); }
@@ -323,13 +324,24 @@ internal sealed class DesktopStateService : IDisposable
         }
 
         if (save) SaveSettings();
-        // Re-read: ownership can be released while the scan ran.
-        if (_manageRegistry && owned && _owned)
+        if (owned)
         {
-            SessionRegistry.Snapshot(restorable, s => settled.GetValueOrDefault(s), s => profileOf.GetValueOrDefault(s) ?? "", s => kindOf.GetValueOrDefault(s) ?? "");
-            foreach (string left in SessionRegistry.LeftBehind(chatsBefore, chatsNow)) SessionRegistry.Forget(left);
+            bool again = false;
+            // Ownership can be released while the scan ran; ReleaseOwnership holds _saveGate, so it waits for these writes.
+            lock (_saveGate)
+            {
+                if (_owned)
+                {
+                    if (_manageRegistry)
+                    {
+                        SessionRegistry.Snapshot(restorable, s => settled.GetValueOrDefault(s), s => profileOf.GetValueOrDefault(s) ?? "", s => kindOf.GetValueOrDefault(s) ?? "");
+                        foreach (string left in SessionRegistry.LeftBehind(chatsBefore, chatsNow)) SessionRegistry.Forget(left);
+                    }
+                    again = ApplyPhoneEnds(hosts);
+                }
+            }
+            if (again) Interlocked.Exchange(ref _wanted, 1);
         }
-        if (owned && _owned && ApplyPhoneEnds(hosts)) Interlocked.Exchange(ref _wanted, 1);
         if (changed) Changed?.Invoke();
     }
 
