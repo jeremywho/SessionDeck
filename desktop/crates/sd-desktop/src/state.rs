@@ -480,7 +480,21 @@ impl AppState {
             }
             DaemonInbound::Restarted(result) => {
                 let host = self.session(&result.new_host_id).cloned();
+                let scanned = host.is_some();
                 self.replace_host(&result.old_host_id, &result.new_host_id, host);
+                // Before its first scan the new host is reached where the restart said, not at the old host's port.
+                if !scanned && let Some(tab) = self.deck.find_by_host(&result.new_host_id) {
+                    let mut tab = tab.clone();
+                    tab.port = result.port;
+                    tab.token = result.token.clone();
+                    if !result.kind.is_empty() {
+                        tab.kind = result.kind.clone();
+                    }
+                    if !result.provider.is_empty() {
+                        tab.provider = result.provider.clone();
+                    }
+                    self.deck.replace_host(&result.new_host_id, tab, |h| h);
+                }
             }
             DaemonInbound::PairCode(code) => self.pair_code = Some(code),
             DaemonInbound::Firewall(result) => {
@@ -1423,6 +1437,23 @@ mod tests {
         state.handle(AppCommand::RemoveSession("h1".into()));
         state.apply_event(DesktopEvent::Sessions(DesktopSessionsPayload::default()));
         assert!(state.live_titles.is_empty(), "titles of hosts that are gone are dropped");
+    }
+
+    #[test]
+    fn a_restarted_host_is_reached_where_the_restart_said_before_its_first_scan() {
+        let mut state = state_with(vec![entry("h1", "s1", "a")]);
+        state.apply_inbound(DaemonInbound::Restarted(HostRestartResult {
+            old_host_id: "h1".into(),
+            new_host_id: "h9".into(),
+            port: 5000,
+            token: "t9".into(),
+            kind: "terminal".into(),
+            provider: String::new(),
+        }));
+        let tab = state.deck.find_by_host("h9").cloned().unwrap();
+        assert_eq!((tab.port, tab.token.as_str(), tab.kind.as_str(), tab.provider.as_str()), (5000, "t9", "terminal", "Claude"));
+        assert_eq!(tab.session_id, "s1", "the tab keeps its session");
+        assert!(state.deck.find_by_host("h1").is_none());
     }
 
     #[test]

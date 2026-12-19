@@ -235,14 +235,30 @@ where
         }
     }
 
-    /// `Connected(true)` and the full state, or the reason it could not be read. `false` when the app has gone.
-    async fn hydrate(&self) -> bool {
-        let Some(client) = self.bridge.client() else { return true };
+    /// `Connected(true)` and the full state, or the reason it could not be read. `Some(loaded)`, or `None` when
+    /// the app has gone.
+    async fn hydrate(&self) -> Option<bool> {
+        let Some(client) = self.bridge.client() else { return Some(false) };
         match client.snapshot().await {
-            Ok(snapshot) => self.send(DaemonInbound::Connected(true)).await && self.send(DaemonInbound::Snapshot(Box::new(snapshot))).await,
-            Err(e) => self.send(DaemonInbound::Failed { request: "Load sessions".into(), error: e.to_string() }).await,
+            Ok(snapshot) => (self.send(DaemonInbound::Connected(true)).await
+                && self.send(DaemonInbound::Snapshot(Box::new(snapshot))).await)
+                .then_some(true),
+            Err(e) => self.send(DaemonInbound::Failed { request: "Load sessions".into(), error: e.to_string() }).await.then_some(false),
         }
     }
+}
+
+/// What the event stream's `Connected` calls for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OnConnect {
+    /// The snapshot read just before the stream started is current.
+    SayConnected,
+    /// Read the full state again: after a reconnect, or while no snapshot has been read at all.
+    Hydrate,
+}
+
+pub fn on_connect(first_connect: bool, hydrated: bool) -> OnConnect {
+    if first_connect && hydrated { OnConnect::SayConnected } else { OnConnect::Hydrate }
 }
 
 async fn supervise<F, Fut>(
@@ -256,9 +272,10 @@ async fn supervise<F, Fut>(
     Fut: Future<Output = sd_client::Result<DaemonEndpoint>>,
 {
     let sup = Supervisor { inbound, daemon_pid, bridge, find };
-    if !sup.find_daemon().await || !sup.hydrate().await {
+    if !sup.find_daemon().await {
         return;
     }
+    let Some(mut hydrated) = sup.hydrate().await else { return };
     let (tx, rx) = async_channel::unbounded();
     let _stream = DaemonEventStream::start(&Handle::current(), EndpointSource::DataDir(data_dir.clone()), tx);
     let mut first_connect = true;
@@ -286,7 +303,16 @@ async fn supervise<F, Fut>(
                 if let Some(endpoint) = read_gateway_record(&data_dir).ok().flatten().as_ref().and_then(DaemonEndpoint::from_record) {
                     sup.adopt(endpoint);
                 }
-                if std::mem::take(&mut first_connect) { sup.send(DaemonInbound::Connected(true)).await } else { sup.hydrate().await }
+                match on_connect(std::mem::take(&mut first_connect), hydrated) {
+                    OnConnect::SayConnected => sup.send(DaemonInbound::Connected(true)).await,
+                    OnConnect::Hydrate => match sup.hydrate().await {
+                        Some(loaded) => {
+                            hydrated |= loaded;
+                            true
+                        }
+                        None => false,
+                    },
+                }
             }
             DaemonStreamEvent::Disconnected(_) => {
                 first_connect = false;
@@ -533,6 +559,14 @@ mod tests {
         assert!(is_slow(&DaemonRequest::RestartSession { host_id: "h".into(), force: true }));
         assert!(is_quiet(&DaemonRequest::Visibility(VisibilityRequest::default())));
         assert!(!is_quiet(&DaemonRequest::EndSession("h".into())));
+    }
+
+    #[test]
+    fn a_snapshot_that_failed_is_read_again_on_the_next_connect() {
+        assert_eq!(on_connect(true, true), OnConnect::SayConnected, "the snapshot read at start is current");
+        assert_eq!(on_connect(true, false), OnConnect::Hydrate, "a bare Connected would clear the error with nothing loaded");
+        assert_eq!(on_connect(false, true), OnConnect::Hydrate, "a reconnect reads everything again");
+        assert_eq!(on_connect(false, false), OnConnect::Hydrate);
     }
 
     #[test]
