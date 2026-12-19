@@ -1,0 +1,1558 @@
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use base64::Engine as _;
+use gpui_kit::component::input::{InputEvent, MoveDown, MoveUp, IndentInline, Escape, Textarea, TextareaState};
+use gpui_kit::component::tooltip::Tooltip;
+use gpui_kit::prelude::*;
+use gpui_kit::{
+    AnyElement, App, Entity, ExternalPaths, FontWeight, Hsla, Image, ImageFormat, MouseButton, ObjectFit, SharedString, Subscription,
+    Task, Window, div, img, px, relative,
+};
+use sd_chat_core::bars::{
+    BarTone, format_context_pill, format_goal_meta, format_rate_limits_pill, goal_status_info, steps_summary,
+};
+use sd_chat_core::diff::{diff_summary, parse_unified_diff};
+use sd_chat_core::gist::{StepStatus, model_label, short_model, step_window};
+use sd_chat_core::model::{ChatState, Tone};
+use sd_chat_core::recall::Recall;
+use sd_chat_core::slash::{
+    CommandCaps, McpAsk, SessionEntry, SkillsAsk, SlashCommand, SwarmBoardAsk, btw_asked, command_query, filter_sessions,
+    match_commands, mcp_asked, offered_commands, rename_asked, skills_asked, skills_note, swarm_board_asked,
+};
+use sd_chat_core::wire::{Attachment, AttachmentKind, ClientMessage, EFFORTS, Wire, claude_modes};
+use serde_json::{Map, Value, json};
+
+use super::blocks::{diff_box, small_button};
+use super::transcript::ago;
+use super::{ChatView, keep_draft, now_ms};
+use crate::theme::{DeckPalette, MONO_FONT};
+
+pub const MAX_FILE_BYTES: u64 = 20 * 1024 * 1024;
+/// The chat host revision that first took PDF documents.
+pub const HOST_DOCUMENTS: u32 = 8;
+const STEPS_SHOWN: usize = 7;
+const GOAL_CLEAR_ARMED: Duration = Duration::from_secs(4);
+const BAR_MOST: f32 = 220.0;
+const LINE_PX: f32 = 20.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AttachKind {
+    Image,
+    Pdf,
+    Audio,
+}
+
+impl AttachKind {
+    /// What a file is attached as, by its name.
+    pub fn for_path(path: &Path) -> Option<Self> {
+        let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+        match ext.as_str() {
+            "pdf" => Some(AttachKind::Pdf),
+            "mp3" | "wav" | "m4a" | "ogg" | "flac" | "aac" | "webm" => Some(AttachKind::Audio),
+            "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" => Some(AttachKind::Image),
+            _ => None,
+        }
+    }
+}
+
+fn audio_mime(path: &Path) -> &'static str {
+    match path.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase).as_deref() {
+        Some("wav") => "audio/wav",
+        Some("m4a") => "audio/mp4",
+        Some("ogg") => "audio/ogg",
+        Some("flac") => "audio/flac",
+        Some("aac") => "audio/aac",
+        Some("webm") => "audio/webm",
+        _ => "audio/mpeg",
+    }
+}
+
+/// Whether a file may be attached, before it is read: PDFs need a host that takes documents and audio an agent
+/// that takes audio, and neither may be empty or over 20 MB. Images are resized on the way, so any size goes.
+pub fn validate_attachment(kind: AttachKind, size: u64, host_revision: u32, audio_supported: bool) -> Result<(), String> {
+    match kind {
+        AttachKind::Image => Ok(()),
+        AttachKind::Pdf => {
+            if host_revision > 0 && host_revision < HOST_DOCUMENTS {
+                Err("Restart this session to attach PDFs: it was started by an older version.".into())
+            } else if size == 0 {
+                Err("This PDF file is empty".into())
+            } else if size > MAX_FILE_BYTES {
+                Err("PDF is too large (max 20 MB)".into())
+            } else {
+                Ok(())
+            }
+        }
+        AttachKind::Audio => {
+            if !audio_supported {
+                Err("This agent does not take audio.".into())
+            } else if size == 0 {
+                Err("This audio file is empty".into())
+            } else if size > MAX_FILE_BYTES {
+                Err("Audio is too large (max 20 MB)".into())
+            } else {
+                Ok(())
+            }
+        }
+    }
+}
+
+fn file_size_label(bytes: u64) -> String {
+    if bytes == 0 {
+        String::new()
+    } else if bytes < 1024 {
+        format!("{bytes} B")
+    } else if bytes < 1024 * 1024 {
+        format!("{} KB", (bytes / 1024).max(1))
+    } else {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    }
+}
+
+/// What the pane can answer itself, for [`route_submit`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RouteCaps {
+    pub host_revision: u32,
+    pub fork: bool,
+    pub cd: bool,
+    pub btw: bool,
+    pub reload: bool,
+    pub swarm_board: bool,
+    pub mcp: bool,
+    pub has_attachments: bool,
+    pub has_pdf: bool,
+}
+
+/// Where a submitted message goes. An empty argument is the command asked without one, which gets its usage.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SubmitRoute {
+    Nothing,
+    OpenResume,
+    Fork,
+    Cd(String),
+    Btw(String),
+    Rename(String),
+    Skills(SkillsAsk),
+    SwarmBoard(SwarmBoardAsk),
+    Mcp(McpAsk),
+    PdfNeedsRestart,
+    Send,
+}
+
+/// `chat.js` `submit`, in its order: anything attached sends the message as it is, past every local command.
+pub fn route_submit(message: &str, caps: &RouteCaps) -> SubmitRoute {
+    let text = message.trim();
+    let taken = caps.has_attachments;
+    if text.is_empty() && !taken {
+        return SubmitRoute::Nothing;
+    }
+    if !taken {
+        if text == "/resume" && caps.host_revision >= 4 {
+            return SubmitRoute::OpenResume;
+        }
+        if text == "/fork" && caps.fork {
+            return SubmitRoute::Fork;
+        }
+        if caps.cd
+            && let Some(rest) = text.strip_prefix("/cd")
+            && (rest.is_empty() || rest.starts_with(char::is_whitespace))
+        {
+            return SubmitRoute::Cd(rest.trim().to_string());
+        }
+        if caps.btw
+            && let Some(q) = btw_asked(text)
+        {
+            return SubmitRoute::Btw(q);
+        }
+        if caps.host_revision >= 5
+            && let Some(name) = rename_asked(text)
+        {
+            return SubmitRoute::Rename(name);
+        }
+        if caps.reload
+            && let Some(ask) = skills_asked(text)
+        {
+            return SubmitRoute::Skills(ask);
+        }
+        if caps.swarm_board
+            && let Some(ask) = swarm_board_asked(text)
+        {
+            return SubmitRoute::SwarmBoard(ask);
+        }
+        if caps.mcp
+            && let Some(ask) = mcp_asked(text)
+        {
+            return SubmitRoute::Mcp(ask);
+        }
+    }
+    if caps.has_pdf && caps.host_revision > 0 && caps.host_revision < HOST_DOCUMENTS {
+        return SubmitRoute::PdfNeedsRestart;
+    }
+    SubmitRoute::Send
+}
+
+/// The live-socket `mcp` frame an `/mcp` subcommand asks for; `None` for the ones the panel answers.
+pub(super) fn mcp_payload(ask: &McpAsk) -> Option<Map<String, Value>> {
+    let v = match ask {
+        McpAsk::List => json!({ "action": "status" }),
+        McpAsk::Toggle { name, disabled } => json!({ "action": "toggle", "name": name, "disabled": disabled }),
+        McpAsk::Remove { name } => json!({ "action": "remove", "name": name }),
+        McpAsk::AddHttp { scope, name, url } => json!({ "action": "add", "scope": scope, "name": name, "transport": "http", "url": url }),
+        McpAsk::AddStdio { scope, name, command, args } => {
+            json!({ "action": "add", "scope": scope, "name": name, "transport": "stdio", "command": command, "args": args })
+        }
+        McpAsk::Open | McpAsk::Usage => return None,
+    };
+    v.as_object().cloned()
+}
+
+pub(super) struct Shot {
+    pub id: u64,
+    pub kind: AttachKind,
+    pub name: String,
+    pub size: u64,
+    pub preview: Option<Arc<Image>>,
+    pub preview_png: Option<Vec<u8>>,
+    pub payload: Option<Attachment>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PickerKind {
+    Model,
+    Effort,
+    Mode,
+}
+
+pub(super) struct ResumePicker {
+    pub request: String,
+    pub current: String,
+    pub sessions: Option<Vec<SessionEntry>>,
+    pub selected: usize,
+    pub resuming: Option<String>,
+}
+
+#[derive(Default)]
+pub(super) struct SlashMenu {
+    pub items: Vec<SlashCommand>,
+    pub selected: usize,
+    /// The message the menu was closed on; it stays closed until the message changes.
+    pub closed_for: Option<String>,
+}
+
+pub(super) struct Composer {
+    pub input: Entity<TextareaState>,
+    pub draft_key: String,
+    pub pending_text: Option<String>,
+    pub shelf: Vec<Shot>,
+    pub next_shot: u64,
+    pub recall: Recall,
+    pub recall_seeded: bool,
+    pub slash: SlashMenu,
+    pub resume: Option<ResumePicker>,
+    pub picker: Option<PickerKind>,
+    pub picked_model: String,
+    pub skills_request: Option<String>,
+    pub mcp_requests: HashSet<String>,
+    pub max_rows: usize,
+    pub diff_open: bool,
+    pub goal_open: bool,
+    pub goal_clear_armed: Option<Instant>,
+    pub steps_dismissed: Option<u64>,
+    pub tasks: Vec<Task<()>>,
+    pub placeholder: String,
+}
+
+impl Composer {
+    pub fn new(host_id: &str, window: &mut Window, cx: &mut Context<ChatView>) -> (Self, Vec<Subscription>) {
+        let input = cx.new(|cx| TextareaState::new(window, cx).auto_grow(1, 12).submit_on_enter(true).placeholder("Message"));
+        let sub = cx.subscribe_in(&input, window, |this: &mut ChatView, _, event: &InputEvent, window, cx| match event {
+            InputEvent::Change => this.composer_changed(cx),
+            InputEvent::PressEnter { .. } => this.submit(window, cx),
+            _ => {}
+        });
+        let composer = Self {
+            input,
+            draft_key: format!("host:{host_id}"),
+            pending_text: super::draft_of(&format!("host:{host_id}")),
+            shelf: Vec::new(),
+            next_shot: 1,
+            recall: Recall::new(),
+            recall_seeded: false,
+            slash: SlashMenu::default(),
+            resume: None,
+            picker: None,
+            picked_model: String::new(),
+            skills_request: None,
+            mcp_requests: HashSet::new(),
+            max_rows: 12,
+            diff_open: false,
+            goal_open: false,
+            goal_clear_armed: None,
+            steps_dismissed: None,
+            tasks: Vec::new(),
+            placeholder: "Message".into(),
+        };
+        (composer, vec![sub])
+    }
+
+    /// Work that needs the window, done at the start of a frame: a draft to put back and the box's tallest size.
+    pub fn prepare(&mut self, window: &mut Window, cx: &mut App) {
+        if let Some(text) = self.pending_text.take() {
+            self.input.update(cx, |s, cx| {
+                if s.value().is_empty() {
+                    s.set_value(text, window, cx);
+                }
+            });
+        }
+        let rows = ((f32::from(window.viewport_size().height) * 0.4) / LINE_PX).floor().max(3.0) as usize;
+        if rows != self.max_rows {
+            self.max_rows = rows;
+            self.input.update(cx, |s, cx| s.set_auto_grow(1, rows, cx));
+        }
+    }
+
+    fn text(&self, cx: &App) -> String {
+        self.input.read(cx).value().to_string()
+    }
+}
+
+fn tone_color(tone: BarTone, p: &DeckPalette) -> Hsla {
+    match tone {
+        BarTone::Ok => p.chat_green,
+        BarTone::Warn => p.chat_amber,
+        BarTone::Bad => p.chat_red,
+        BarTone::Info | BarTone::Active => p.chat_accent,
+        BarTone::Muted => p.chat_fg3,
+    }
+}
+
+fn pill(id: impl Into<SharedString>, text: impl Into<SharedString>, color: Hsla, p: &DeckPalette) -> gpui_kit::Stateful<gpui_kit::Div> {
+    div()
+        .id(id.into())
+        .px_2()
+        .py(px(2.))
+        .rounded_full()
+        .border_1()
+        .border_color(p.chat_line)
+        .text_xs()
+        .text_color(color)
+        .whitespace_nowrap()
+        .child(text.into())
+}
+
+fn bar_shell(p: &DeckPalette) -> gpui_kit::Div {
+    div().w_full().flex().flex_col().gap_1().px_3().py_2().rounded_md().border_1().border_color(p.chat_line).bg(p.chat_raised)
+}
+
+impl ChatView {
+    fn route_caps(&self, cx: &App) -> RouteCaps {
+        let c = &self.model.catalog;
+        let _ = cx;
+        RouteCaps {
+            host_revision: self.model.stream.host_revision,
+            fork: c.fork,
+            cd: c.cd,
+            btw: c.btw,
+            reload: c.reload,
+            swarm_board: self.can_swarm_board(),
+            mcp: self.can_mcp(),
+            has_attachments: self.composer.shelf.iter().any(|s| s.error.is_none()),
+            has_pdf: self.composer.shelf.iter().any(|s| s.error.is_none() && s.kind == AttachKind::Pdf),
+        }
+    }
+
+    fn command_caps(&self) -> CommandCaps {
+        let c = &self.model.catalog;
+        CommandCaps { reload: c.reload, swarm_board: self.can_swarm_board(), mcp: self.can_mcp(), fork: c.fork, cd: c.cd, btw: c.btw }
+    }
+
+    fn offered(&self) -> Vec<SlashCommand> {
+        offered_commands(&self.model.catalog.commands, self.model.stream.host_revision, self.command_caps())
+    }
+
+    pub(super) fn composer_changed(&mut self, cx: &mut Context<Self>) {
+        let text = self.composer.text(cx);
+        keep_draft(&self.composer.draft_key, &text);
+        if self.composer.resume.is_some() {
+            if let Some(r) = self.composer.resume.as_mut() {
+                r.selected = 0;
+            }
+            cx.notify();
+            return;
+        }
+        if self.composer.slash.closed_for.as_deref() != Some(text.as_str()) {
+            self.composer.slash.closed_for = None;
+        }
+        let items: Vec<SlashCommand> = match command_query(&text) {
+            Some(q) if self.composer.slash.closed_for.is_none() => {
+                let offered = self.offered();
+                match_commands(&offered, q).into_iter().cloned().collect()
+            }
+            _ => Vec::new(),
+        };
+        if items != self.composer.slash.items {
+            self.composer.slash.selected = 0;
+        }
+        self.composer.slash.items = items;
+        cx.notify();
+    }
+
+    fn set_box(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let owned = text.to_string();
+        let end = owned.len();
+        self.composer.input.update(cx, |s, cx| {
+            s.set_value(owned, window, cx);
+            s.set_selected_range(end..end, cx);
+        });
+        keep_draft(&self.composer.draft_key, text);
+        self.composer.slash.items.clear();
+        cx.notify();
+    }
+
+    fn seed_recall(&mut self) {
+        if !self.composer.recall_seeded {
+            self.composer.recall_seeded = true;
+            self.composer.recall.seed(self.model.user_texts());
+        }
+    }
+
+    fn slash_open(&self) -> bool {
+        !self.composer.slash.items.is_empty() && self.composer.resume.is_none()
+    }
+
+    fn complete_slash(&mut self, run: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(cmd) = self.composer.slash.items.get(self.composer.slash.selected).cloned() else { return };
+        let typed = self.composer.text(cx);
+        let exact = typed.trim() == format!("/{}", cmd.name);
+        if run && (exact || (cmd.bare && cmd.hint.is_empty()) || cmd.name == "resume") {
+            self.set_box(&format!("/{}", cmd.name), window, cx);
+            self.submit(window, cx);
+        } else if run && cmd.bare && exact {
+            self.submit(window, cx);
+        } else {
+            self.set_box(&format!("/{} ", cmd.name), window, cx);
+            self.composer.slash.closed_for = Some(format!("/{} ", cmd.name));
+        }
+    }
+
+    fn on_move_up(&mut self, _: &MoveUp, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(r) = self.composer.resume.as_mut() {
+            r.selected = r.selected.saturating_sub(1);
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
+        if self.slash_open() {
+            let n = self.composer.slash.items.len();
+            self.composer.slash.selected = (self.composer.slash.selected + n - 1) % n;
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
+        let (text, range) = {
+            let s = self.composer.input.read(cx);
+            (s.value().to_string(), s.selected_range())
+        };
+        if range.start != range.end || text.get(..range.start).is_none_or(|before| before.contains('\n')) {
+            return;
+        }
+        self.seed_recall();
+        if let Some(older) = self.composer.recall.older(&text).map(str::to_string) {
+            self.set_box(&older, window, cx);
+            self.composer.slash.closed_for = Some(older);
+            cx.stop_propagation();
+        }
+    }
+
+    fn on_move_down(&mut self, _: &MoveDown, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(r) = self.composer.resume.as_mut() {
+            r.selected += 1;
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
+        if self.slash_open() {
+            let n = self.composer.slash.items.len();
+            self.composer.slash.selected = (self.composer.slash.selected + 1) % n;
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
+        let (text, range) = {
+            let s = self.composer.input.read(cx);
+            (s.value().to_string(), s.selected_range())
+        };
+        if range.start != range.end || text.get(range.end..).is_none_or(|after| after.contains('\n')) {
+            return;
+        }
+        if let Some(newer) = self.composer.recall.newer().map(str::to_string) {
+            self.set_box(&newer, window, cx);
+            self.composer.slash.closed_for = Some(newer);
+            cx.stop_propagation();
+        }
+    }
+
+    fn on_tab(&mut self, _: &IndentInline, window: &mut Window, cx: &mut Context<Self>) {
+        if self.slash_open() {
+            self.complete_slash(false, window, cx);
+            cx.stop_propagation();
+        }
+    }
+
+    fn on_escape(&mut self, _: &Escape, window: &mut Window, cx: &mut Context<Self>) {
+        if self.composer.resume.is_some() {
+            self.composer.resume = None;
+            self.set_box("", window, cx);
+        } else if self.composer.picker.is_some() {
+            self.composer.picker = None;
+        } else if self.slash_open() {
+            self.composer.slash.closed_for = Some(self.composer.text(cx));
+            self.composer.slash.items.clear();
+        } else if self.find.open {
+            self.close_find(window, cx);
+        } else if matches!(self.model.state(), ChatState::Busy | ChatState::Waiting) {
+            self.send_line(Wire::interrupt());
+        } else {
+            return;
+        }
+        cx.stop_propagation();
+        cx.notify();
+    }
+
+    pub(super) fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.slash_open() {
+            self.complete_slash(true, window, cx);
+            return;
+        }
+        if self.composer.resume.is_some() {
+            self.choose_resume(cx);
+            return;
+        }
+        let text = self.composer.text(cx).trim().to_string();
+        if self.composer.shelf.iter().any(|s| s.error.is_none() && s.payload.is_none()) {
+            return;
+        }
+        let route = route_submit(&text, &self.route_caps(cx));
+        if route == SubmitRoute::Nothing {
+            return;
+        }
+        if !text.is_empty() {
+            self.seed_recall();
+            self.composer.recall.push(&text);
+        }
+        let usage = |this: &mut ChatView, words: &str, window: &mut Window, cx: &mut Context<ChatView>| {
+            this.set_box("", window, cx);
+            this.note(Tone::Plain, words, cx);
+        };
+        match route {
+            SubmitRoute::Nothing => {}
+            SubmitRoute::OpenResume => self.open_resume(window, cx),
+            SubmitRoute::Fork => {
+                self.set_box("", window, cx);
+                if self.connected {
+                    let message = self.model.request_fork(0);
+                    self.send(&message);
+                    self.after_model_change(cx);
+                }
+            }
+            SubmitRoute::Cd(dir) if dir.is_empty() => usage(self, "Usage: /cd <directory>", window, cx),
+            SubmitRoute::Cd(dir) => {
+                self.set_box("", window, cx);
+                let message = self.model.set_cwd(&dir);
+                self.send(&message);
+            }
+            SubmitRoute::Btw(q) if q.is_empty() => usage(self, "Usage: /btw <question>", window, cx),
+            SubmitRoute::Btw(q) => {
+                self.set_box("", window, cx);
+                let message = self.model.ask_btw(&q);
+                self.send(&message);
+                cx.notify();
+            }
+            SubmitRoute::Rename(name) if name.is_empty() => usage(self, "Usage: /rename <name>", window, cx),
+            SubmitRoute::Rename(name) => {
+                let request = self.model.request_id("n");
+                if self.send(&ClientMessage::Rename { request, name }) {
+                    self.set_box("", window, cx);
+                }
+            }
+            SubmitRoute::Skills(SkillsAsk::List) => {
+                let words = skills_note(&self.model.catalog.agent, &self.model.catalog.commands);
+                usage(self, &words, window, cx);
+            }
+            SubmitRoute::Skills(SkillsAsk::Usage) => usage(self, "Usage: /skills [reload]", window, cx),
+            SubmitRoute::Skills(SkillsAsk::Reload) => {
+                if self.model.busy() {
+                    usage(self, "Finish or stop the current turn before reloading skills.", window, cx);
+                } else {
+                    let request = self.model.request_id("k");
+                    if self.send(&ClientMessage::Commands { request: request.clone() }) {
+                        self.composer.skills_request = Some(request);
+                        self.set_box("", window, cx);
+                    }
+                }
+            }
+            SubmitRoute::SwarmBoard(SwarmBoardAsk::Usage) => usage(self, "Usage: /swarm board [--channel <name>]", window, cx),
+            SubmitRoute::SwarmBoard(SwarmBoardAsk::Channel(channel)) => {
+                self.set_box("", window, cx);
+                (self.callbacks.open_swarm_board)((!channel.is_empty()).then_some(channel));
+            }
+            SubmitRoute::Mcp(McpAsk::Usage) => usage(
+                self,
+                "Usage: /mcp [list | enable <name> | disable <name> | remove <name> | add [--workspace] <name> <url|command> [args...]]",
+                window,
+                cx,
+            ),
+            SubmitRoute::Mcp(ask) => {
+                self.set_box("", window, cx);
+                let live = self.model.catalog.mcp && self.model.catalog.agent != "Antigravity";
+                match mcp_payload(&ask).filter(|_| live) {
+                    Some(payload) => {
+                        let request = self.model.request_id("m");
+                        if self.send(&ClientMessage::Mcp { request: request.clone(), payload }) {
+                            self.composer.mcp_requests.insert(request);
+                        }
+                    }
+                    None => (self.callbacks.open_mcp_panel)(),
+                }
+            }
+            SubmitRoute::PdfNeedsRestart => self.note(Tone::Plain, "Restart this session to attach PDFs: it was started by an older version.", cx),
+            SubmitRoute::Send => self.send_message(text, window, cx),
+        }
+    }
+
+    fn send_message(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
+        let taken: Vec<usize> = (0..self.composer.shelf.len()).filter(|&i| self.composer.shelf[i].error.is_none()).collect();
+        let attachments: Vec<Attachment> = taken.iter().filter_map(|&i| self.composer.shelf[i].payload.clone()).collect();
+        if !self.send_line(Wire::user(Wire::content(&text, &attachments))) {
+            return;
+        }
+        let mut images = Vec::new();
+        let mut docs = Vec::new();
+        let mut audios = Vec::new();
+        let shots = std::mem::take(&mut self.composer.shelf);
+        for shot in shots.into_iter().filter(|s| s.error.is_none()) {
+            match shot.kind {
+                AttachKind::Image => {
+                    if let Some(png) = shot.preview_png {
+                        images.push(self.add_preview(png));
+                    }
+                }
+                AttachKind::Pdf => docs.push(if shot.name.is_empty() { "document.pdf".into() } else { shot.name }),
+                AttachKind::Audio => audios.push(if shot.name.is_empty() { "audio".into() } else { shot.name }),
+            }
+        }
+        self.model.add_pending_user(&text, images, docs, audios);
+        self.set_box("", window, cx);
+        self.jump_to_latest(cx);
+        self.after_model_change(cx);
+    }
+
+    fn interrupt_or_send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.stop_mode(cx) {
+            self.send_line(Wire::interrupt());
+        } else {
+            self.submit(window, cx);
+        }
+    }
+
+    fn stop_mode(&self, cx: &App) -> bool {
+        matches!(self.model.state(), ChatState::Busy | ChatState::Waiting) && self.composer.text(cx).trim().is_empty() && self.composer.shelf.is_empty()
+    }
+
+    // ---- /resume ----
+
+    fn open_resume(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let request = self.model.request_id("p");
+        if !self.send(&ClientMessage::Sessions { request: request.clone() }) {
+            return;
+        }
+        self.composer.resume = Some(ResumePicker { request, current: String::new(), sessions: None, selected: 0, resuming: None });
+        self.set_box("", window, cx);
+        self.focus_composer(window, cx);
+    }
+
+    pub(super) fn got_sessions(&mut self, request: String, current: String, sessions: Vec<SessionEntry>, cx: &mut Context<Self>) {
+        if let Some(r) = self.composer.resume.as_mut().filter(|r| r.request == request) {
+            r.current = current;
+            r.sessions = Some(sessions);
+            r.selected = 0;
+            cx.notify();
+        }
+    }
+
+    pub(super) fn got_resumed(&mut self, _request: &str, ok: bool, error: String, cx: &mut Context<Self>) {
+        if self.composer.resume.as_ref().is_some_and(|r| r.resuming.is_some()) {
+            if ok {
+                self.composer.resume = None;
+            } else if let Some(r) = self.composer.resume.as_mut() {
+                r.resuming = None;
+            }
+        }
+        if !ok {
+            self.model.add_note(Tone::Error, if error.is_empty() { "Could not resume that conversation.".to_string() } else { error });
+        }
+        cx.notify();
+    }
+
+    fn resume_choices(&self, cx: &App) -> Vec<SessionEntry> {
+        let typed = self.composer.text(cx);
+        self.composer
+            .resume
+            .as_ref()
+            .and_then(|r| r.sessions.as_ref())
+            .map(|list| filter_sessions(list, &typed).into_iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    fn choose_resume(&mut self, cx: &mut Context<Self>) {
+        let choices = self.resume_choices(cx);
+        let Some(r) = self.composer.resume.as_ref() else { return };
+        if r.resuming.is_some() || choices.is_empty() {
+            return;
+        }
+        let pick = choices[r.selected.min(choices.len() - 1)].clone();
+        if pick.id == r.current {
+            return;
+        }
+        let request = self.model.request_id("r");
+        if self.send(&ClientMessage::Resume { request, session: pick.id.clone() }) {
+            if let Some(r) = self.composer.resume.as_mut() {
+                r.resuming = Some(pick.id);
+            }
+            cx.notify();
+        }
+    }
+
+    // ---- attachments ----
+
+    fn add_shot(&mut self, kind: AttachKind, name: String, size: u64) -> u64 {
+        let id = self.composer.next_shot;
+        self.composer.next_shot += 1;
+        self.composer.shelf.push(Shot { id, kind, name, size, preview: None, preview_png: None, payload: None, error: None });
+        id
+    }
+
+    fn shot_ready(&mut self, id: u64, result: Result<(Attachment, Option<Vec<u8>>), String>, cx: &mut Context<Self>) {
+        if let Some(shot) = self.composer.shelf.iter_mut().find(|s| s.id == id) {
+            match result {
+                Ok((payload, png)) => {
+                    shot.preview = png.as_ref().map(|b| Arc::new(Image::from_bytes(ImageFormat::Png, b.clone())));
+                    shot.preview_png = png;
+                    shot.payload = Some(payload);
+                }
+                Err(e) => shot.error = Some(e),
+            }
+            cx.notify();
+        }
+    }
+
+    fn prepare_image_bytes(&mut self, name: String, bytes: Vec<u8>, cx: &mut Context<Self>) {
+        let size = bytes.len() as u64;
+        let id = self.add_shot(AttachKind::Image, name, size);
+        let job = cx.background_executor().spawn(async move {
+            crate::clipboard::prepare_image_attachment(&bytes).map(|prepared| {
+                let attachment = Attachment {
+                    kind: Some(AttachmentKind::Image),
+                    media_type: prepared.media_type,
+                    data: prepared.base64_data,
+                    name: String::new(),
+                };
+                (attachment, Some(prepared.preview_png))
+            })
+        });
+        let task = cx.spawn(async move |this, cx| {
+            let result = job.await;
+            let _ = this.update(cx, |this, cx| this.shot_ready(id, result, cx));
+        });
+        self.composer.tasks.push(task);
+        cx.notify();
+    }
+
+    fn paste_image(&mut self, cx: &mut Context<Self>) -> bool {
+        match crate::clipboard::read_clipboard_image_png() {
+            Some(png) => {
+                self.prepare_image_bytes(String::new(), png, cx);
+                true
+            }
+            None => false,
+        }
+    }
+
+    pub(super) fn attach_paths(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        let revision = self.model.stream.host_revision;
+        let audio = self.model.catalog.audio;
+        let mut refused: Vec<String> = Vec::new();
+        for path in paths {
+            let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            let Some(kind) = AttachKind::for_path(&path) else {
+                refused.push(format!("{name}: not an image, PDF or audio file"));
+                continue;
+            };
+            let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+            if let Err(e) = validate_attachment(kind, size, revision, audio) {
+                refused.push(if name.is_empty() { e } else { format!("{name}: {e}") });
+                continue;
+            }
+            if kind == AttachKind::Image {
+                let job = cx.background_executor().spawn(async move { std::fs::read(&path).map_err(|e| e.to_string()) });
+                let task = cx.spawn(async move |this, cx| {
+                    let bytes = job.await;
+                    let _ = this.update(cx, |this, cx| match bytes {
+                        Ok(bytes) => this.prepare_image_bytes(name, bytes, cx),
+                        Err(e) => this.note(Tone::Error, format!("Could not read the image: {e}"), cx),
+                    });
+                });
+                self.composer.tasks.push(task);
+                continue;
+            }
+            let id = self.add_shot(kind, name.clone(), size);
+            let job = cx.background_executor().spawn(async move {
+                let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
+                if bytes.is_empty() || bytes.len() as u64 > MAX_FILE_BYTES {
+                    return Err("The file is empty or over 20 MB".to_string());
+                }
+                let data = base64::engine::general_purpose::STANDARD.encode(&bytes);
+                let (attach, media) = match kind {
+                    AttachKind::Pdf => (AttachmentKind::Document, "application/pdf"),
+                    _ => (AttachmentKind::Audio, audio_mime(&path)),
+                };
+                Ok((Attachment { kind: Some(attach), media_type: media.to_string(), data, name }, None))
+            });
+            let task = cx.spawn(async move |this, cx| {
+                let result = job.await;
+                let _ = this.update(cx, |this, cx| this.shot_ready(id, result, cx));
+            });
+            self.composer.tasks.push(task);
+        }
+        self.composer.tasks.retain(|t| !t.is_ready());
+        if !refused.is_empty() {
+            self.note(Tone::Plain, refused.join("\n"), cx);
+        }
+        cx.notify();
+    }
+
+    fn pick_files(&mut self, cx: &mut Context<Self>) {
+        let mut kinds = vec!["png", "jpg", "jpeg", "gif", "webp", "bmp", "pdf"];
+        if self.model.catalog.audio {
+            kinds.extend(["mp3", "wav", "m4a", "ogg", "flac", "aac", "webm"]);
+        }
+        let dialog = rfd::AsyncFileDialog::new().set_title("Attach files").add_filter("Images, PDFs and audio", &kinds);
+        let task = cx.spawn(async move |this, cx| {
+            if let Some(files) = dialog.pick_files().await {
+                let paths: Vec<PathBuf> = files.iter().map(|f| f.path().to_path_buf()).collect();
+                let _ = this.update(cx, |this, cx| this.attach_paths(paths, cx));
+            }
+        });
+        self.composer.tasks.push(task);
+    }
+
+    // ---- drawing ----
+
+    pub(super) fn render_drop_overlay(&self, p: &DeckPalette, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .absolute()
+            .inset_0()
+            .p_2()
+            .invisible()
+            .drag_over::<ExternalPaths>(|style, _, _, _| style.visible())
+            .child(
+                div()
+                    .size_full()
+                    .rounded_lg()
+                    .border_2()
+                    .border_dashed()
+                    .border_color(p.chat_accent)
+                    .bg(p.chat_tint)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_color(p.chat_fg)
+                    .child("Drop images, PDFs or audio to attach"),
+            )
+    }
+
+    pub(super) fn render_composer(&mut self, p: &DeckPalette, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let width = super::column_width(super::chosen_width(), f32::INFINITY);
+        div().w_full().flex().justify_center().px_4().pb_3().pt_1().child(
+            div()
+                .w(px(width))
+                .max_w_full()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .children(self.render_bars(p, cx))
+                .child(self.render_box(p, window, cx)),
+        )
+    }
+
+    fn render_bars(&self, p: &DeckPalette, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let mut bars = Vec::new();
+        if self.model.btw.visible() {
+            bars.push(self.render_btw(p, cx));
+        }
+        if self.composer.diff_open && diff_summary(&self.model.turn_diff).is_some() {
+            let parsed = parse_unified_diff(&self.model.turn_diff);
+            bars.push(
+                bar_shell(p)
+                    .child(div().text_xs().text_color(p.chat_fg3).child("Changes this turn"))
+                    .child(div().max_h(px(BAR_MOST)).child(diff_box("turn-diff", &parsed.view.lines, parsed.view.truncated, true, p)))
+                    .into_any_element(),
+            );
+        }
+        if let Some(steps) = self.render_steps(p, cx) {
+            bars.push(steps);
+        }
+        if let Some(goal) = self.render_goal(p, cx) {
+            bars.push(goal);
+        }
+        if let Some(tasks) = self.render_tasks(p, cx) {
+            bars.push(tasks);
+        }
+        bars
+    }
+
+    fn render_btw(&self, p: &DeckPalette, cx: &mut Context<Self>) -> AnyElement {
+        let mut list = div().flex().flex_col().gap_2();
+        for (i, e) in self.model.btw.entries.iter().enumerate() {
+            list = list.child(div().text_xs().font_weight(FontWeight::MEDIUM).text_color(p.chat_fg2).child(format!("/btw {}", e.question)));
+            list = if e.error.is_empty() {
+                list.child(div().text_sm().child(self.markdown_view(format!("btw-{i}-{}", super::blocks::hash_key("q", &e.question)), &e.response, p)))
+            } else {
+                list.child(div().text_sm().text_color(p.chat_red).child(e.error.clone()))
+            };
+        }
+        if let Some(q) = &self.model.btw.pending {
+            list = list
+                .child(div().text_xs().font_weight(FontWeight::MEDIUM).text_color(p.chat_fg2).child(format!("/btw {q}")))
+                .child(div().text_xs().text_color(p.chat_fg3).child("Thinking…"));
+        }
+        bar_shell(p)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .child(div().flex_1().text_xs().text_color(p.chat_fg3).child("Side questions"))
+                    .child(small_button("btw-dismiss", "×", p).on_click(cx.listener(|this, _, _, cx| {
+                        this.model.btw.dismiss();
+                        cx.notify();
+                    }))),
+            )
+            .child(div().id("btw-scroll").max_h(px(BAR_MOST)).overflow_y_scroll().child(list))
+            .into_any_element()
+    }
+
+    fn render_steps(&self, p: &DeckPalette, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let summary = steps_summary(self.model.steps(), self.model.busy())?;
+        if !summary.visible || self.composer.steps_dismissed == Some(self.model.steps_rev()) {
+            return None;
+        }
+        let items = &self.model.steps()?.items;
+        let window = step_window(items, STEPS_SHOWN);
+        let mut list = div().flex().flex_col().gap(px(2.));
+        if window.earlier_count > 0 {
+            list = list.child(div().text_xs().text_color(p.chat_fg3).child(format!("⋮ {} earlier", window.earlier_count)));
+        }
+        for step in &items[window.start..window.end] {
+            let (mark, color) = match step.status {
+                StepStatus::Done => ("✓", p.chat_green),
+                StepStatus::InProgress => ("▶", p.chat_accent),
+                StepStatus::Failed => ("✗", p.chat_red),
+                StepStatus::Skipped => ("–", p.chat_fg3),
+                StepStatus::Pending => ("○", p.chat_fg3),
+            };
+            let words = if step.status == StepStatus::InProgress && !step.active_form.is_empty() { &step.active_form } else { &step.title };
+            list = list.child(
+                div()
+                    .flex()
+                    .gap_2()
+                    .text_xs()
+                    .child(div().w(px(12.)).text_color(color).child(mark))
+                    .child(div().min_w_0().flex_1().truncate().text_color(if step.status == StepStatus::Done { p.chat_fg3 } else { p.chat_fg2 }).child(words.clone())),
+            );
+        }
+        if window.more_count > 0 {
+            list = list.child(div().text_xs().text_color(p.chat_fg3).child(format!("⋮ {} more", window.more_count)));
+        }
+        let rev = self.model.steps_rev();
+        Some(
+            bar_shell(p)
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(div().text_xs().font_weight(FontWeight::MEDIUM).text_color(tone_color(summary.tone, p)).child(summary.badge.clone()))
+                        .child(div().min_w_0().flex_1().truncate().text_xs().text_color(p.chat_fg2).child(summary.headline.clone()))
+                        .child(small_button("steps-dismiss", "×", p).on_click(cx.listener(move |this, _, _, cx| {
+                            this.composer.steps_dismissed = Some(rev);
+                            cx.notify();
+                        }))),
+                )
+                .child(list)
+                .into_any_element(),
+        )
+    }
+
+    fn render_goal(&self, p: &DeckPalette, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let goal = self.model.goal.as_ref()?;
+        let info = goal_status_info(&goal.status);
+        let meta = format_goal_meta(goal);
+        let armed = self.composer.goal_clear_armed.is_some_and(|at| at.elapsed() < GOAL_CLEAR_ARMED);
+        let open = self.composer.goal_open;
+        let mut row = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(pill("goal-status", info.label.clone(), tone_color(info.tone, p), p))
+            .child(
+                div()
+                    .id("goal-objective")
+                    .min_w_0()
+                    .flex_1()
+                    .text_xs()
+                    .text_color(p.chat_fg2)
+                    .cursor_pointer()
+                    .when(!open, |d| d.truncate())
+                    .child(goal.objective.clone())
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.composer.goal_open = !this.composer.goal_open;
+                        cx.notify();
+                    })),
+            );
+        if info.can_resume {
+            row = row.child(small_button("goal-resume", "Resume", p).on_click(cx.listener(|this, _, _, _| {
+                this.send_line(Wire::set_goal("active", None));
+            })));
+        }
+        if info.can_pause {
+            row = row.child(small_button("goal-pause", "Pause", p).on_click(cx.listener(|this, _, _, _| {
+                this.send_line(Wire::set_goal("paused", None));
+            })));
+        }
+        row = row.child(
+            small_button("goal-clear", if armed { "Confirm clear" } else { "Clear" }, p)
+                .when(armed, |d| d.border_color(p.chat_red).text_color(p.chat_red))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    let armed = this.composer.goal_clear_armed.is_some_and(|at| at.elapsed() < GOAL_CLEAR_ARMED);
+                    if armed {
+                        this.composer.goal_clear_armed = None;
+                        this.send_line(Wire::clear_goal());
+                    } else {
+                        this.composer.goal_clear_armed = Some(Instant::now());
+                        let task = cx.spawn(async move |this, cx| {
+                            cx.background_executor().timer(GOAL_CLEAR_ARMED + Duration::from_millis(20)).await;
+                            let _ = this.update(cx, |_, cx| cx.notify());
+                        });
+                        this.composer.tasks.push(task);
+                    }
+                    cx.notify();
+                })),
+        );
+        Some(
+            bar_shell(p)
+                .child(row)
+                .when(!meta.is_empty(), |d| d.child(div().text_xs().text_color(p.chat_fg3).child(meta)))
+                .into_any_element(),
+        )
+    }
+
+    fn render_tasks(&self, p: &DeckPalette, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if self.model.bg_tasks.is_empty() {
+            return None;
+        }
+        let mut list = div().flex().flex_col().gap_1();
+        for (i, t) in self.model.bg_tasks.iter().enumerate() {
+            let badge = if !t.subagent.is_empty() {
+                t.subagent.clone()
+            } else if !t.kind.is_empty() {
+                t.kind.trim_start_matches("local_").to_string()
+            } else {
+                "task".into()
+            };
+            let desc = if t.description.is_empty() { t.id.clone() } else { t.description.clone() };
+            let tip = format!("{} ({})", t.kind, t.id);
+            let (out_id, stop_id) = (t.id.clone(), t.id.clone());
+            list = list.child(
+                div()
+                    .id(SharedString::from(format!("task-{i}")))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .text_xs()
+                    .child(pill(SharedString::from(format!("task-{i}-kind")), badge, p.chat_accent, p))
+                    .child(div().min_w_0().flex_1().truncate().text_color(p.chat_fg2).child(desc))
+                    .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                    .when(t.can_output, |d| {
+                        d.child(small_button(SharedString::from(format!("task-{i}-out")), "Output", p).on_click(cx.listener(move |this, _, _, _| {
+                            let message = this.model.task_action("output", &out_id);
+                            this.send(&message);
+                        })))
+                    })
+                    .child(small_button(SharedString::from(format!("task-{i}-stop")), "Stop", p).on_click(cx.listener(move |this, _, _, _| {
+                        let message = this.model.task_action("stop", &stop_id);
+                        this.send(&message);
+                    }))),
+            );
+        }
+        Some(bar_shell(p).child(div().text_xs().text_color(p.chat_fg3).child("Background tasks")).child(list).into_any_element())
+    }
+
+    fn render_shelf(&self, p: &DeckPalette, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if self.composer.shelf.is_empty() {
+            return None;
+        }
+        let mut row = div().flex().flex_wrap().gap_2();
+        for shot in &self.composer.shelf {
+            let id = shot.id;
+            let remove = small_button(SharedString::from(format!("shot-{id}-x")), "×", p).on_click(cx.listener(move |this, _, _, cx| {
+                this.composer.shelf.retain(|s| s.id != id);
+                cx.notify();
+            }));
+            let body = match (&shot.preview, shot.kind) {
+                (Some(image), AttachKind::Image) => img(image.clone())
+                    .id(SharedString::from(format!("shot-{id}-img")))
+                    .size(px(56.))
+                    .rounded_md()
+                    .object_fit(ObjectFit::Cover)
+                    .into_any_element(),
+                _ => {
+                    let label = match shot.kind {
+                        AttachKind::Image => "IMAGE",
+                        AttachKind::Pdf => "PDF",
+                        AttachKind::Audio => "AUDIO",
+                    };
+                    let name = if shot.name.is_empty() { "pasted image".to_string() } else { shot.name.clone() };
+                    div()
+                        .flex()
+                        .flex_col()
+                        .px_2()
+                        .py_1()
+                        .max_w(px(220.))
+                        .child(div().text_xs().font_weight(FontWeight::MEDIUM).text_color(p.chat_fg3).child(label))
+                        .child(div().text_xs().truncate().child(name))
+                        .child(div().text_xs().text_color(p.chat_fg3).child(file_size_label(shot.size)))
+                        .into_any_element()
+                }
+            };
+            let status = if let Some(e) = &shot.error {
+                Some((e.clone(), p.chat_red))
+            } else if shot.payload.is_none() {
+                Some(("Preparing…".to_string(), p.chat_fg3))
+            } else {
+                None
+            };
+            row = row.child(
+                div()
+                    .flex()
+                    .items_start()
+                    .gap_1()
+                    .p_1()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(if shot.error.is_some() { p.chat_red } else { p.chat_line })
+                    .bg(p.chat_raised)
+                    .child(div().flex().flex_col().child(body).when_some(status, |d, (t, c)| d.child(div().max_w(px(220.)).text_xs().text_color(c).child(t))))
+                    .child(remove),
+            );
+        }
+        Some(row.into_any_element())
+    }
+
+    fn render_menu(&self, p: &DeckPalette, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if let Some(r) = &self.composer.resume {
+            let choices = self.resume_choices(cx);
+            let now = now_ms();
+            let mut list = div().id("resume-list").max_h(px(280.)).overflow_y_scroll().flex().flex_col();
+            match &r.sessions {
+                None => list = list.child(div().px_3().py_2().text_xs().text_color(p.chat_fg3).child("Loading conversations…")),
+                Some(_) if choices.is_empty() => list = list.child(div().px_3().py_2().text_xs().text_color(p.chat_fg3).child("No conversations match")),
+                Some(_) => {
+                    let selected = r.selected.min(choices.len().saturating_sub(1));
+                    for (i, s) in choices.iter().enumerate() {
+                        let current = s.id == r.current;
+                        let resuming = r.resuming.as_deref() == Some(s.id.as_str());
+                        let title = if s.title.is_empty() { s.id.clone() } else { s.title.clone() };
+                        list = list.child(
+                            div()
+                                .id(SharedString::from(format!("resume-{i}")))
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .px_3()
+                                .py_1()
+                                .text_sm()
+                                .cursor_pointer()
+                                .when(i == selected, |d| d.bg(p.chat_tint))
+                                .hover(|s| s.bg(p.chat_over))
+                                .child(div().min_w_0().flex_1().truncate().child(title))
+                                .when(current, |d| d.child(div().text_xs().text_color(p.chat_fg3).child("open here")))
+                                .when(s.live && !current, |d| d.child(div().px_2().rounded_full().border_1().border_color(p.chat_amber).text_xs().text_color(p.chat_amber).child("open in another session")))
+                                .when(resuming, |d| d.child(div().text_xs().text_color(p.chat_accent).child("Resuming…")))
+                                .child(div().text_xs().text_color(p.chat_fg3).child(if s.at > 0 { ago(s.at, now) } else { String::new() }))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if let Some(r) = this.composer.resume.as_mut() {
+                                        r.selected = i;
+                                    }
+                                    this.choose_resume(cx);
+                                })),
+                        );
+                    }
+                }
+            }
+            return Some(
+                self.menu_shell(p)
+                    .child(div().px_3().py_1().text_xs().text_color(p.chat_fg3).child("Resume a conversation — type to filter, Enter to open, Esc to close"))
+                    .child(list)
+                    .into_any_element(),
+            );
+        }
+        if !self.slash_open() {
+            return None;
+        }
+        let mut list = div().id("slash-list").max_h(px(280.)).overflow_y_scroll().flex().flex_col();
+        for (i, c) in self.composer.slash.items.iter().enumerate() {
+            let selected = i == self.composer.slash.selected;
+            list = list.child(
+                div()
+                    .id(SharedString::from(format!("slash-{i}")))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .px_3()
+                    .py_1()
+                    .cursor_pointer()
+                    .when(selected, |d| d.bg(p.chat_tint))
+                    .hover(|s| s.bg(p.chat_over))
+                    .child(div().text_sm().font_family(MONO_FONT).text_color(p.chat_fg).child(format!("/{}", c.name)))
+                    .when(!c.hint.is_empty(), |d| d.child(div().text_xs().font_family(MONO_FONT).text_color(p.chat_fg3).child(c.hint.clone())))
+                    .child(div().min_w_0().flex_1().truncate().text_xs().text_color(p.chat_fg2).child(c.description.clone()))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.composer.slash.selected = i;
+                        this.complete_slash(true, window, cx);
+                    })),
+            );
+        }
+        Some(self.menu_shell(p).child(list).into_any_element())
+    }
+
+    fn menu_shell(&self, p: &DeckPalette) -> gpui_kit::Div {
+        div()
+            .absolute()
+            .left_0()
+            .right_0()
+            .bottom(relative(1.0))
+            .mb_1()
+            .flex()
+            .flex_col()
+            .py_1()
+            .rounded_md()
+            .border_1()
+            .border_color(p.chat_edge)
+            .bg(p.chat_raised)
+            .shadow_lg()
+            .occlude()
+    }
+
+    fn render_box(&mut self, p: &DeckPalette, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let weak = cx.entity().downgrade();
+        let ended = self.model.state() == ChatState::Ended;
+        let placeholder = if self.composer.resume.is_some() {
+            "Type to filter, Enter to open, Esc to close".to_string()
+        } else if self.model.catalog.agent.is_empty() {
+            "Message".to_string()
+        } else {
+            format!("Message {}", self.model.catalog.agent)
+        };
+        if self.composer.placeholder != placeholder {
+            self.composer.placeholder = placeholder.clone();
+            self.composer.input.update(cx, |s, cx| s.set_placeholder(placeholder, window, cx));
+        }
+        let textarea = Textarea::new(&self.composer.input)
+            .appearance(false)
+            .disabled(ended)
+            .on_paste(move |_, _, cx| {
+                if !crate::clipboard::clipboard_has_image_without_text() {
+                    return false;
+                }
+                weak.update(cx, |this, cx| this.paste_image(cx)).unwrap_or(false)
+            });
+
+        div()
+            .relative()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .px_3()
+            .py_2()
+            .rounded_lg()
+            .border_1()
+            .border_color(p.chat_edge)
+            .bg(p.input_bg)
+            .capture_action(cx.listener(Self::on_move_up))
+            .capture_action(cx.listener(Self::on_move_down))
+            .capture_action(cx.listener(Self::on_tab))
+            .capture_action(cx.listener(Self::on_escape))
+            .children(self.render_menu(p, cx))
+            .children(self.render_shelf(p, cx))
+            .child(div().w_full().text_sm().child(textarea))
+            .child(self.render_controls(p, window, cx))
+            .children(self.render_picker(p, cx))
+    }
+
+    fn render_controls(&self, p: &DeckPalette, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let catalog = &self.model.catalog;
+        let settings = &self.model.settings;
+        let entry = catalog.model_in_force(&settings.model, &self.composer.picked_model);
+        let model_text = entry
+            .map(|m| short_model(&model_label(&m.value, &m.name).label))
+            .or_else(|| (!self.model.model().is_empty()).then(|| short_model(self.model.model())))
+            .unwrap_or_else(|| "Model".into());
+        let effort_text = if settings.effort.is_empty() { "Effort".to_string() } else { settings.effort.clone() };
+        let modes = if catalog.modes.is_empty() { claude_modes() } else { catalog.modes.clone() };
+        let mode_text = modes.iter().find(|m| m.value == settings.mode).map_or_else(|| if settings.mode.is_empty() { "Mode".to_string() } else { settings.mode.clone() }, |m| m.label.clone());
+        let can_pick = self.connected && self.model.state() != ChatState::Ended;
+        let picker_button = |id: &'static str, text: String, kind: PickerKind| {
+            pill(id, format!("{text} ▾"), p.chat_fg2, p).when(can_pick, |d| {
+                d.cursor_pointer().hover(|s| s.bg(p.chat_over)).on_click(cx.listener(move |this, _, _, cx| {
+                    this.composer.picker = if this.composer.picker == Some(kind) { None } else { Some(kind) };
+                    cx.notify();
+                }))
+            })
+        };
+        let ctx = format_context_pill(self.model.usage.as_ref());
+        let rate = format_rate_limits_pill(self.model.rate_limits.as_ref(), |secs| {
+            use chrono::TimeZone;
+            chrono::Local.timestamp_opt(secs as i64, 0).single().map(|d| d.format("%-I:%M %p").to_string()).unwrap_or_default()
+        });
+        let diff = diff_summary(&self.model.turn_diff);
+        let queued = self.model.queue_count;
+        let stop = self.stop_mode(cx);
+        let show_bg = catalog.bg_tasks && self.connected && self.model.state() == ChatState::Busy;
+
+        div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_1()
+            .child(
+                pill("chat-attach", "+", p.chat_fg, p)
+                    .cursor_pointer()
+                    .hover(|s| s.bg(p.chat_over))
+                    .tooltip(|window, cx| Tooltip::new("Attach images, PDFs or audio (or drop them here)").build(window, cx))
+                    .on_click(cx.listener(|this, _, _, cx| this.pick_files(cx))),
+            )
+            .when(!catalog.models.is_empty() || !self.model.model().is_empty(), |d| d.child(picker_button("chat-model", model_text, PickerKind::Model)))
+            .child(picker_button("chat-effort", effort_text, PickerKind::Effort))
+            .child(picker_button("chat-mode", mode_text, PickerKind::Mode))
+            .when_some(diff, |d, s| {
+                d.child(
+                    pill("chat-diff", s.label(), p.chat_fg2, p)
+                        .cursor_pointer()
+                        .when(self.composer.diff_open, |d| d.bg(p.chat_tint))
+                        .hover(|s| s.bg(p.chat_over))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.composer.diff_open = !this.composer.diff_open;
+                            cx.notify();
+                        })),
+                )
+            })
+            .when(queued > 0, |d| d.child(pill("chat-queued", format!("{queued} queued"), p.chat_amber, p)))
+            .when(show_bg, |d| {
+                d.child(
+                    pill("chat-bg", "Background", p.chat_fg2, p)
+                        .cursor_pointer()
+                        .hover(|s| s.bg(p.chat_over))
+                        .tooltip(|window, cx| Tooltip::new("Send the running foreground command or agent to the background").build(window, cx))
+                        .on_click(cx.listener(|this, _, _, _| {
+                            let message = this.model.task_action("background", "");
+                            this.send(&message);
+                        })),
+                )
+            })
+            .child(div().flex_1())
+            .when_some(ctx, |d, c| {
+                let tip = c.title.clone();
+                d.child(pill("chat-ctx", c.text, tone_color(c.tone, p), p).tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx)))
+            })
+            .when_some(rate, |d, r| {
+                let tip = r.title.clone();
+                d.child(pill("chat-rate", r.text, tone_color(r.tone, p), p).tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx)))
+            })
+            .child(
+                div()
+                    .id("chat-send")
+                    .size(px(30.))
+                    .rounded_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .bg(if stop { p.chat_red } else { p.chat_accent })
+                    .text_color(p.chat_onaccent)
+                    .cursor_pointer()
+                    .hover(|s| s.opacity(0.9))
+                    .child(if stop { "■" } else { "↑" })
+                    .tooltip(move |window, cx| Tooltip::new(if stop { "Stop (Esc)" } else { "Send (Enter)" }).build(window, cx))
+                    .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
+                    .on_click(cx.listener(|this, _, window, cx| this.interrupt_or_send(window, cx))),
+            )
+    }
+
+    fn render_picker(&self, p: &DeckPalette, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let kind = self.composer.picker?;
+        let catalog = &self.model.catalog;
+        let settings = &self.model.settings;
+        let mut rows: Vec<(Option<String>, String, String, bool)> = Vec::new();
+        match kind {
+            PickerKind::Model => {
+                let current = catalog.model_in_force(&settings.model, &self.composer.picked_model).map(|m| m.value.clone()).unwrap_or_default();
+                let mut last_group = String::new();
+                for m in &catalog.models {
+                    let label = model_label(&m.value, &m.name);
+                    let heading = (label.group != last_group && !label.group.is_empty()).then(|| label.group.clone());
+                    last_group = label.group.clone();
+                    rows.push((heading, m.value.clone(), label.label, m.value == current));
+                }
+            }
+            PickerKind::Effort => {
+                let entry = catalog.model_in_force(&settings.model, &self.composer.picked_model);
+                let efforts: Vec<String> = entry.filter(|m| !m.efforts.is_empty()).map(|m| m.efforts.clone()).unwrap_or_else(|| EFFORTS.iter().map(|e| e.to_string()).collect());
+                for e in efforts {
+                    let on = e == settings.effort;
+                    rows.push((None, e.clone(), e, on));
+                }
+            }
+            PickerKind::Mode => {
+                let modes = if catalog.modes.is_empty() { claude_modes() } else { catalog.modes.clone() };
+                for m in modes.into_iter().filter(|m| m.value != "bypassPermissions" || settings.resume == "bypassPermissions" || settings.mode == "bypassPermissions") {
+                    let on = m.value == settings.mode;
+                    rows.push((None, m.value, m.label, on));
+                }
+            }
+        }
+        let mut list = div().id("picker-list").max_h(px(320.)).overflow_y_scroll().flex().flex_col();
+        for (i, (heading, value, label, on)) in rows.into_iter().enumerate() {
+            if let Some(h) = heading {
+                list = list.child(div().px_3().pt_2().pb_1().text_xs().font_weight(FontWeight::MEDIUM).text_color(p.chat_fg3).child(h));
+            }
+            list = list.child(
+                div()
+                    .id(SharedString::from(format!("picker-{i}")))
+                    .flex()
+                    .gap_2()
+                    .px_3()
+                    .py_1()
+                    .text_sm()
+                    .cursor_pointer()
+                    .when(on, |d| d.bg(p.chat_tint))
+                    .hover(|s| s.bg(p.chat_over))
+                    .child(div().w(px(12.)).text_color(p.chat_accent).child(if on { "✓" } else { "" }))
+                    .child(label)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let line = match kind {
+                            PickerKind::Model => {
+                                this.composer.picked_model = value.clone();
+                                Wire::set_model(&value)
+                            }
+                            PickerKind::Effort => Wire::set_effort(&value),
+                            PickerKind::Mode => Wire::set_permission_mode(&value),
+                        };
+                        this.send_line(line);
+                        this.composer.picker = None;
+                        cx.notify();
+                    })),
+            );
+        }
+        Some(
+            self.menu_shell(p)
+                .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                    this.composer.picker = None;
+                    cx.notify();
+                }))
+                .child(list)
+                .into_any_element(),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn caps() -> RouteCaps {
+        RouteCaps { host_revision: 11, fork: true, cd: true, btw: true, reload: true, swarm_board: true, mcp: true, has_attachments: false, has_pdf: false }
+    }
+
+    #[test]
+    fn local_commands_route_before_anything_is_sent() {
+        let c = caps();
+        assert_eq!(route_submit("  ", &c), SubmitRoute::Nothing);
+        assert_eq!(route_submit("/swarm board", &c), SubmitRoute::SwarmBoard(SwarmBoardAsk::Channel(String::new())));
+        assert_eq!(route_submit("/swarm board --channel ops", &c), SubmitRoute::SwarmBoard(SwarmBoardAsk::Channel("ops".into())));
+        assert_eq!(route_submit("/mcp", &c), SubmitRoute::Mcp(McpAsk::Open));
+        assert_eq!(route_submit("/mcp disable gh", &c), SubmitRoute::Mcp(McpAsk::Toggle { name: "gh".into(), disabled: true }));
+        assert_eq!(route_submit("/btw what is this?", &c), SubmitRoute::Btw("what is this?".into()));
+        assert_eq!(route_submit("/btw", &c), SubmitRoute::Btw(String::new()));
+        assert_eq!(route_submit("/resume", &c), SubmitRoute::OpenResume);
+        assert_eq!(route_submit("/fork", &c), SubmitRoute::Fork);
+        assert_eq!(route_submit("/cd C:\\src", &c), SubmitRoute::Cd("C:\\src".into()));
+        assert_eq!(route_submit("/cdrom", &c), SubmitRoute::Send);
+        assert_eq!(route_submit("/rename Bees", &c), SubmitRoute::Rename("Bees".into()));
+        assert_eq!(route_submit("/skills reload", &c), SubmitRoute::Skills(SkillsAsk::Reload));
+        assert_eq!(route_submit("/compact", &c), SubmitRoute::Send);
+        assert_eq!(route_submit("/review", &c), SubmitRoute::Send);
+        assert_eq!(route_submit("/swarm plan the work", &c), SubmitRoute::Send);
+    }
+
+    #[test]
+    fn commands_the_host_or_agent_cannot_answer_go_to_the_agent_as_words() {
+        let none = RouteCaps { host_revision: 3, ..Default::default() };
+        assert_eq!(route_submit("/swarm board", &none), SubmitRoute::Send);
+        assert_eq!(route_submit("/mcp", &none), SubmitRoute::Send);
+        assert_eq!(route_submit("/btw hi", &none), SubmitRoute::Send);
+        assert_eq!(route_submit("/resume", &none), SubmitRoute::Send);
+        assert_eq!(route_submit("/rename x", &RouteCaps { host_revision: 4, ..Default::default() }), SubmitRoute::Send);
+    }
+
+    #[test]
+    fn anything_attached_sends_the_message_as_it_stands() {
+        let c = RouteCaps { has_attachments: true, ..caps() };
+        assert_eq!(route_submit("/mcp", &c), SubmitRoute::Send);
+        assert_eq!(route_submit("/swarm board", &c), SubmitRoute::Send);
+        assert_eq!(route_submit("", &c), SubmitRoute::Send);
+        let old = RouteCaps { host_revision: 7, has_attachments: true, has_pdf: true, ..Default::default() };
+        assert_eq!(route_submit("read this", &old), SubmitRoute::PdfNeedsRestart);
+    }
+
+    #[test]
+    fn pdfs_and_audio_are_held_to_twenty_megabytes_and_to_what_the_host_takes() {
+        let mb = 1024 * 1024;
+        assert!(validate_attachment(AttachKind::Pdf, 20 * mb, 11, false).is_ok());
+        assert_eq!(validate_attachment(AttachKind::Pdf, 20 * mb + 1, 11, false), Err("PDF is too large (max 20 MB)".into()));
+        assert_eq!(validate_attachment(AttachKind::Pdf, 0, 11, false), Err("This PDF file is empty".into()));
+        assert!(validate_attachment(AttachKind::Pdf, 5 * mb, 7, false).unwrap_err().starts_with("Restart this session"));
+        assert!(validate_attachment(AttachKind::Pdf, 5 * mb, 0, false).is_ok());
+        assert!(validate_attachment(AttachKind::Audio, 5 * mb, 11, true).is_ok());
+        assert_eq!(validate_attachment(AttachKind::Audio, 21 * mb, 11, true), Err("Audio is too large (max 20 MB)".into()));
+        assert!(validate_attachment(AttachKind::Audio, 5 * mb, 11, false).is_err());
+        assert!(validate_attachment(AttachKind::Image, 50 * mb, 1, false).is_ok());
+        assert_eq!(AttachKind::for_path(Path::new("a/B.PDF")), Some(AttachKind::Pdf));
+        assert_eq!(AttachKind::for_path(Path::new("x.m4a")), Some(AttachKind::Audio));
+        assert_eq!(AttachKind::for_path(Path::new("x.jpeg")), Some(AttachKind::Image));
+        assert_eq!(AttachKind::for_path(Path::new("x.exe")), None);
+    }
+
+    #[test]
+    fn mcp_subcommands_become_live_socket_frames() {
+        assert_eq!(mcp_payload(&McpAsk::Open), None);
+        assert_eq!(mcp_payload(&McpAsk::List), json!({ "action": "status" }).as_object().cloned());
+        assert_eq!(
+            mcp_payload(&McpAsk::Toggle { name: "gh".into(), disabled: false }),
+            json!({ "action": "toggle", "name": "gh", "disabled": false }).as_object().cloned()
+        );
+    }
+}
