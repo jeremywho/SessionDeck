@@ -1,14 +1,17 @@
 //! The deck's live panes: one chat or terminal view per host, each fed by its own attach socket, and the swarm
-//! board and MCP manager overlays drawn over them.
+//! board and MCP manager overlays drawn over the chat they belong to.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::time::Duration;
 
 use gpui_kit::prelude::*;
-use gpui_kit::{AnyElement, App, Context, Entity, Subscription, Task, WeakEntity, Window, div};
+use gpui_kit::{AnyElement, App, Context, Entity, FocusHandle, SharedString, Subscription, Task, WeakEntity, Window, div};
+use sd_chat_core::model::{ChatState, Tone};
+use sd_chat_core::slash::McpAsk;
 use sd_chat_core::wire::ClientMessage;
 use sd_client::{ClientError, HostEvent, HostSender, HostStreamEvent};
-use sd_protocol::{McpMutateRequest, Settings};
+use sd_protocol::{McpMutateRequest, McpSnapshot, Settings};
 use sd_terminal::{PasteContent, TerminalCallbacks, TerminalLook, TerminalScheme, TerminalView};
 use serde_json::{Map, Value};
 
@@ -17,12 +20,16 @@ use crate::platform::ListNavKey;
 use crate::state::{ActiveOverlay, AppActionSink, AppCommand, AppState, TabItem};
 use crate::views::chat::{ChatCallbacks, ChatView};
 use crate::views::deck::PaneRenderer;
-use crate::views::mcp_panel::{McpPanelView, live_status_request};
+use crate::views::mcp_panel::{McpPanelView, PanelData, live_status_request, mutate_request_of, mutation_note, summary_note};
 use crate::views::swarm_board::SwarmBoardView;
 
 /// The agent name a chat host's catalog gives an Antigravity session, whose MCP manager is read from disk.
 const AGY_AGENT: &str = "Antigravity";
 const AGY_PROVIDER: &str = "Agy";
+/// How long a live MCP request may go unanswered before the manager stops waiting (`sendLiveMcp`).
+pub const MCP_ANSWER_WAIT: Duration = Duration::from_secs(15);
+/// The prefix of the manager's own live MCP requests; the composer's `/mcp` subcommands use the model's ids.
+const PANEL_REQUEST: &str = "sd-mcp-";
 
 #[derive(Clone)]
 pub enum LivePane {
@@ -39,32 +46,53 @@ impl LivePane {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Which page a chat shows over its conversation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PaneOverlay {
-    Swarm { host_id: String },
-    Mcp { host_id: String },
+    Swarm,
+    Mcp,
 }
 
-impl PaneOverlay {
-    pub fn host_id(&self) -> &str {
-        match self {
-            PaneOverlay::Swarm { host_id } | PaneOverlay::Mcp { host_id } => host_id,
+/// A chat's pages over its conversation. Each chat has its own, so a board open in one column leaves every other
+/// column, and every tab strip, as it was; the page is kept while the tab is behind another and is there again when
+/// the tab comes back to the front.
+#[derive(Default)]
+struct HostOverlay {
+    open: Option<PaneOverlay>,
+    swarm: Option<Entity<SwarmBoardView>>,
+    mcp: Option<Entity<McpPanelView>>,
+}
+
+impl HostOverlay {
+    fn element(&self) -> Option<AnyElement> {
+        match self.open? {
+            PaneOverlay::Swarm => self.swarm.clone().map(IntoElement::into_any_element),
+            PaneOverlay::Mcp => self.mcp.clone().map(IntoElement::into_any_element),
+        }
+    }
+
+    fn focus_handle(&self, cx: &App) -> Option<FocusHandle> {
+        match self.open? {
+            PaneOverlay::Swarm => self.swarm.as_ref().map(|v| v.read(cx).focus_handle().clone()),
+            PaneOverlay::Mcp => self.mcp.as_ref().map(|v| v.read(cx).focus_handle().clone()),
         }
     }
 }
 
-/// What panes and overlays ask of the host from callbacks that have no context of their own.
+/// What panes and overlays ask of the host from callbacks that have no context of their own. Each names the chat
+/// it came from: several can have a page open at once.
 #[derive(Debug)]
 enum PaneMsg {
     OpenSwarm { host_id: String, channel: Option<String> },
     OpenMcp { host_id: String },
-    CloseOverlay,
+    CloseOverlay { host_id: String },
     McpFrame { host_id: String, frame: Value },
-    PollBoard { etag: Option<String> },
-    PollMember { conversation: String, etag: Option<String> },
-    McpRefresh,
-    McpMutate(McpMutateRequest),
-    McpLive(Value),
+    PollBoard { host_id: String, etag: Option<String> },
+    PollMember { host_id: String, conversation: String, etag: Option<String> },
+    McpRefresh { host_id: String },
+    McpMutate { host_id: String, request: McpMutateRequest },
+    McpLive { host_id: String, payload: Value },
+    AgyMcp { host_id: String, ask: McpAsk },
 }
 
 struct PaneSlot {
@@ -74,6 +102,8 @@ struct PaneSlot {
     /// `None` for a chat mounted after its host had ended: nothing was attached.
     sender: Option<HostSender>,
     _pump: Task<()>,
+    /// A chat's turn, watched so its MCP manager knows when a reconnect would cut a turn off.
+    _turn: Option<Subscription>,
 }
 
 impl PaneSlot {
@@ -165,14 +195,18 @@ pub struct PaneHost {
     look: TerminalLook,
     /// The settings' terminal font as last handed to chats' code blocks.
     chat_font_seen: Option<String>,
-    overlay: Option<PaneOverlay>,
-    swarm: Entity<SwarmBoardView>,
-    mcp: Entity<McpPanelView>,
+    overlays: HashMap<String, HostOverlay>,
     msgs: async_channel::Sender<PaneMsg>,
     next_request: u64,
+    /// The manager's live MCP requests still unanswered, with the chat each went to.
+    mcp_pending: HashMap<String, String>,
     /// The front tab and focus request last acted on, so a pane is focused once per request, not on every change.
     focus_seen: u64,
     pending_focus: Option<String>,
+    /// The tabs in front, and whether the window could be seen, as last seen: a page over a chat that comes back
+    /// into view is brought up to date (`chat.js` `focus()` and its `visibilitychange` handlers).
+    shown_seen: HashSet<String>,
+    visible_seen: bool,
     _pump: Task<()>,
     _subscriptions: Vec<Subscription>,
 }
@@ -180,39 +214,6 @@ pub struct PaneHost {
 impl PaneHost {
     pub fn new(state: Entity<AppState>, sink: AppActionSink, bridge: LiveBridgeHandle, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let (msgs, inbox) = async_channel::unbounded::<PaneMsg>();
-        let swarm = cx.new(|cx| SwarmBoardView::new(state.clone(), sink.clone(), window, cx));
-        let mcp = cx.new(|cx| McpPanelView::new(state.clone(), sink.clone(), window, cx));
-        swarm.update(cx, |view, _| {
-            let (close, board, member) = (msgs.clone(), msgs.clone(), msgs.clone());
-            view.set_callbacks(
-                Arc::new(move || {
-                    let _ = close.try_send(PaneMsg::CloseOverlay);
-                }),
-                Arc::new(move |etag| {
-                    let _ = board.try_send(PaneMsg::PollBoard { etag });
-                }),
-                Arc::new(move |conversation, etag| {
-                    let _ = member.try_send(PaneMsg::PollMember { conversation, etag });
-                }),
-            );
-        });
-        mcp.update(cx, |view, _| {
-            let (close, refresh, mutate, live) = (msgs.clone(), msgs.clone(), msgs.clone(), msgs.clone());
-            view.set_callbacks(
-                Arc::new(move || {
-                    let _ = close.try_send(PaneMsg::CloseOverlay);
-                }),
-                Arc::new(move || {
-                    let _ = refresh.try_send(PaneMsg::McpRefresh);
-                }),
-                Arc::new(move |request| {
-                    let _ = mutate.try_send(PaneMsg::McpMutate(request));
-                }),
-                Arc::new(move |payload| {
-                    let _ = live.try_send(PaneMsg::McpLive(payload));
-                }),
-            );
-        });
         let pump = cx.spawn_in(window, async move |this: WeakEntity<Self>, cx| {
             while let Ok(msg) = inbox.recv().await {
                 if this.update_in(cx, |this, window, cx| this.take(msg, window, cx)).is_err() {
@@ -223,10 +224,18 @@ impl PaneHost {
         let look = terminal_look(&state.read(cx).settings);
         let chat_font = state.read(cx).settings.terminal_font.clone();
         crate::theme::set_chat_mono(&chat_font, cx);
-        let subscriptions = vec![cx.observe_in(&state, window, |this, _, window, cx| {
-            this.reconcile(cx);
-            this.follow_focus(window, cx);
-        })];
+        let subscriptions = vec![
+            cx.observe_in(&state, window, |this, _, window, cx| {
+                this.reconcile(cx);
+                this.follow_focus(window, cx);
+                this.follow_shown(cx);
+            }),
+            cx.observe_window_activation(window, |this, window, cx| {
+                if window.is_window_active() {
+                    this.refresh_overlays(this.shown_hosts(cx), cx);
+                }
+            }),
+        ];
         Self {
             state,
             sink,
@@ -234,15 +243,158 @@ impl PaneHost {
             panes: HashMap::new(),
             look,
             chat_font_seen: Some(chat_font),
-            overlay: None,
-            swarm,
-            mcp,
+            overlays: HashMap::new(),
             msgs,
             next_request: 0,
+            mcp_pending: HashMap::new(),
             focus_seen: 0,
             pending_focus: None,
+            shown_seen: HashSet::new(),
+            visible_seen: false,
             _pump: pump,
             _subscriptions: subscriptions,
+        }
+    }
+
+    /// The page open over a chat, if any.
+    pub fn overlay_of(&self, host_id: &str) -> Option<PaneOverlay> {
+        self.overlays.get(host_id).and_then(|o| o.open)
+    }
+
+    pub fn swarm_view(&self, host_id: &str) -> Option<Entity<SwarmBoardView>> {
+        self.overlays.get(host_id).and_then(|o| o.swarm.clone())
+    }
+
+    pub fn mcp_view(&self, host_id: &str) -> Option<Entity<McpPanelView>> {
+        self.overlays.get(host_id).and_then(|o| o.mcp.clone())
+    }
+
+    fn active_has_overlay(&self, cx: &App) -> bool {
+        self.state.read(cx).active_host_id().is_some_and(|id| self.overlay_of(id).is_some())
+    }
+
+    fn shown_hosts(&self, cx: &App) -> Vec<String> {
+        self.state.read(cx).shown_hosts().into_iter().map(str::to_string).collect()
+    }
+
+    /// The chat's swarm board, made the first time it is asked for, its callbacks naming the chat.
+    fn swarm_for(&mut self, host_id: &str, window: &mut Window, cx: &mut Context<Self>) -> Entity<SwarmBoardView> {
+        if let Some(view) = self.swarm_view(host_id) {
+            return view;
+        }
+        let (state, sink) = (self.state.clone(), self.sink.clone());
+        let (close, board, member) = (self.msgs.clone(), self.msgs.clone(), self.msgs.clone());
+        let (h1, h2, h3) = (host_id.to_string(), host_id.to_string(), host_id.to_string());
+        let view = cx.new(|cx| {
+            let mut view = SwarmBoardView::new(state, sink, window, cx);
+            view.set_callbacks(
+                Arc::new(move || {
+                    let _ = close.try_send(PaneMsg::CloseOverlay { host_id: h1.clone() });
+                }),
+                Arc::new(move |etag| {
+                    let _ = board.try_send(PaneMsg::PollBoard { host_id: h2.clone(), etag });
+                }),
+                Arc::new(move |conversation, etag| {
+                    let _ = member.try_send(PaneMsg::PollMember { host_id: h3.clone(), conversation, etag });
+                }),
+            );
+            view
+        });
+        self.overlays.entry(host_id.to_string()).or_default().swarm = Some(view.clone());
+        view
+    }
+
+    /// The chat's MCP manager, made the first time it is asked for, its callbacks naming the chat.
+    fn mcp_for(&mut self, host_id: &str, window: &mut Window, cx: &mut Context<Self>) -> Entity<McpPanelView> {
+        if let Some(view) = self.mcp_view(host_id) {
+            return view;
+        }
+        let (state, sink) = (self.state.clone(), self.sink.clone());
+        let (close, refresh, mutate, live) = (self.msgs.clone(), self.msgs.clone(), self.msgs.clone(), self.msgs.clone());
+        let (h1, h2, h3, h4) = (host_id.to_string(), host_id.to_string(), host_id.to_string(), host_id.to_string());
+        let view = cx.new(|cx| {
+            let mut view = McpPanelView::new(state, sink, window, cx);
+            view.set_callbacks(
+                Arc::new(move || {
+                    let _ = close.try_send(PaneMsg::CloseOverlay { host_id: h1.clone() });
+                }),
+                Arc::new(move || {
+                    let _ = refresh.try_send(PaneMsg::McpRefresh { host_id: h2.clone() });
+                }),
+                Arc::new(move |request| {
+                    let _ = mutate.try_send(PaneMsg::McpMutate { host_id: h3.clone(), request });
+                }),
+                Arc::new(move |payload| {
+                    let _ = live.try_send(PaneMsg::McpLive { host_id: h4.clone(), payload });
+                }),
+            );
+            view
+        });
+        let turn = self.turn_active(host_id, cx);
+        view.update(cx, |v, cx| v.set_turn_active(turn, cx));
+        self.overlays.entry(host_id.to_string()).or_default().mcp = Some(view.clone());
+        view
+    }
+
+    fn turn_active(&self, host_id: &str, cx: &App) -> bool {
+        match self.pane(host_id) {
+            Some(LivePane::Chat(chat)) => matches!(chat.read(cx).model().state(), ChatState::Busy | ChatState::Waiting),
+            _ => false,
+        }
+    }
+
+    /// A chat's pane with the page open over it, if one is.
+    fn with_overlay(&self, host_id: &str, pane: AnyElement) -> AnyElement {
+        match self.overlays.get(host_id).and_then(HostOverlay::element) {
+            Some(page) => {
+                let id = format!("sd-pane-overlay-{host_id}");
+                let selector = id.clone();
+                div()
+                    .relative()
+                    .size_full()
+                    .child(pane)
+                    .child(div().id(SharedString::from(id)).debug_selector(move || selector).absolute().inset_0().occlude().child(page))
+                    .into_any_element()
+            }
+            None => pane,
+        }
+    }
+
+    /// Brings each page open over these chats up to date: the board polls, the manager asks again.
+    fn refresh_overlays(&mut self, hosts: Vec<String>, cx: &mut Context<Self>) {
+        for host_id in hosts {
+            let Some(overlay) = self.overlays.get(&host_id) else { continue };
+            match overlay.open {
+                Some(PaneOverlay::Swarm) => {
+                    if let Some(view) = overlay.swarm.clone() {
+                        view.update(cx, |v, cx| v.poll_now(cx));
+                    }
+                }
+                Some(PaneOverlay::Mcp) => {
+                    if let Some(view) = overlay.mcp.clone() {
+                        view.update(cx, |v, cx| v.refresh_quietly(cx));
+                    }
+                }
+                None => {}
+            }
+        }
+    }
+
+    /// A chat with a page open that comes back to the front, or a window that can be seen again, refreshes it.
+    fn follow_shown(&mut self, cx: &mut Context<Self>) {
+        let visible = self.state.read(cx).window_visible;
+        let shown: HashSet<String> = self.shown_hosts(cx).into_iter().collect();
+        let back: Vec<String> = if visible && !self.visible_seen {
+            shown.iter().cloned().collect()
+        } else if visible {
+            shown.difference(&self.shown_seen).cloned().collect()
+        } else {
+            Vec::new()
+        };
+        self.visible_seen = visible;
+        self.shown_seen = shown;
+        if !back.is_empty() {
+            self.refresh_overlays(back, cx);
         }
     }
 
@@ -254,16 +406,18 @@ impl PaneHost {
         })
     }
 
-    pub fn overlay(&self) -> Option<&PaneOverlay> {
-        self.overlay.as_ref()
-    }
-
     pub fn pane(&self, host_id: &str) -> Option<&LivePane> {
         self.panes.get(host_id).map(|s| &s.pane)
     }
 
-    /// The live pane for a tab, attaching to its host the first time. `None` for a host that cannot be reached.
+    /// The live pane for a tab, attaching to its host the first time, with the page open over it if one is. `None`
+    /// for a host that cannot be reached.
     fn pane_for(&mut self, tab: &TabItem, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let pane = self.bare_pane_for(tab, window, cx)?;
+        Some(self.with_overlay(&tab.host_id, pane))
+    }
+
+    fn bare_pane_for(&mut self, tab: &TabItem, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         if let Some(slot) = self.panes.get(&tab.host_id)
             && slot.port == tab.port
             && slot.token == tab.token
@@ -298,7 +452,7 @@ impl PaneHost {
         }
         self.focus_seen = state.focus_request;
         self.pending_focus = None;
-        if state.overlay != ActiveOverlay::None || self.overlay.is_some() {
+        if state.overlay != ActiveOverlay::None {
             return;
         }
         if let Some(host_id) = state.active_host_id().map(str::to_string) {
@@ -307,7 +461,13 @@ impl PaneHost {
         }
     }
 
+    /// The front tab takes the keyboard: its page when one is open over it (so Esc reaches the page), else the pane.
     fn focus_pending(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(handle) = self.pending_focus.as_deref().and_then(|id| self.overlays.get(id)).and_then(|o| o.focus_handle(cx)) {
+            self.pending_focus = None;
+            window.focus(&handle, cx);
+            return;
+        }
         let Some(pane) = self.pending_focus.as_deref().and_then(|id| self.pane(id)).cloned() else { return };
         self.pending_focus = None;
         match pane {
@@ -324,12 +484,21 @@ impl PaneHost {
     }
 
     /// Gives the front pane the keyboard when nothing that takes typing has it, so the deck brought forward shows a
-    /// caret. `true` when it moved the keyboard. A page over the deck, a terminal or any text box keeps it.
+    /// caret. `true` when it moved the keyboard. A page over the deck or over the front chat, a terminal or any text
+    /// box keeps it; a page over a chat behind another tab does not.
     pub fn ensure_active_pane_focused(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let state = self.state.read(cx);
-        if state.overlay != ActiveOverlay::None || self.overlay.is_some() {
+        if self.state.read(cx).overlay != ActiveOverlay::None {
             return false;
         }
+        let page = self.state.read(cx).active_host_id().and_then(|id| self.overlays.get(id)).and_then(|o| o.focus_handle(cx));
+        if let Some(page) = page {
+            if page.contains_focused(window, cx) || self.is_terminal_focused(window, cx) || crate::app::has_input_context(&window.context_stack()) {
+                return false;
+            }
+            window.focus(&page, cx);
+            return true;
+        }
+        let state = self.state.read(cx);
         if self.is_terminal_focused(window, cx) || crate::app::has_input_context(&window.context_stack()) {
             return false;
         }
@@ -360,8 +529,11 @@ impl PaneHost {
 
     /// A Ctrl+V that no text box or terminal took goes to the front pane. `false` when there is none to take it.
     pub fn paste_into_active_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.active_has_overlay(cx) {
+            return false;
+        }
         let state = self.state.read(cx);
-        if state.overlay != ActiveOverlay::None || self.overlay.is_some() {
+        if state.overlay != ActiveOverlay::None {
             return false;
         }
         match state.active_host_id().and_then(|id| self.pane(id)).cloned() {
@@ -372,10 +544,16 @@ impl PaneHost {
     }
 
     fn chat_callbacks(&self, host_id: &str, sender: Option<HostSender>) -> ChatCallbacks {
-        let (swarm, mcp, frames) = (self.msgs.clone(), self.msgs.clone(), self.msgs.clone());
+        let (swarm, mcp, frames, agy) = (self.msgs.clone(), self.msgs.clone(), self.msgs.clone(), self.msgs.clone());
         let (titles, exits) = (self.sink.clone(), self.sink.clone());
-        let (swarm_host, mcp_host, frame_host, title_host, exit_host) =
-            (host_id.to_string(), host_id.to_string(), host_id.to_string(), host_id.to_string(), host_id.to_string());
+        let (swarm_host, mcp_host, frame_host, title_host, exit_host, agy_host) = (
+            host_id.to_string(),
+            host_id.to_string(),
+            host_id.to_string(),
+            host_id.to_string(),
+            host_id.to_string(),
+            host_id.to_string(),
+        );
         ChatCallbacks {
             send_host_json: Arc::new(move |json| {
                 if let Some(out) = &sender {
@@ -387,6 +565,9 @@ impl PaneHost {
             }),
             open_mcp_panel: Arc::new(move || {
                 let _ = mcp.try_send(PaneMsg::OpenMcp { host_id: mcp_host.clone() });
+            }),
+            run_agy_mcp: Arc::new(move |ask| {
+                let _ = agy.try_send(PaneMsg::AgyMcp { host_id: agy_host.clone(), ask });
             }),
             mcp_frame: Arc::new(move |frame| {
                 let _ = frames.try_send(PaneMsg::McpFrame { host_id: frame_host.clone(), frame });
@@ -405,7 +586,17 @@ impl PaneHost {
             chat.show_ended(&tab.session_id, &tab.title, cx);
             chat
         });
-        PaneSlot { port: tab.port, token: tab.token.clone(), pane: LivePane::Chat(chat), sender: None, _pump: Task::ready(()) }
+        PaneSlot { port: tab.port, token: tab.token.clone(), pane: LivePane::Chat(chat), sender: None, _pump: Task::ready(()), _turn: None }
+    }
+
+    /// Tells the chat's MCP manager, when it has one, whether a turn is running.
+    fn watch_turn(&mut self, host_id: String, chat: &Entity<ChatView>, cx: &mut Context<Self>) -> Subscription {
+        cx.observe(chat, move |this, chat, cx| {
+            let active = matches!(chat.read(cx).model().state(), ChatState::Busy | ChatState::Waiting);
+            if let Some(view) = this.mcp_view(&host_id) {
+                view.update(cx, |v, cx| v.set_turn_active(active, cx));
+            }
+        })
     }
 
     fn chat_pane(&mut self, tab: &TabItem, window: &mut Window, cx: &mut Context<Self>) -> PaneSlot {
@@ -414,7 +605,8 @@ impl PaneHost {
         let sender = self.bridge.attach(&host_id, tab.port, &tab.token, events);
         let callbacks = self.chat_callbacks(&host_id, Some(sender.clone()));
         let (state, sink) = (self.state.clone(), self.sink.clone());
-        let chat = cx.new(|cx| ChatView::for_host(host_id, state, sink, callbacks, window, cx));
+        let chat = cx.new(|cx| ChatView::for_host(host_id.clone(), state, sink, callbacks, window, cx));
+        let turn = self.watch_turn(host_id, &chat, cx);
         let weak = chat.downgrade();
         let pump = cx.spawn_in(window, async move |_, cx| {
             while let Ok(HostEvent { event, .. }) = rx.recv().await {
@@ -429,7 +621,7 @@ impl PaneHost {
                 }
             }
         });
-        PaneSlot { port: tab.port, token: tab.token.clone(), pane: LivePane::Chat(chat), sender: Some(sender), _pump: pump }
+        PaneSlot { port: tab.port, token: tab.token.clone(), pane: LivePane::Chat(chat), sender: Some(sender), _pump: pump, _turn: Some(turn) }
     }
 
     fn terminal_pane(&mut self, tab: &TabItem, window: &mut Window, cx: &mut Context<Self>) -> PaneSlot {
@@ -491,7 +683,7 @@ impl PaneHost {
                 }
             }
         });
-        PaneSlot { port: tab.port, token: tab.token.clone(), pane: LivePane::Terminal(term), sender: Some(sender), _pump: pump }
+        PaneSlot { port: tab.port, token: tab.token.clone(), pane: LivePane::Terminal(term), sender: Some(sender), _pump: pump, _turn: None }
     }
 
     fn drop_pane(&mut self, host_id: &str) {
@@ -511,8 +703,10 @@ impl PaneHost {
         for id in stale {
             self.drop_pane(&id);
         }
-        if self.overlay.as_ref().is_some_and(|o| !wanted.contains_key(o.host_id())) {
-            self.overlay = None;
+        let before = self.overlays.len();
+        self.overlays.retain(|id, _| wanted.contains_key(id));
+        self.mcp_pending.retain(|_, host| wanted.contains_key(host));
+        if self.overlays.len() != before {
             cx.notify();
         }
         if self.chat_font_seen.as_deref() != Some(chat_font.as_str()) {
@@ -537,40 +731,20 @@ impl PaneHost {
 
     fn take(&mut self, msg: PaneMsg, window: &mut Window, cx: &mut Context<Self>) {
         match msg {
-            PaneMsg::OpenSwarm { host_id, channel } => {
-                self.overlay = Some(PaneOverlay::Swarm { host_id: host_id.clone() });
-                self.swarm.update(cx, |view, cx| view.set_host(host_id, channel, cx));
-                cx.notify();
-            }
-            PaneMsg::OpenMcp { host_id } => {
-                self.overlay = Some(PaneOverlay::Mcp { host_id: host_id.clone() });
-                self.mcp.update(cx, |view, cx| view.set_host(host_id.clone(), cx));
-                self.mcp_refresh(host_id, cx);
-                cx.notify();
-            }
-            PaneMsg::CloseOverlay => {
-                if let Some(overlay) = self.overlay.take() {
-                    if let Some(LivePane::Chat(chat)) = self.pane(overlay.host_id()).cloned() {
-                        chat.update(cx, |chat, cx| chat.focus_composer(window, cx));
-                    }
-                    cx.notify();
+            PaneMsg::OpenSwarm { host_id, channel } => self.open_swarm(host_id, channel, window, cx),
+            PaneMsg::OpenMcp { host_id } => self.open_mcp(host_id, window, cx),
+            PaneMsg::CloseOverlay { host_id } => self.close_overlay(&host_id, window, cx),
+            PaneMsg::McpFrame { host_id, frame } => self.take_mcp_frame(&host_id, frame, cx),
+            PaneMsg::PollBoard { host_id, etag } => {
+                if self.overlay_of(&host_id) != Some(PaneOverlay::Swarm) {
+                    return;
                 }
-            }
-            PaneMsg::McpFrame { host_id, frame } => {
-                if self.mcp_host().is_some_and(|h| h == host_id) {
-                    self.mcp.update(cx, |view, cx| view.apply_live_mcp_json(frame, cx));
-                }
-            }
-            PaneMsg::PollBoard { etag } => {
-                let Some(host_id) = self.swarm_host() else { return };
                 let reply = self.bridge.swarm_board(host_id, etag);
                 cx.spawn(async move |this: WeakEntity<Self>, cx| {
                     let Tagged { host_id, result } = reply.await;
                     let _ = this.update(cx, |this, cx| {
-                        if this.swarm_host().as_deref() != Some(host_id.as_str()) {
-                            return;
-                        }
-                        this.swarm.update(cx, |view, cx| match result {
+                        let Some(view) = this.swarm_view(&host_id) else { return };
+                        view.update(cx, |view, cx| match result {
                             Ok(snapshot) => view.apply_board(snapshot, cx),
                             Err(_) => view.apply_poll_error(cx),
                         });
@@ -578,16 +752,16 @@ impl PaneHost {
                 })
                 .detach();
             }
-            PaneMsg::PollMember { conversation, etag } => {
-                let Some(host_id) = self.swarm_host() else { return };
+            PaneMsg::PollMember { host_id, conversation, etag } => {
+                if self.overlay_of(&host_id) != Some(PaneOverlay::Swarm) {
+                    return;
+                }
                 let reply = self.bridge.swarm_member(host_id, conversation.clone(), etag);
                 cx.spawn(async move |this: WeakEntity<Self>, cx| {
                     let Tagged { host_id, result } = reply.await;
                     let _ = this.update(cx, |this, cx| {
-                        if this.swarm_host().as_deref() != Some(host_id.as_str()) {
-                            return;
-                        }
-                        this.swarm.update(cx, |view, cx| match result {
+                        let Some(view) = this.swarm_view(&host_id) else { return };
+                        view.update(cx, |view, cx| match result {
                             Ok(transcript) => view.apply_member(conversation, transcript, cx),
                             Err(e) if e.status() == Some(404) => view.apply_member_missing(conversation, cx),
                             Err(_) => view.apply_poll_error(cx),
@@ -596,66 +770,157 @@ impl PaneHost {
                 })
                 .detach();
             }
-            PaneMsg::McpRefresh => {
-                if let Some(host_id) = self.mcp_host() {
-                    self.mcp_refresh(host_id, cx);
-                }
-            }
-            PaneMsg::McpMutate(request) => {
-                let Some(host_id) = self.mcp_host() else { return };
+            PaneMsg::McpRefresh { host_id } => self.mcp_refresh(host_id, cx),
+            PaneMsg::McpMutate { host_id, request } => {
                 let reply = self.bridge.mcp_mutate(host_id, request, true);
                 self.await_mcp(reply, cx);
             }
-            PaneMsg::McpLive(payload) => {
-                if let Some(host_id) = self.mcp_host() {
-                    self.send_mcp_live(&host_id, payload, cx);
+            PaneMsg::McpLive { host_id, payload } => self.send_mcp_live(&host_id, payload, cx),
+            PaneMsg::AgyMcp { host_id, ask } => self.run_agy_mcp(host_id, ask, cx),
+        }
+    }
+
+    fn open_swarm(&mut self, host_id: String, channel: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+        let view = self.swarm_for(&host_id, window, cx);
+        self.overlays.entry(host_id.clone()).or_default().open = Some(PaneOverlay::Swarm);
+        view.update(cx, |view, cx| view.set_host(host_id, channel, cx));
+        cx.notify();
+    }
+
+    fn open_mcp(&mut self, host_id: String, window: &mut Window, cx: &mut Context<Self>) {
+        let view = self.mcp_for(&host_id, window, cx);
+        self.overlays.entry(host_id.clone()).or_default().open = Some(PaneOverlay::Mcp);
+        let (live, agent) = (!self.is_agy(&host_id, cx), self.agent_of(&host_id, cx));
+        view.update(cx, |view, cx| view.set_host(host_id.clone(), live, agent, cx));
+        self.mcp_refresh(host_id, cx);
+        cx.notify();
+    }
+
+    /// Closes the page over a chat; the chat takes the keyboard back if it is the tab in front.
+    fn close_overlay(&mut self, host_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(overlay) = self.overlays.get_mut(host_id).filter(|o| o.open.is_some()) else { return };
+        overlay.open = None;
+        if self.state.read(cx).active_host_id() == Some(host_id) {
+            self.pending_focus = Some(host_id.to_string());
+            cx.defer_in(window, |this, window, cx| this.focus_pending(window, cx));
+        }
+        cx.notify();
+    }
+
+    /// A host's `mcp` frame: the answer to one of the manager's requests, or to a `/mcp` subcommand typed in the
+    /// chat, whose servers the manager shows too. A manager request that already timed out is not taken late.
+    fn take_mcp_frame(&mut self, host_id: &str, frame: Value, cx: &mut Context<Self>) {
+        let request = frame.get("request").and_then(Value::as_str).unwrap_or_default().to_string();
+        let asked = self.mcp_pending.remove(&request).is_some();
+        let Some(view) = self.mcp_view(host_id) else { return };
+        if asked {
+            view.update(cx, |view, cx| view.apply_live_mcp_json(frame, cx));
+        } else if !request.starts_with(PANEL_REQUEST) {
+            view.update(cx, |view, cx| view.apply_live_servers(&frame, cx));
+        }
+    }
+
+    fn agent_of(&self, host_id: &str, cx: &App) -> String {
+        if self.is_agy(host_id, cx) {
+            return AGY_AGENT.to_string();
+        }
+        match self.pane(host_id) {
+            Some(LivePane::Chat(chat)) => chat.read(cx).model().catalog.agent.clone(),
+            _ => String::new(),
+        }
+    }
+
+    fn chat_note(&self, host_id: &str, tone: Tone, text: String, cx: &mut Context<Self>) {
+        if let Some(LivePane::Chat(chat)) = self.pane(host_id).cloned() {
+            chat.update(cx, |chat, cx| chat.post_note(tone, text, cx));
+        }
+    }
+
+    /// An Antigravity `/mcp` subcommand (`runMcpCommand`): read or change its config through the daemon and say in
+    /// the chat what came of it. The manager, when the chat has one, shows the change too.
+    fn run_agy_mcp(&mut self, host_id: String, ask: McpAsk, cx: &mut Context<Self>) {
+        let Some(request) = mutate_request_of(&ask) else {
+            if ask != McpAsk::List {
+                return;
+            }
+            let reply = self.bridge.mcp_snapshot(host_id, true);
+            cx.spawn(async move |this: WeakEntity<Self>, cx| {
+                let Tagged { host_id, result } = reply.await;
+                let _ = this.update(cx, |this, cx| this.agy_listed(&host_id, result, cx));
+            })
+            .detach();
+            return;
+        };
+        let done = mutation_note(&ask).unwrap_or_default();
+        let reply = self.bridge.mcp_mutate(host_id, request, true);
+        cx.spawn(async move |this: WeakEntity<Self>, cx| {
+            let Tagged { host_id, result } = reply.await;
+            let _ = this.update(cx, |this, cx| this.agy_changed(&host_id, done, result, cx));
+        })
+        .detach();
+    }
+
+    /// A typed `/mcp list`'s answer: a note naming each server. The manager, if open and not mid-change, shows them.
+    fn agy_listed(&mut self, host_id: &str, result: Result<McpSnapshot, ClientError>, cx: &mut Context<Self>) {
+        match result {
+            Ok(snapshot) => {
+                let note = summary_note(&PanelData::from_agy(&snapshot));
+                if let Some(view) = self.mcp_view(host_id) {
+                    view.update(cx, |view, cx| {
+                        if !view.is_busy() {
+                            view.apply_agy_snapshot(snapshot, cx);
+                        }
+                    });
                 }
+                self.chat_note(host_id, Tone::Plain, note, cx);
+            }
+            Err(e) => {
+                let text = match &e {
+                    ClientError::Http { message, .. } if message.trim().is_empty() => "Could not list Antigravity MCP servers.".to_string(),
+                    _ => mcp_error(&e),
+                };
+                self.chat_note(host_id, Tone::Error, text, cx);
             }
         }
     }
 
-    fn swarm_host(&self) -> Option<String> {
-        match &self.overlay {
-            Some(PaneOverlay::Swarm { host_id }) => Some(host_id.clone()),
-            _ => None,
+    /// A typed `/mcp enable|disable|remove|add`'s answer: the note saying what changed, or why it did not.
+    fn agy_changed(&mut self, host_id: &str, done: String, result: Result<McpSnapshot, ClientError>, cx: &mut Context<Self>) {
+        match result {
+            Ok(snapshot) => {
+                if let Some(view) = self.mcp_view(host_id) {
+                    view.update(cx, |view, cx| view.apply_agy_change(snapshot, cx));
+                }
+                self.chat_note(host_id, Tone::Plain, done, cx);
+            }
+            Err(e) => self.chat_note(host_id, Tone::Error, mcp_error(&e), cx),
         }
     }
 
-    fn mcp_host(&self) -> Option<String> {
-        match &self.overlay {
-            Some(PaneOverlay::Mcp { host_id }) => Some(host_id.clone()),
-            _ => None,
-        }
-    }
-
-    /// Antigravity's MCP servers are read from disk through the daemon; Claude's and Codex's are asked live.
+    /// Antigravity's MCP servers are read from disk through the daemon; Claude's and Codex's are asked live. The
+    /// session's provider decides; the catalog reads "Claude" until the host's first catalog frame has come.
     fn is_agy(&self, host_id: &str, cx: &App) -> bool {
-        if let Some(LivePane::Chat(chat)) = self.pane(host_id) {
-            let agent = &chat.read(cx).model().catalog.agent;
-            if !agent.is_empty() {
-                return agent == AGY_AGENT;
-            }
+        if let Some(session) = self.state.read(cx).session(host_id) {
+            return session.provider.eq_ignore_ascii_case(AGY_PROVIDER);
         }
-        self.state.read(cx).session(host_id).is_some_and(|s| s.provider.eq_ignore_ascii_case(AGY_PROVIDER))
+        matches!(self.pane(host_id), Some(LivePane::Chat(chat)) if chat.read(cx).model().catalog.agent == AGY_AGENT)
     }
 
     fn mcp_refresh(&mut self, host_id: String, cx: &mut Context<Self>) {
-        if self.is_agy(&host_id, cx) {
+        if self.mcp_view(&host_id).is_none_or(|view| view.read(cx).is_live()) {
+            self.send_mcp_live(&host_id, live_status_request(), cx);
+        } else {
             let reply = self.bridge.mcp_snapshot(host_id, true);
             self.await_mcp(reply, cx);
-        } else {
-            self.send_mcp_live(&host_id, live_status_request(), cx);
         }
     }
 
-    fn await_mcp(&self, reply: impl std::future::Future<Output = Tagged<sd_protocol::McpSnapshot>> + 'static, cx: &mut Context<Self>) {
+    fn await_mcp(&self, reply: impl std::future::Future<Output = Tagged<McpSnapshot>> + 'static, cx: &mut Context<Self>) {
         cx.spawn(async move |this: WeakEntity<Self>, cx| {
             let Tagged { host_id, result } = reply.await;
             let _ = this.update(cx, |this, cx| {
-                if this.mcp_host().as_deref() != Some(host_id.as_str()) {
-                    return;
-                }
-                this.mcp.update(cx, |view, cx| match result {
+                let Some(view) = this.mcp_view(&host_id) else { return };
+                view.update(cx, |view, cx| match result {
                     Ok(snapshot) => view.apply_agy_snapshot(snapshot, cx),
                     Err(e) => view.apply_error(mcp_error(&e), cx),
                 });
@@ -664,13 +929,32 @@ impl PaneHost {
         .detach();
     }
 
-    /// Sent on the pane's own socket: the host answers only the viewer that asked.
+    /// Sent on the pane's own socket: the host answers only the viewer that asked. An answer that has not come in
+    /// `MCP_ANSWER_WAIT` never will (the frame was dropped, the host went away mid-request): the manager stops
+    /// waiting on it then, so it is never left loading for good.
     fn send_mcp_live(&mut self, host_id: &str, payload: Value, cx: &mut Context<Self>) {
         self.next_request += 1;
-        let frame = mcp_command(format!("sd-mcp-{}", self.next_request), payload);
+        let request = format!("{PANEL_REQUEST}{}", self.next_request);
+        let frame = mcp_command(request.clone(), payload);
         let sent = self.panes.get(host_id).is_some_and(|slot| slot.sender.as_ref().is_some_and(|sender| sender.send_raw_json(frame)));
+        let Some(view) = self.mcp_view(host_id) else { return };
         if !sent {
-            self.mcp.update(cx, |view, cx| view.apply_error("This session is not connected.".into(), cx));
+            view.update(cx, |view, cx| view.apply_error("This session is not connected.".into(), cx));
+            return;
+        }
+        self.mcp_pending.insert(request.clone(), host_id.to_string());
+        let wait = cx.background_executor().timer(MCP_ANSWER_WAIT);
+        cx.spawn(async move |this: WeakEntity<Self>, cx| {
+            wait.await;
+            let _ = this.update(cx, |this, cx| this.mcp_timed_out(&request, cx));
+        })
+        .detach();
+    }
+
+    fn mcp_timed_out(&mut self, request: &str, cx: &mut Context<Self>) {
+        let Some(host_id) = self.mcp_pending.remove(request) else { return };
+        if let Some(view) = self.mcp_view(&host_id) {
+            view.update(cx, |view, cx| view.apply_timeout(cx));
         }
     }
 }
@@ -679,17 +963,6 @@ fn mcp_error(e: &ClientError) -> String {
     match e {
         ClientError::Http { message, .. } if !message.is_empty() => message.clone(),
         other => other.to_string(),
-    }
-}
-
-impl Render for PaneHost {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        let overlay = match &self.overlay {
-            Some(PaneOverlay::Swarm { .. }) => Some(self.swarm.clone().into_any_element()),
-            Some(PaneOverlay::Mcp { .. }) => Some(self.mcp.clone().into_any_element()),
-            None => None,
-        };
-        div().size_full().children(overlay)
     }
 }
 
@@ -764,12 +1037,6 @@ mod tests {
         assert_eq!(frame, serde_json::json!({ "type": "mcp", "request": "sd-mcp-1", "action": "toggle", "name": "suno", "enabled": true }));
         let bare: Value = serde_json::from_str(&mcp_command("r".into(), Value::Null)).unwrap();
         assert_eq!(bare, serde_json::json!({ "type": "mcp", "request": "r" }));
-    }
-
-    #[test]
-    fn overlay_knows_its_host() {
-        assert_eq!(PaneOverlay::Swarm { host_id: "h1".into() }.host_id(), "h1");
-        assert_eq!(PaneOverlay::Mcp { host_id: "h2".into() }.host_id(), "h2");
     }
 
     use std::cell::Cell;
@@ -911,11 +1178,52 @@ mod tests {
         frame(cx);
     }
 
-    fn set_pane_overlay(host: &Entity<PaneHost>, overlay: Option<PaneOverlay>, cx: &mut VisualTestContext) {
-        host.update(cx, |h, cx| {
-            h.overlay = overlay;
+    fn take_msg(host: &Entity<PaneHost>, msg: PaneMsg, cx: &mut VisualTestContext) {
+        cx.update(|window, cx| host.update(cx, |h, cx| h.take(msg, window, cx)));
+        frame(cx);
+        frame(cx);
+    }
+
+    /// Opens a page over a chat the way the chat asks for it.
+    fn open_overlay(host: &Entity<PaneHost>, id: &str, kind: PaneOverlay, cx: &mut VisualTestContext) {
+        let msg = match kind {
+            PaneOverlay::Swarm => PaneMsg::OpenSwarm { host_id: id.into(), channel: None },
+            PaneOverlay::Mcp => PaneMsg::OpenMcp { host_id: id.into() },
+        };
+        take_msg(host, msg, cx);
+        assert_eq!(host.read_with(cx, |h, _| h.overlay_of(id)), Some(kind), "control: the page is open over {id}");
+    }
+
+    /// Closes it the way its own close button does.
+    fn close_overlay(host: &Entity<PaneHost>, id: &str, cx: &mut VisualTestContext) {
+        take_msg(host, PaneMsg::CloseOverlay { host_id: id.into() }, cx);
+        assert_eq!(host.read_with(cx, |h, _| h.overlay_of(id)), None);
+    }
+
+    fn board_of(host: &Entity<PaneHost>, id: &str, cx: &mut VisualTestContext) -> Entity<SwarmBoardView> {
+        host.read_with(cx, |h, _| h.swarm_view(id)).expect("the chat has a board")
+    }
+
+    fn manager_of(host: &Entity<PaneHost>, id: &str, cx: &mut VisualTestContext) -> Entity<McpPanelView> {
+        host.read_with(cx, |h, _| h.mcp_view(id)).expect("the chat has an MCP manager")
+    }
+
+    fn board_focused(host: &Entity<PaneHost>, id: &str, cx: &mut VisualTestContext) -> bool {
+        let board = board_of(host, id, cx);
+        cx.update(|window, cx| board.read(cx).focus_handle().is_focused(window))
+    }
+
+    fn manager_focused(host: &Entity<PaneHost>, id: &str, cx: &mut VisualTestContext) -> bool {
+        let manager = manager_of(host, id, cx);
+        cx.update(|window, cx| manager.read(cx).focus_handle().is_focused(window))
+    }
+
+    fn command(state: &Entity<AppState>, cmd: AppCommand, cx: &mut VisualTestContext) {
+        state.update(cx, |s, cx| {
+            let _ = s.handle(cmd);
             cx.notify();
         });
+        frame(cx);
     }
 
     fn front(cx: &mut VisualTestContext) -> Entity<Front> {
@@ -1059,7 +1367,7 @@ mod tests {
     }
 
     #[test]
-    fn a_snapshot_or_a_request_made_under_a_pane_overlay_never_moves_the_keyboard_later() {
+    fn a_snapshot_never_moves_the_keyboard_and_a_page_over_a_chat_holds_it_only_over_its_own_tab() {
         let mut app = TestAppContext::single();
         let sessions = vec![chat_entry("h1", 4101), chat_entry("h2", 4102)];
         let (_runtime, state, host, cx) = front_window(&mut app, sessions.clone());
@@ -1076,13 +1384,389 @@ mod tests {
 
         snapshot(&state, sessions.clone(), cx);
         open(&state, "h1", cx);
-        set_pane_overlay(&host, Some(PaneOverlay::Swarm { host_id: "h1".into() }), cx);
-        cx.update(|window, cx| window.blur(cx));
+        let first = chat_of(&host, "h1", cx);
+        open_overlay(&host, "h1", PaneOverlay::Swarm, cx);
+        assert!(board_focused(&host, "h1", cx), "the board opened over the chat takes the keyboard, so Esc reaches it");
+        assert!(!box_focused(&first, cx));
+
         open(&state, "h2", cx);
-        assert!(!box_focused(&second, cx), "a swarm board over the deck keeps the keyboard");
-        set_pane_overlay(&host, None, cx);
+        assert!(box_focused(&second, cx), "a board over another tab does not keep the keyboard from the chat in front");
+        assert_eq!(host.read_with(cx, |h, _| h.overlay_of("h1")), Some(PaneOverlay::Swarm), "it stays open behind its tab");
+        assert_eq!(host.read_with(cx, |h, _| h.overlay_of("h2")), None, "and the chat in front has nothing over it");
+        cx.update(|window, cx| window.blur(cx));
+        snapshot(&state, sessions.clone(), cx);
+        assert!(!box_focused(&second, cx), "a snapshot with a board open elsewhere moves nothing either");
+
+        open(&state, "h1", cx);
+        assert!(board_focused(&host, "h1", cx), "back on its tab, the board is there again and has the keyboard");
+        assert!(!box_focused(&first, cx), "not the box hidden under it");
         snapshot(&state, sessions, cx);
-        assert!(!box_focused(&second, cx), "and the request it swallowed does not come back with the next snapshot");
+        assert!(board_focused(&host, "h1", cx), "a snapshot leaves it there");
+        assert_eq!(chat_of(&host, "h1", cx).entity_id(), first.entity_id(), "control: the snapshot kept the pane");
+
+        open(&state, "h1", cx);
+        close_overlay(&host, "h1", cx);
+        assert!(box_focused(&first, cx), "closing the board gives the chat's box the keyboard back");
+
+        open_overlay(&host, "h1", PaneOverlay::Swarm, cx);
+        open(&state, "h2", cx);
+        close_overlay(&host, "h1", cx);
+        assert!(box_focused(&second, cx), "a board closed behind another tab leaves the keyboard with the chat in front");
+    }
+
+    #[test]
+    fn a_page_over_one_chat_covers_that_pane_alone() {
+        let mut app = TestAppContext::single();
+        let (_runtime, state, host, cx) = front_window(&mut app, vec![chat_entry("ov-h1", 4101), chat_entry("ov-h2", 4102)]);
+        open(&state, "ov-h1", cx);
+        open(&state, "ov-h2", cx);
+        open_overlay(&host, "ov-h1", PaneOverlay::Mcp, cx);
+        let tabs: Vec<TabItem> = state.read_with(cx, |s, _| s.deck.all_tabs().cloned().collect());
+        let tab = |id: &str| tabs.iter().find(|t| t.host_id == id).cloned().expect("the tab is in the deck");
+        let (left, right) = (tab("ov-h1"), tab("ov-h2"));
+        let draw_both = |cx: &mut VisualTestContext| {
+            let host = host.clone();
+            let (left, right) = (left.clone(), right.clone());
+            cx.draw(point(px(0.), px(0.)), size(px(1200.), px(600.)), move |window, cx| {
+                let (a, b) = host.update(cx, |h, cx| (h.pane_for(&left, window, cx), h.pane_for(&right, window, cx)));
+                div()
+                    .size_full()
+                    .flex()
+                    .child(div().w(px(600.)).h_full().children(a))
+                    .child(div().w(px(600.)).h_full().children(b))
+                    .into_any_element()
+            });
+        };
+        draw_both(cx);
+        let page = cx.debug_bounds("sd-pane-overlay-ov-h1").expect("the manager is drawn over its chat");
+        assert!(page.right() <= px(600.) && page.size.width > px(500.), "it fills its own column and stops at its edge: {page:?}");
+        assert!(cx.debug_bounds("sd-pane-overlay-ov-h2").is_none(), "the column beside it has nothing over it");
+
+        close_overlay(&host, "ov-h1", cx);
+        draw_both(cx);
+        assert!(cx.debug_bounds("sd-pane-overlay-ov-h1").is_none(), "closed, it is gone");
+    }
+
+    #[test]
+    fn a_session_launched_from_a_page_over_a_chat_opens_in_front_of_it() {
+        let mut app = TestAppContext::single();
+        let (_runtime, state, host, cx) = front_window(&mut app, vec![chat_entry("la-h1", 4101)]);
+        open(&state, "la-h1", cx);
+        open_overlay(&host, "la-h1", PaneOverlay::Mcp, cx);
+        assert!(manager_focused(&host, "la-h1", cx), "control: the manager has the keyboard");
+
+        state.update(cx, |s, cx| {
+            s.apply_snapshot(DesktopSnapshot { sessions: vec![chat_entry("la-h1", 4101), term_entry("la-t9", 4209)], ..Default::default() });
+            let _ = s.apply_inbound(crate::state::DaemonInbound::Launched(sd_protocol::HostLaunchResult {
+                host_id: "la-t9".into(),
+                port: 4209,
+                token: "t".into(),
+                kind: "terminal".into(),
+                provider: "Agy".into(),
+            }));
+            cx.notify();
+        });
+        frame(cx);
+        frame(cx);
+        assert_eq!(state.read_with(cx, |s, _| s.active_host_id().map(str::to_string)).as_deref(), Some("la-t9"), "the sign-in terminal is the tab in front");
+        let Some(LivePane::Terminal(term)) = host.read_with(cx, |h, _| h.pane("la-t9").cloned()) else { panic!("la-t9 has a live terminal") };
+        assert!(term_focused(&term, cx), "and it has the keyboard to sign in with");
+        assert!(cx.debug_bounds("sd-pane-overlay-la-t9").is_none(), "nothing is drawn over it");
+        assert!(!manager_focused(&host, "la-h1", cx));
+        assert_eq!(host.read_with(cx, |h, _| h.overlay_of("la-h1")), Some(PaneOverlay::Mcp), "the manager waits on its own tab");
+    }
+
+    fn pending_requests(host: &Entity<PaneHost>, cx: &mut VisualTestContext) -> Vec<String> {
+        let mut pending: Vec<String> = host.read_with(cx, |h, _| h.mcp_pending.keys().cloned().collect());
+        pending.sort();
+        pending
+    }
+
+    struct PollCount(Arc<std::sync::atomic::AtomicUsize>);
+
+    impl PollCount {
+        fn get(&self) -> usize {
+            self.0.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    fn wait(cx: &mut VisualTestContext, by: Duration) {
+        cx.executor().advance_clock(by);
+        frame(cx);
+    }
+
+    #[test]
+    fn a_live_mcp_request_nobody_answers_stops_the_manager_waiting_after_fifteen_seconds() {
+        let mut app = TestAppContext::single();
+        let (_runtime, state, host, cx) = front_window(&mut app, vec![chat_entry("mt-h1", 4101)]);
+        open(&state, "mt-h1", cx);
+        open_overlay(&host, "mt-h1", PaneOverlay::Mcp, cx);
+        let manager = manager_of(&host, "mt-h1", cx);
+        assert_eq!(pending_requests(&host, cx).len(), 1, "a Claude chat's manager asks its host");
+        assert!(manager.read_with(cx, |m, _| m.is_loading()));
+
+        wait(cx, MCP_ANSWER_WAIT - Duration::from_secs(1));
+        assert!(manager.read_with(cx, |m, _| m.is_loading() && m.error().is_empty()), "control: a second before the limit it still waits");
+        wait(cx, Duration::from_secs(2));
+        assert!(manager.read_with(cx, |m, _| !m.is_loading()), "past the limit it stops waiting");
+        assert_eq!(manager.read_with(cx, |m, _| m.error().to_string()), "Claude did not answer the MCP request.");
+        assert!(pending_requests(&host, cx).is_empty());
+
+        let refresh = |cx: &mut VisualTestContext| {
+            manager.update(cx, |m, cx| m.refresh_quietly(cx));
+            frame(cx);
+            frame(cx);
+        };
+        let request = {
+            refresh(cx);
+            assert!(manager.read_with(cx, |m, _| m.is_loading() && m.error().is_empty()), "asking again clears the timeout");
+            let pending = pending_requests(&host, cx);
+            assert_eq!(pending.len(), 1);
+            pending[0].clone()
+        };
+        let answer = serde_json::json!({ "type": "mcp", "request": request, "ok": true, "agent": "Claude", "live": true, "servers": [] });
+        take_msg(&host, PaneMsg::McpFrame { host_id: "mt-h1".into(), frame: answer.clone() }, cx);
+        assert!(manager.read_with(cx, |m, _| !m.is_loading() && m.error().is_empty() && m.data().is_some()), "an answer in time is shown");
+        wait(cx, MCP_ANSWER_WAIT + Duration::from_secs(1));
+        assert!(manager.read_with(cx, |m, _| m.error().is_empty()), "and no timeout follows it");
+
+        refresh(cx);
+        let late = pending_requests(&host, cx)[0].clone();
+        wait(cx, MCP_ANSWER_WAIT + Duration::from_secs(1));
+        let late_answer = serde_json::json!({ "type": "mcp", "request": late, "ok": false, "error": "too late" });
+        take_msg(&host, PaneMsg::McpFrame { host_id: "mt-h1".into(), frame: late_answer }, cx);
+        assert_eq!(
+            manager.read_with(cx, |m, _| m.error().to_string()),
+            "Claude did not answer the MCP request.",
+            "an answer after the timeout is not taken late"
+        );
+    }
+
+    #[test]
+    fn the_manager_asks_a_claude_chat_live_from_the_start_and_reads_an_antigravity_one_from_disk() {
+        let mut app = TestAppContext::single();
+        let agy = DesktopSessionEntry { provider: "Agy".into(), ..chat_entry("ml-a1", 4102) };
+        let (_runtime, state, host, cx) = front_window(&mut app, vec![chat_entry("ml-c1", 4101), agy]);
+        open(&state, "ml-c1", cx);
+        open_overlay(&host, "ml-c1", PaneOverlay::Mcp, cx);
+        let claude = manager_of(&host, "ml-c1", cx);
+        assert!(claude.read_with(cx, |m, _| m.is_live() && m.data().is_none()), "live before any answer has come");
+        assert_eq!(claude.read_with(cx, |m, _| m.agent()), "Claude");
+        assert_eq!(pending_requests(&host, cx).len(), 1, "and asked its host");
+
+        open(&state, "ml-a1", cx);
+        open_overlay(&host, "ml-a1", PaneOverlay::Mcp, cx);
+        let agy = manager_of(&host, "ml-a1", cx);
+        assert!(agy.read_with(cx, |m, _| !m.is_live()), "an Antigravity chat's servers are read from disk");
+        assert_eq!(agy.read_with(cx, |m, _| m.agent()), "Antigravity");
+        assert_eq!(pending_requests(&host, cx).len(), 1, "so nothing more is asked of a host");
+        assert_ne!(claude.entity_id(), agy.entity_id(), "each chat has its own manager");
+
+        let typed = serde_json::json!({ "type": "mcp", "request": "m-typed", "ok": true, "agent": "Claude", "live": true,
+            "servers": [{ "name": "gh", "status": "connected", "transport": "http" }] });
+        take_msg(&host, PaneMsg::McpFrame { host_id: "ml-c1".into(), frame: typed }, cx);
+        assert_eq!(
+            claude.read_with(cx, |m, _| m.data().map(|d| d.servers.len())),
+            Some(1),
+            "a typed /mcp's answer shows its servers in that chat's manager"
+        );
+        assert!(agy.read_with(cx, |m, _| m.data().is_none()), "and nowhere else");
+    }
+
+    fn notes(chat: &Entity<ChatView>, cx: &mut VisualTestContext) -> Vec<(Tone, String)> {
+        chat.read_with(cx, |chat, _| {
+            chat.model()
+                .items()
+                .iter()
+                .filter_map(|i| match &i.body {
+                    sd_chat_core::model::ItemBody::Note(n) => Some((n.tone, n.text.clone())),
+                    _ => None,
+                })
+                .collect()
+        })
+    }
+
+    fn agy_snapshot(names: &[&str]) -> McpSnapshot {
+        McpSnapshot {
+            servers: names
+                .iter()
+                .map(|n| sd_protocol::McpServer { name: n.to_string(), scope: "global".into(), transport: "http".into(), ..Default::default() })
+                .collect(),
+            ..McpSnapshot::default()
+        }
+    }
+
+    fn refused(message: &str) -> ClientError {
+        ClientError::Http { status: 400, message: message.into() }
+    }
+
+    #[test]
+    fn an_antigravity_mcp_subcommand_says_in_the_chat_what_came_of_it() {
+        let mut app = TestAppContext::single();
+        let agy = DesktopSessionEntry { provider: "Agy".into(), ..chat_entry("am-a1", 4101) };
+        let (_runtime, state, host, cx) = front_window(&mut app, vec![agy]);
+        open(&state, "am-a1", cx);
+        let chat = chat_of(&host, "am-a1", cx);
+        let said = |host: &Entity<PaneHost>, f: &dyn Fn(&mut PaneHost, &mut Context<PaneHost>), cx: &mut VisualTestContext| {
+            host.update(cx, |h, cx| f(h, cx));
+            frame(cx);
+        };
+
+        said(&host, &|h, cx| h.agy_listed("am-a1", Ok(agy_snapshot(&["github", "linear"])), cx), cx);
+        assert_eq!(
+            notes(&chat, cx).last().cloned(),
+            Some((Tone::Plain, "MCP servers (2, 2 enabled): github (http, configured) · linear (http, configured). Run /mcp to manage.".into())),
+            "a list with no manager open is said in the chat"
+        );
+
+        open_overlay(&host, "am-a1", PaneOverlay::Mcp, cx);
+        let manager = manager_of(&host, "am-a1", cx);
+        said(&host, &|h, cx| h.agy_listed("am-a1", Ok(agy_snapshot(&["github"])), cx), cx);
+        assert_eq!(manager.read_with(cx, |m, _| m.data().map(|d| d.servers.len())), Some(1), "an open manager shows the list too");
+
+        manager.update(cx, |m, cx| m.mutate(sd_protocol::McpMutateRequest::Remove { name: "github".into(), scope: None }, cx));
+        assert!(manager.read_with(cx, |m, _| m.is_busy()), "control: the manager is mid-change");
+        said(&host, &|h, cx| h.agy_listed("am-a1", Ok(agy_snapshot(&["a", "b", "c"])), cx), cx);
+        assert_eq!(
+            manager.read_with(cx, |m, _| m.data().map(|d| d.servers.len())),
+            Some(1),
+            "a list answered mid-change is not taken for the change's answer"
+        );
+        assert!(notes(&chat, cx).last().is_some_and(|(_, t)| t.starts_with("MCP servers (3,")), "the chat is told all the same");
+
+        said(&host, &|h, cx| h.agy_changed("am-a1", "Removed MCP server \"github\".".into(), Ok(agy_snapshot(&[])), cx), cx);
+        assert_eq!(notes(&chat, cx).last().cloned(), Some((Tone::Plain, "Removed MCP server \"github\".".into())));
+        assert_eq!(manager.read_with(cx, |m, _| m.data().map(|d| d.servers.len())), Some(0), "the manager shows the change");
+
+        said(&host, &|h, cx| h.agy_changed("am-a1", "never said".into(), Err(refused("No MCP server named \"x\".")), cx), cx);
+        assert_eq!(notes(&chat, cx).last().cloned(), Some((Tone::Error, "No MCP server named \"x\".".into())), "a refusal says why");
+        said(&host, &|h, cx| h.agy_listed("am-a1", Err(refused("")), cx), cx);
+        assert_eq!(notes(&chat, cx).last().cloned(), Some((Tone::Error, "Could not list Antigravity MCP servers.".into())), "a bare refusal says what failed");
+        said(&host, &|h, cx| h.agy_listed("am-a1", Err(ClientError::DaemonUnavailable("not running".into())), cx), cx);
+        assert_eq!(notes(&chat, cx).last().cloned(), Some((Tone::Error, "daemon unavailable: not running".into())));
+    }
+
+    #[test]
+    fn an_open_manager_asks_again_when_the_deck_comes_forward_or_its_tab_comes_back() {
+        let mut app = TestAppContext::single();
+        let (_runtime, state, host, cx) = front_window(&mut app, vec![chat_entry("mr-h1", 4101), chat_entry("mr-h2", 4102)]);
+        command(&state, AppCommand::SetWindowVisible(true), cx);
+        open(&state, "mr-h1", cx);
+        open_overlay(&host, "mr-h1", PaneOverlay::Mcp, cx);
+        let answer = |host: &Entity<PaneHost>, cx: &mut VisualTestContext| {
+            let pending = pending_requests(host, cx);
+            assert_eq!(pending.len(), 1, "control: one request is out");
+            let frame_json = serde_json::json!({ "type": "mcp", "request": pending[0], "ok": true, "agent": "Claude", "live": true, "servers": [] });
+            take_msg(host, PaneMsg::McpFrame { host_id: "mr-h1".into(), frame: frame_json }, cx);
+            assert!(pending_requests(host, cx).is_empty());
+        };
+        answer(&host, cx);
+
+        bring_forward(cx);
+        assert_eq!(pending_requests(&host, cx).len(), 1, "the deck brought forward asks again");
+        bring_forward(cx);
+        assert_eq!(pending_requests(&host, cx).len(), 1, "not while the last request is still out");
+        answer(&host, cx);
+
+        open(&state, "mr-h2", cx);
+        assert!(!state.read_with(cx, |s, _| s.shown_hosts().contains(&"mr-h1")), "control: its tab is behind another");
+        assert!(pending_requests(&host, cx).is_empty(), "a manager behind another tab asks nothing");
+        open(&state, "mr-h1", cx);
+        assert_eq!(pending_requests(&host, cx).len(), 1, "back in front, it asks again");
+    }
+
+    #[test]
+    fn the_manager_knows_when_a_turn_is_running() {
+        let mut app = TestAppContext::single();
+        let (_runtime, state, host, cx) = front_window(&mut app, vec![chat_entry("mb-h1", 4101)]);
+        open(&state, "mb-h1", cx);
+        let chat = chat_of(&host, "mb-h1", cx);
+        chat.update(cx, |chat, cx| chat.apply_text_frame(r#"{"type":"live","line":{"type":"system","subtype":"init"}}"#, cx));
+        frame(cx);
+        assert!(chat.read_with(cx, |c, _| c.model().state() == ChatState::Busy), "control: the chat is in a turn");
+
+        open_overlay(&host, "mb-h1", PaneOverlay::Mcp, cx);
+        let manager = manager_of(&host, "mb-h1", cx);
+        assert!(manager.read_with(cx, |m, _| m.turn_active()), "a manager opened mid-turn knows at once");
+
+        chat.update(cx, |chat, cx| chat.apply_binary(b"{\"type\":\"result\",\"subtype\":\"success\"}\n", cx));
+        frame(cx);
+        assert!(chat.read_with(cx, |c, _| c.model().state() != ChatState::Busy), "control: the turn ended");
+        assert!(manager.read_with(cx, |m, _| !m.turn_active()), "and hears that it ended");
+        chat.update(cx, |chat, cx| chat.apply_text_frame(r#"{"type":"live","line":{"type":"system","subtype":"init"}}"#, cx));
+        frame(cx);
+        assert!(manager.read_with(cx, |m, _| m.turn_active()), "and that the next began");
+    }
+
+    #[test]
+    fn a_board_polls_while_its_tab_is_shown_in_a_visible_window_and_at_once_when_it_comes_back() {
+        let mut app = TestAppContext::single();
+        let (_runtime, state, host, cx) = front_window(&mut app, vec![chat_entry("bp-h1", 4101), chat_entry("bp-h2", 4102)]);
+        command(&state, AppCommand::SetWindowVisible(true), cx);
+        open(&state, "bp-h1", cx);
+        open_overlay(&host, "bp-h1", PaneOverlay::Swarm, cx);
+        let board = board_of(&host, "bp-h1", cx);
+        let counter = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = counter.clone();
+        board.update(cx, |b, _| {
+            b.set_callbacks(
+                Arc::new(|| {}),
+                Arc::new(move |_| {
+                    counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }),
+                Arc::new(|_, _| {}),
+            );
+        });
+        let polls = PollCount(counter);
+        let poll_settles = |board: &Entity<SwarmBoardView>, cx: &mut VisualTestContext| {
+            board.update(cx, |b, cx| b.apply_poll_error(cx));
+        };
+        let in_view = |cx: &mut VisualTestContext| board.read_with(cx, |b, cx| b.in_view(cx));
+
+        assert!(in_view(cx), "control: open, in front, in a visible window");
+        poll_settles(&board, cx);
+        wait(cx, crate::views::swarm_board::POLL + Duration::from_millis(50));
+        assert!(polls.get() >= 1, "it polls on its own");
+
+        send_behind(cx);
+        poll_settles(&board, cx);
+        let before = polls.get();
+        wait(cx, crate::views::swarm_board::POLL + Duration::from_millis(50));
+        assert!(in_view(cx) && polls.get() > before, "another window in front does not stop it");
+
+        command(&state, AppCommand::SetWindowVisible(false), cx);
+        poll_settles(&board, cx);
+        let hidden = polls.get();
+        assert!(!in_view(cx));
+        wait(cx, crate::views::swarm_board::POLL * 3);
+        assert_eq!(polls.get(), hidden, "a hidden window polls nothing");
+        command(&state, AppCommand::SetWindowVisible(true), cx);
+        assert!(polls.get() > hidden, "shown again, it polls at once");
+
+        open(&state, "bp-h2", cx);
+        poll_settles(&board, cx);
+        assert!(!state.read_with(cx, |s, _| s.shown_hosts().contains(&"bp-h1")), "control: its tab is behind another");
+        let behind = polls.get();
+        assert!(!in_view(cx));
+        wait(cx, crate::views::swarm_board::POLL * 3);
+        assert_eq!(polls.get(), behind, "a board behind another tab polls nothing");
+        open(&state, "bp-h1", cx);
+        assert!(polls.get() > behind, "back in front, it polls at once");
+    }
+
+    #[test]
+    fn a_ctrl_v_goes_to_the_chat_in_front_when_the_page_is_over_another_tab() {
+        let mut app = TestAppContext::single();
+        let (_runtime, state, host, cx) = front_window(&mut app, vec![chat_entry("po-h1", 4101), chat_entry("po-h2", 4102)]);
+        open(&state, "po-h1", cx);
+        open_overlay(&host, "po-h1", PaneOverlay::Swarm, cx);
+        open(&state, "po-h2", cx);
+        let (first, second) = (chat_of(&host, "po-h1", cx), chat_of(&host, "po-h2", cx));
+        cx.update(|_, cx| cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("spoken".into())));
+
+        ctrl_v_with_nothing_focused(cx);
+        assert_eq!(box_text(&second, cx), "spoken", "the chat in front takes it");
+        assert_eq!(box_text(&first, cx), "", "not the chat with the board over it");
     }
 
     #[test]
@@ -1115,13 +1799,14 @@ mod tests {
             s.overlay = ActiveOverlay::None;
             cx.notify();
         });
-        set_pane_overlay(&host, Some(PaneOverlay::Mcp { host_id: "pa-h1".into() }), cx);
+        open_overlay(&host, "pa-h1", PaneOverlay::Mcp, cx);
         ctrl_v_with_nothing_focused(cx);
         assert_eq!(box_text(&chat, cx), "", "not behind the MCP panel");
-        set_pane_overlay(&host, Some(PaneOverlay::Swarm { host_id: "pa-h1".into() }), cx);
+        close_overlay(&host, "pa-h1", cx);
+        open_overlay(&host, "pa-h1", PaneOverlay::Swarm, cx);
         ctrl_v_with_a_button_focused(cx);
         assert_eq!(box_text(&chat, cx), "", "not behind the swarm board");
-        set_pane_overlay(&host, None, cx);
+        close_overlay(&host, "pa-h1", cx);
         cx.update(|window, cx| chat.update(cx, |chat, cx| chat.open_find(window, cx)));
         ctrl_v_with_nothing_focused(cx);
         assert_eq!(box_text(&chat, cx), "", "not while the chat's find bar is open");
@@ -1334,10 +2019,14 @@ mod tests {
             s.overlay = ActiveOverlay::None;
             cx.notify();
         });
-        set_pane_overlay(&host, Some(PaneOverlay::Swarm { host_id: "af-h1".into() }), cx);
+        open_overlay(&host, "af-h1", PaneOverlay::Swarm, cx);
+        cx.update(|window, cx| window.blur(cx));
         bring_forward(cx);
-        assert!(!box_focused(&chat, cx), "so does a swarm board");
-        set_pane_overlay(&host, None, cx);
+        assert!(!box_focused(&chat, cx), "a swarm board over the chat keeps the box from taking it");
+        assert!(board_focused(&host, "af-h1", cx), "the board takes it, so Esc and Alt+S reach the board");
+        assert!(!ensure_focused(&host, cx), "a board that has it is left alone");
+        close_overlay(&host, "af-h1", cx);
+        cx.update(|window, cx| window.blur(cx));
         bring_forward(cx);
         assert!(box_focused(&chat, cx), "positive control: with nothing over it the box takes the caret");
     }

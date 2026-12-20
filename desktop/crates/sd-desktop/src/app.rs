@@ -460,7 +460,7 @@ pub struct SessionDeckApp {
     geometry_save: Option<Task<()>>,
     sidebar: Entity<SidebarView>,
     deck: Entity<DeckView>,
-    pane_host: Option<Entity<PaneHost>>,
+    _pane_host: Option<Entity<PaneHost>>,
     pointer: Option<Entity<PointerFocus>>,
     reported_active: Option<String>,
     window_visible_seen: Option<bool>,
@@ -550,7 +550,7 @@ impl SessionDeckApp {
             geometry_save: None,
             sidebar,
             deck,
-            pane_host,
+            _pane_host: pane_host,
             pointer,
             reported_active: None,
             window_visible_seen: None,
@@ -775,16 +775,6 @@ impl SessionDeckApp {
     }
 }
 
-impl SessionDeckApp {
-    /// The deck, with a session's swarm board or MCP manager over it while one is open.
-    fn render_deck(&self, cx: &Context<Self>) -> impl IntoElement {
-        let overlay = self.pane_host.as_ref().filter(|host| host.read(cx).overlay().is_some()).cloned();
-        div().relative().size_full().child(self.deck.clone()).when_some(overlay, |deck, host| {
-            deck.child(div().id("sd-pane-overlay").absolute().inset_0().occlude().child(host))
-        })
-    }
-}
-
 fn apply_startup_window(s: &Settings) {
     if s.always_on_top {
         platform::set_always_on_top(WINDOW_TITLE, true);
@@ -819,7 +809,7 @@ impl Render for SessionDeckApp {
                     .size_range(px(state::SIDEBAR_RANGE.start)..px(state::SIDEBAR_RANGE.end))
                     .child(self.sidebar.clone()),
             )
-            .child(resizable_panel().child(self.render_deck(cx)));
+            .child(resizable_panel().child(self.deck.clone()));
         let overlay = match overlay {
             ActiveOverlay::None => None,
             ActiveOverlay::Settings => Some(self.settings_view.clone().into_any_element()),

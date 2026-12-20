@@ -17,12 +17,14 @@ use gpui_kit::{
     ListScrollEvent, ListState, MouseButton, MouseMoveEvent, Subscription, Task, Window, div, px,
 };
 use sd_chat_core::model::{ChatModel, ChatState, FrameOutcome, ItemKey, Tone};
+use sd_chat_core::slash::McpAsk;
 use sd_chat_core::wire::{ClientMessage, HostFrame};
 use serde_json::Value;
 
 use crate::clipboard::ClipboardPaste;
 use crate::state::{AppActionSink, AppCommand, AppState};
 use crate::theme::DeckPalette;
+use crate::views::mcp_panel::{PanelData, mutation_note, summary_note};
 
 pub use blocks::RewindArm;
 pub use composer::{AttachKind, RouteCaps, SubmitRoute, route_submit, validate_attachment};
@@ -46,6 +48,9 @@ pub struct ChatCallbacks {
     /// Opens the swarm board overlay, filtered to a channel when one is given.
     pub open_swarm_board: Arc<dyn Fn(Option<String>) + Send + Sync>,
     pub open_mcp_panel: Arc<dyn Fn() + Send + Sync>,
+    /// An Antigravity `/mcp list|enable|disable|remove|add`: its config is on disk, read and changed through the
+    /// daemon, so the host answers with a note in the chat (`post_note`).
+    pub run_agy_mcp: Arc<dyn Fn(McpAsk) + Send + Sync>,
     /// Every `mcp` frame the host sends this pane, for an open MCP panel to read.
     pub mcp_frame: Arc<dyn Fn(Value) + Send + Sync>,
     /// Each name the host gives the conversation (snapshot, `title`, a rename), for the tab and the row.
@@ -60,6 +65,7 @@ impl Default for ChatCallbacks {
             send_host_json: Arc::new(|_| {}),
             open_swarm_board: Arc::new(|_| {}),
             open_mcp_panel: Arc::new(|| {}),
+            run_agy_mcp: Arc::new(|_| {}),
             mcp_frame: Arc::new(|_| {}),
             on_title: Arc::new(|_| {}),
             on_exit: Arc::new(|_| {}),
@@ -461,6 +467,11 @@ impl ChatView {
         self.after_model_change(cx);
     }
 
+    /// A note from whoever hosts the pane, such as the answer to an Antigravity `/mcp` subcommand.
+    pub fn post_note(&mut self, tone: Tone, text: impl Into<String>, cx: &mut Context<Self>) {
+        self.note(tone, text, cx);
+    }
+
     fn started_over(&mut self) {
         self.expanded.clear();
         self.collapsed.clear();
@@ -501,9 +512,9 @@ impl ChatView {
                 }
             }
             HostFrame::Mcp { request, ok, error, payload } => {
-                if self.composer.mcp_requests.remove(&request) {
+                if let Some(ask) = self.composer.mcp_requests.remove(&request) {
                     if ok {
-                        self.model.add_note(Tone::Plain, mcp_reply_note(&payload));
+                        self.model.add_note(Tone::Plain, mcp_reply_note(&ask, &payload, &self.model.catalog.agent));
                     } else {
                         self.model.add_note(Tone::Error, if error.is_empty() { "MCP request failed.".to_string() } else { error.clone() });
                     }
@@ -729,19 +740,23 @@ impl ChatView {
     }
 }
 
-fn mcp_reply_note(payload: &Value) -> String {
-    if let Some(servers) = payload.get("servers").and_then(Value::as_array) {
-        let names: Vec<String> = servers
-            .iter()
-            .filter_map(|s| {
-                let name = s.get("name").and_then(Value::as_str)?;
-                let status = s.get("status").and_then(Value::as_str).unwrap_or("");
-                Some(if status.is_empty() { name.to_string() } else { format!("{name} ({status})") })
-            })
-            .collect();
-        return if names.is_empty() { "No MCP servers.".into() } else { format!("MCP servers: {}", names.join(", ")) };
+/// What a live `/mcp` subcommand's answer says in the chat: the list as `mcpSummaryNote` puts it, or the change made.
+fn mcp_reply_note(ask: &McpAsk, payload: &Value, agent: &str) -> String {
+    if *ask == McpAsk::List {
+        let mut answer = payload.clone();
+        if let Some(obj) = answer.as_object_mut() {
+            obj.insert("ok".into(), true.into());
+            if obj.get("agent").and_then(Value::as_str).is_none_or(str::is_empty) {
+                obj.insert("agent".into(), agent.into());
+            }
+        }
+        if let Ok(data) = PanelData::from_live(&answer) {
+            return summary_note(&data);
+        }
     }
-    payload.get("message").and_then(Value::as_str).map_or_else(|| "MCP request done.".to_string(), String::from)
+    mutation_note(ask)
+        .or_else(|| payload.get("message").and_then(Value::as_str).map(String::from))
+        .unwrap_or_else(|| "MCP request done.".to_string())
 }
 
 impl Focusable for ChatView {
@@ -1413,6 +1428,112 @@ mod tests {
         frame(cx);
         click(cx, "chat-resume-close");
         assert!(chat.read_with(cx, |chat, _| chat.composer.resume.is_none()));
+    }
+
+    fn submit_text(chat: &Entity<ChatView>, cx: &mut gpui_test::VisualTestContext, text: &str) {
+        type_into_box(chat, cx, text);
+        cx.update(|window, cx| {
+            chat.update(cx, |chat, cx| {
+                chat.composer.slash.items.clear();
+                chat.composer.slash.closed_for = Some(text.to_string());
+                chat.submit(window, cx);
+            })
+        });
+        frame(cx);
+    }
+
+    fn note_texts(chat: &Entity<ChatView>, cx: &mut gpui_test::VisualTestContext) -> Vec<(Tone, String)> {
+        chat.read_with(cx, |chat, _| {
+            chat.model
+                .items()
+                .iter()
+                .filter_map(|i| match &i.body {
+                    sd_chat_core::model::ItemBody::Note(n) => Some((n.tone, n.text.clone())),
+                    _ => None,
+                })
+                .collect()
+        })
+    }
+
+    fn request_of(line: &str) -> String {
+        serde_json::from_str::<Value>(line).unwrap()["request"].as_str().unwrap().to_string()
+    }
+
+    #[test]
+    fn an_antigravity_mcp_subcommand_is_handed_to_the_deck_and_only_a_bare_mcp_opens_the_manager() {
+        let mut app = TestAppContext::single();
+        let (chat, cx) = chat_window(&mut app);
+        let sent = host_lines(&chat, cx);
+        let asked = Arc::new(Mutex::new(Vec::<McpAsk>::new()));
+        let opened = Arc::new(Mutex::new(0usize));
+        chat.update(cx, |chat, _| {
+            chat.model.catalog.agent = "Antigravity".into();
+            let (a, o) = (asked.clone(), opened.clone());
+            chat.callbacks.run_agy_mcp = Arc::new(move |ask| a.lock().unwrap().push(ask));
+            chat.callbacks.open_mcp_panel = Arc::new(move || *o.lock().unwrap() += 1);
+        });
+        submit_text(&chat, cx, "/mcp disable gh");
+        submit_text(&chat, cx, "/mcp list");
+        submit_text(&chat, cx, "/mcp add --workspace fs npx -y server");
+        assert_eq!(
+            *asked.lock().unwrap(),
+            vec![
+                McpAsk::Toggle { name: "gh".into(), disabled: true },
+                McpAsk::List,
+                McpAsk::AddStdio { scope: "workspace".into(), name: "fs".into(), command: "npx".into(), args: vec!["-y".into(), "server".into()] },
+            ]
+        );
+        assert_eq!(*opened.lock().unwrap(), 0, "a subcommand is run, not answered by opening the manager");
+        submit_text(&chat, cx, "/mcp");
+        assert_eq!(*opened.lock().unwrap(), 1, "control: a bare /mcp opens the manager");
+        assert!(sent.lock().unwrap().is_empty(), "an Antigravity host is sent none of these: its config is the daemon's to read");
+    }
+
+    #[test]
+    fn a_live_mcp_subcommand_says_what_it_changed_and_a_list_says_each_server_and_who_needs_signing_in() {
+        let mut app = TestAppContext::single();
+        let (chat, cx) = chat_window(&mut app);
+        let sent = host_lines(&chat, cx);
+        let asked = Arc::new(Mutex::new(0usize));
+        chat.update(cx, |chat, _| {
+            chat.model.catalog.agent = "Claude".into();
+            chat.model.catalog.mcp = true;
+            let a = asked.clone();
+            chat.callbacks.run_agy_mcp = Arc::new(move |_| *a.lock().unwrap() += 1);
+        });
+        submit_text(&chat, cx, "/mcp disable gh");
+        assert_eq!(sent.lock().unwrap().len(), 1, "a live session is asked on its own socket");
+        assert_eq!(*asked.lock().unwrap(), 0);
+        let request = request_of(&sent.lock().unwrap()[0]);
+        let answer = serde_json::json!({ "type": "mcp", "request": request, "ok": true, "agent": "Claude",
+            "servers": [{ "name": "gh", "transport": "http", "status": "disabled", "disabled": true }] });
+        chat.update(cx, |chat, cx| chat.apply_text_frame(&answer.to_string(), cx));
+        assert_eq!(
+            note_texts(&chat, cx).last().cloned(),
+            Some((Tone::Plain, "Disabled MCP server \"gh\". Run /mcp and click Reconnect (or restart the tab) to apply.".into()))
+        );
+
+        submit_text(&chat, cx, "/mcp list");
+        let request = request_of(&sent.lock().unwrap()[1]);
+        let answer = serde_json::json!({ "type": "mcp", "request": request, "ok": true,
+            "servers": [
+                { "name": "gh", "transport": "http", "status": "connected", "tools": ["a", "b"] },
+                { "name": "linear", "transport": "stdio", "status": "needs-auth", "needsAuth": true },
+                { "name": "codex-x", "transport": "http", "status": "oAuth" },
+                { "name": "off", "transport": "http", "status": "connected", "disabled": true }
+            ] });
+        chat.update(cx, |chat, cx| chat.apply_text_frame(&answer.to_string(), cx));
+        assert_eq!(
+            note_texts(&chat, cx).last().map(|n| n.1.clone()).unwrap_or_default(),
+            "MCP servers (4, 3 enabled · 1 needs auth): gh (http, connected, 2 cached tools) · linear (stdio, needs auth) · \
+             codex-x (http, configured) · off (http, disabled). Run /mcp to manage. Needs OAuth sign-in: linear."
+        );
+
+        submit_text(&chat, cx, "/mcp remove gh");
+        let request = request_of(&sent.lock().unwrap()[2]);
+        let refused = serde_json::json!({ "type": "mcp", "request": request, "ok": false, "error": "Codex MCP supports status and reload (not remove)." });
+        chat.update(cx, |chat, cx| chat.apply_text_frame(&refused.to_string(), cx));
+        assert_eq!(note_texts(&chat, cx).last().cloned(), Some((Tone::Error, "Codex MCP supports status and reload (not remove).".into())));
     }
 
     #[test]

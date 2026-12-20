@@ -10,7 +10,7 @@ use gpui_kit::component::text::TextView;
 use gpui_kit::component::{Selectable as _, Sizable as _};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, App, Context, Div, Entity, FocusHandle, FontWeight, Hsla, KeyDownEvent, ScrollHandle,
+    AnyElement, App, Context, Div, Entity, FocusHandle, Focusable as _, FontWeight, Hsla, KeyDownEvent, ScrollHandle,
     ScrollEvent, SharedString, Subscription, Task, WeakEntity, Window, div, point, px, relative,
 };
 use sd_chat_core::gist::{post_folds, short_model, thought_gist};
@@ -18,15 +18,18 @@ use sd_protocol::{
     SwarmBoardSnapshot, SwarmGoal, SwarmMember, SwarmMemberInfo, SwarmMemberItem, SwarmMemberTranscript, SwarmPost,
 };
 
+use super::mcp_panel::{inner, keep_focus_within};
 use super::modals::{Tone, button, dot, is_escape, pill, tip};
+use gpui_kit::component::scroll::Scrollbar;
 use crate::state::{AppActionSink, AppCommand, AppState};
 use crate::theme::DeckPalette;
 
-const POLL: Duration = Duration::from_millis(1500);
+pub const POLL: Duration = Duration::from_millis(1500);
 const POLL_GIVE_UP: Duration = Duration::from_secs(10);
 const FLASH: Duration = Duration::from_millis(1200);
-const POSTS_SHOWN: usize = 400;
-const LATEST_FROM_PX: f32 = 140.0;
+pub const LATEST_FROM_PX: f32 = 140.0;
+/// `.tool-body pre`: a call's arguments or output scroll inside their box past this height.
+const PRE_MAX_PX: f32 = 340.0;
 const STICK_WITHIN_PX: f32 = 80.0;
 const SEQ_SCHEME: &str = "sd-seq:";
 
@@ -412,6 +415,8 @@ pub struct SwarmBoardView {
     scroll: ScrollHandle,
     search: Entity<InputState>,
     host_id: String,
+    /// The conversation the board was read for: a `/resume` or `/clear` moves the host to another, with its own swarm.
+    session_id: String,
     open: bool,
     snap: Option<SwarmBoardSnapshot>,
     board_etag: String,
@@ -430,6 +435,11 @@ pub struct SwarmBoardView {
     flash: Option<(i64, u64)>,
     flash_gen: u64,
     stick: bool,
+    /// Whether the feed is scrolled more than `LATEST_FROM_PX` above its end, which shows "Latest".
+    far_up: bool,
+    /// The feed's scroll range as last drawn: a range that is unchanged while the reader is far from the end means
+    /// they moved (a scrollbar drag), not that posts arrived.
+    range_seen: f32,
     in_flight: Option<Instant>,
     pending_focus: bool,
     clear_search: bool,
@@ -451,27 +461,33 @@ impl SwarmBoardView {
                 cx.notify();
             }
         });
-        let observe = cx.observe(&state, |_, _, cx| cx.notify());
+        let observe = cx.observe(&state, |this: &mut Self, _, cx| {
+            this.follow_conversation(cx);
+            cx.notify();
+        });
         let _poll = cx.spawn_in(window, async move |this: WeakEntity<Self>, cx| {
             loop {
                 cx.background_executor().timer(POLL).await;
                 if this.upgrade().is_none() {
                     break;
                 }
-                let _ = this.update_in(cx, |this, window, cx| {
-                    if window.is_window_active() {
+                let _ = this.update(cx, |this, cx| {
+                    if this.in_view(cx) {
                         this.poll_now(cx);
                     }
                 });
             }
         });
+        let focus = cx.focus_handle();
+        let keep = keep_focus_within(&focus, window, cx);
         Self {
             state,
             sink,
-            focus: cx.focus_handle(),
+            focus,
             scroll: ScrollHandle::new(),
             search,
             host_id: String::new(),
+            session_id: String::new(),
             open: false,
             snap: None,
             board_etag: String::new(),
@@ -490,6 +506,8 @@ impl SwarmBoardView {
             flash: None,
             flash_gen: 0,
             stick: false,
+            far_up: false,
+            range_seen: 0.,
             in_flight: None,
             pending_focus: false,
             clear_search: false,
@@ -498,7 +516,7 @@ impl SwarmBoardView {
             on_poll_member: None,
             _flash_task: None,
             _poll,
-            _subscriptions: vec![typed, observe],
+            _subscriptions: vec![typed, observe, keep],
         }
     }
 
@@ -512,17 +530,14 @@ impl SwarmBoardView {
 
     /// Opens the board on a session's swarm, optionally on one channel (`/swarm board --channel x`).
     pub fn set_host(&mut self, host_id: String, initial_channel: Option<String>, cx: &mut Context<Self>) {
-        if host_id != self.host_id {
-            self.snap = None;
-            self.board_etag.clear();
-            self.filter = BoardFilter::default();
-            self.clear_search = true;
-            self.opened_posts.clear();
-            self.tab = BoardTab::Feed;
-            self.tab_picked = false;
-            self.in_flight = None;
+        let session_id = self.session_of(&host_id, cx);
+        if host_id != self.host_id || session_id != self.session_id {
+            self.start_over();
         }
+        self.show_killed = false;
+        self.flash = None;
         self.host_id = host_id;
+        self.session_id = session_id;
         if let Some(channel) = initial_channel.map(|c| c.trim().to_string()).filter(|c| !c.is_empty()) {
             self.filter.channel = channel;
             self.tab = BoardTab::Feed;
@@ -535,6 +550,85 @@ impl SwarmBoardView {
         self.pending_focus = true;
         self.poll_now(cx);
         cx.notify();
+    }
+
+    pub fn focus_handle(&self) -> &FocusHandle {
+        &self.focus
+    }
+
+    pub fn host_id(&self) -> &str {
+        &self.host_id
+    }
+
+    pub fn snapshot(&self) -> Option<&SwarmBoardSnapshot> {
+        self.snap.as_ref()
+    }
+
+    pub fn is_following(&self) -> bool {
+        self.follow
+    }
+
+    pub fn shows_latest(&self) -> bool {
+        self.far_up && self.on_feed()
+    }
+
+    pub fn query(&self) -> &str {
+        &self.filter.query
+    }
+
+    pub fn member_open(&self) -> bool {
+        self.member.is_some()
+    }
+
+    pub fn showing_stopped(&self) -> bool {
+        self.show_killed
+    }
+
+    fn session_of(&self, host_id: &str, cx: &App) -> String {
+        self.state.read(cx).session(host_id).map(|s| s.session_id.clone()).unwrap_or_default()
+    }
+
+    /// Everything read for one conversation's swarm, dropped when the board is pointed at another.
+    fn start_over(&mut self) {
+        self.snap = None;
+        self.board_etag.clear();
+        self.filter = BoardFilter::default();
+        self.clear_search = true;
+        self.opened_posts.clear();
+        self.tab = BoardTab::Feed;
+        self.tab_picked = false;
+        self.in_flight = None;
+        self.offline = false;
+        self.far_up = false;
+        self.show_killed = false;
+        self.flash = None;
+        self.leave_member();
+        self.opened_details.clear();
+    }
+
+    /// A `/resume` or `/clear` while the board is open moves the host to another conversation: the board reads that
+    /// conversation's swarm from scratch (`resetBoardForSession`).
+    fn follow_conversation(&mut self, cx: &mut Context<Self>) {
+        if self.host_id.is_empty() {
+            return;
+        }
+        let session_id = self.session_of(&self.host_id, cx);
+        if session_id == self.session_id {
+            return;
+        }
+        self.session_id = session_id;
+        self.start_over();
+        self.follow = true;
+        self.stick = true;
+        self.poll_now(cx);
+    }
+
+    /// Whether anyone can see the board: open, its tab in front, and the window shown and not minimized
+    /// (`document.hidden || away()` in chat.js). Another window in front does not stop it, so a board on a second
+    /// monitor stays live.
+    pub fn in_view(&self, cx: &App) -> bool {
+        let state = self.state.read(cx);
+        self.open && state.window_visible && state.shown_hosts().contains(&self.host_id.as_str())
     }
 
     pub fn set_callbacks(&mut self, on_close: CloseCallback, on_poll_board: BoardPoll, on_poll_member: MemberPoll) {
@@ -615,7 +709,7 @@ impl SwarmBoardView {
         self.state.read(cx).session(&self.host_id).is_some_and(|s| s.host_exited)
     }
 
-    fn poll_now(&mut self, cx: &mut Context<Self>) {
+    pub fn poll_now(&mut self, cx: &mut Context<Self>) {
         if !self.open || self.host_id.is_empty() {
             return;
         }
@@ -730,13 +824,52 @@ impl SwarmBoardView {
         cx.notify();
     }
 
+    /// Every post of the snapshot the filters let through. The daemon sends the newest 400 at most and says how many it
+    /// left out, which the feed says above them; nothing more is dropped here, so any post on the board can be cited.
     fn shown_posts(&self) -> Vec<&SwarmPost> {
         let Some(snap) = &self.snap else { return Vec::new() };
-        let mut shown = filter_posts(&snap.posts, &self.filter);
-        if shown.len() > POSTS_SHOWN {
-            shown.drain(..shown.len() - POSTS_SHOWN);
+        filter_posts(&snap.posts, &self.filter)
+    }
+
+    fn on_feed(&self) -> bool {
+        self.member.is_none() && self.tab == BoardTab::Feed && self.snap.as_ref().is_some_and(|s| s.exists)
+    }
+
+    fn distance_from_end(&self) -> f32 {
+        f32::from(self.scroll.max_offset().y) + f32::from(self.scroll.offset().y)
+    }
+
+    /// The feed's scroll handler in chat.js: more than `LATEST_FROM_PX` from the end stops following and shows
+    /// "Latest"; back within it hides "Latest" again. `true` when that changed anything.
+    fn track_scroll(&mut self) -> bool {
+        let far = self.on_feed() && self.distance_from_end() > LATEST_FROM_PX;
+        let mut changed = far != self.far_up;
+        self.far_up = far;
+        if far && self.follow {
+            self.follow = false;
+            changed = true;
         }
-        shown
+        changed
+    }
+
+    /// Esc on the board (`chat.js`): a search being typed is cleared first, then a member's transcript goes back to
+    /// the board, then the board closes.
+    pub fn escape(&mut self, search_focused: bool, cx: &mut Context<Self>) {
+        if search_focused && !self.filter.query.is_empty() {
+            self.filter.query.clear();
+            self.clear_search = true;
+            self.stick = self.follow;
+            cx.notify();
+        } else if self.member.is_some() {
+            self.close_member(cx);
+        } else {
+            self.close(cx);
+        }
+    }
+
+    /// Alt+S, which opened the board from the chat, closes it from the board.
+    pub fn toggle_closed(&mut self, cx: &mut Context<Self>) {
+        self.close(cx);
     }
 
     fn act(
@@ -757,20 +890,20 @@ impl SwarmBoardView {
 
     fn state_color(state: &str, p: &DeckPalette) -> Hsla {
         match state {
-            "working" => p.blue,
-            "done" => p.green,
-            "failed" | "quota" => p.red,
-            _ => p.fg2,
+            "working" => p.chat_accent,
+            "done" => p.chat_green,
+            "failed" | "quota" => p.chat_red,
+            _ => p.chat_fg2,
         }
     }
 
     fn state_dot(state: &str, p: &DeckPalette) -> Div {
         match state {
-            "waiting" => div().flex_none().size(px(8.)).rounded_full().border_1().border_color(p.fg2),
-            "working" => dot(p.blue, 8.),
-            "done" => dot(p.green, 8.),
-            "failed" | "quota" => dot(p.red, 8.),
-            _ => dot(p.fg3, 8.),
+            "waiting" => div().flex_none().size(px(8.)).rounded_full().border_1().border_color(p.chat_fg2),
+            "working" => dot(p.chat_accent, 8.),
+            "done" => dot(p.chat_green, 8.),
+            "failed" | "quota" => dot(p.chat_red, 8.),
+            _ => dot(p.chat_fg3, 8.),
         }
     }
 
@@ -790,23 +923,24 @@ impl SwarmBoardView {
     fn header(&self, ended: bool, p: &DeckPalette, cx: &mut Context<Self>) -> Div {
         let exists = self.snap.as_ref().is_some_and(|s| s.exists);
         let (mode, word) = if self.offline {
-            (p.amber, "Reconnecting")
+            (p.chat_amber, "Reconnecting")
         } else if !exists {
-            (p.blue, "Watching")
+            (p.chat_accent, "Watching")
         } else if ended {
-            (p.fg3, "Ended")
+            (p.chat_fg3, "Ended")
         } else {
-            (p.green, "Live")
+            (p.chat_green, "Live")
         };
         let title = self.snap.as_ref().filter(|s| s.exists && !s.title.is_empty()).map(|s| s.title.clone()).unwrap_or_else(|| "Swarm".into());
-        let mut head = div().flex_none().border_b_1().border_color(p.border).bg(p.chat_bg).px_4().pt_3().child(
+        let frame = |content: Div| div().flex_none().border_b_1().border_color(p.chat_line).bg(p.chat_bg).pt_3().child(inner(content));
+        let mut head = div().child(
             div()
                 .flex()
                 .items_center()
                 .gap(px(10.))
                 .min_w_0()
                 .child(div().min_w_0().truncate().text_base().font_weight(FontWeight::SEMIBOLD).child(title))
-                .child(div().flex().flex_none().items_center().gap(px(6.)).text_xs().text_color(p.fg2).child(dot(mode, 8.)).child(word))
+                .child(div().flex().flex_none().items_center().gap(px(6.)).text_xs().text_color(p.chat_fg2).child(dot(mode, 8.)).child(word))
                 .child(div().flex_1())
                 .child(button("sd-sb-refresh", "Refresh", Tone::Plain, true, self.act(cx, |this, _, cx| this.refresh(cx))))
                 .child(
@@ -816,10 +950,10 @@ impl SwarmBoardView {
                         .child(button("sd-sb-close", "×", Tone::Ghost, true, self.act(cx, |this, _, cx| this.close(cx)))),
                 ),
         );
-        let Some(snap) = self.snap.as_ref().filter(|s| s.exists) else { return head.pb_3() };
-        head = head.child(div().mt_1().text_sm().text_color(p.fg3).child(header_meta(snap, ended)));
+        let Some(snap) = self.snap.as_ref().filter(|s| s.exists) else { return frame(head.pb_3()) };
+        head = head.child(div().mt_1().text_sm().text_color(p.chat_fg3).child(header_meta(snap, ended)));
         if self.member.is_some() {
-            return head.pb_3();
+            return frame(head.pb_3());
         }
         let total = post_total(snap);
         let live = snap.members.iter().filter(|m| !m.killed).count();
@@ -845,18 +979,18 @@ impl SwarmBoardView {
                     .py(px(6.))
                     .rounded_t_md()
                     .border_b_2()
-                    .border_color(if active { p.blue } else { gpui_kit::transparent_black() })
+                    .border_color(if active { p.chat_accent } else { gpui_kit::transparent_black() })
                     .text_sm()
-                    .text_color(if active { p.fg } else { p.fg2 })
+                    .text_color(if active { p.chat_fg } else { p.chat_fg2 })
                     .when(active, |d| d.font_weight(FontWeight::SEMIBOLD))
                     .hover(|s| s.bg(p.chat_tint))
                     .cursor_pointer()
                     .child(label)
-                    .when(count > 0, |d| d.child(div().text_xs().text_color(p.fg3).child(count.to_string())))
+                    .when(count > 0, |d| d.child(div().text_xs().text_color(p.chat_fg3).child(count.to_string())))
                     .on_click(cx.listener(move |this, _, _, cx| this.pick_tab(tab, cx))),
             );
         }
-        head.child(tabs)
+        frame(head.child(tabs))
     }
 
     fn picker(
@@ -915,7 +1049,7 @@ impl SwarmBoardView {
             .pb(px(10.))
             .mb_3()
             .border_b_1()
-            .border_color(p.border)
+            .border_color(p.chat_line)
             .child(Input::new(&self.search).cleanable(true))
             .child(
                 div()
@@ -939,6 +1073,9 @@ impl SwarmBoardView {
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.follow = !this.follow;
                                 this.stick = this.follow;
+                                if this.follow {
+                                    this.far_up = false;
+                                }
                                 cx.notify();
                             })),
                     ),
@@ -949,7 +1086,7 @@ impl SwarmBoardView {
                 div()
                     .pb_2()
                     .text_sm()
-                    .text_color(p.fg3)
+                    .text_color(p.chat_fg3)
                     .child(format!("Showing the newest {} of {} posts.", snap.posts.len(), snap.total_posts))
                     .into_any_element(),
             );
@@ -964,7 +1101,7 @@ impl SwarmBoardView {
                     .items_center()
                     .gap(px(10.))
                     .py_8()
-                    .child(div().text_sm().text_color(p.fg3).child(if filtered {
+                    .child(div().text_sm().text_color(p.chat_fg3).child(if filtered {
                         "No posts match the current filters."
                     } else {
                         "No board posts yet."
@@ -993,16 +1130,16 @@ impl SwarmBoardView {
                 .mb(px(6.))
                 .text_sm()
                 .child(div().font_weight(FontWeight::SEMIBOLD).child(if post.agent.is_empty() { "unnamed".to_string() } else { post.agent.clone() }))
-                .when(!post.channel.is_empty() && post.channel != "main", |d| d.child(pill(format!("#{}", post.channel), p.fg2, p.chat_tint)))
-                .when(!to.is_empty(), |d| d.child(div().text_color(p.fg2).child(format!("→ {}", to.join(" ")))))
-                .child(div().font_family(crate::theme::mono_font()).text_xs().text_color(p.fg3).child(format!("#{seq}")));
+                .when(!post.channel.is_empty() && post.channel != "main", |d| d.child(pill(format!("#{}", post.channel), p.chat_fg2, p.chat_tint)))
+                .when(!to.is_empty(), |d| d.child(div().text_color(p.chat_fg2).child(format!("→ {}", to.join(" ")))))
+                .child(div().font_family(crate::theme::mono_font()).text_xs().text_color(p.chat_fg3).child(format!("#{seq}")));
             if let Some(at) = local_time(post.timestamp.as_deref()) {
                 head = head.child(
                     div()
                         .id(SharedString::from(format!("sd-sb-time-{seq}")))
                         .ml_auto()
                         .text_xs()
-                        .text_color(p.fg3)
+                        .text_color(p.chat_fg3)
                         .tooltip(tip(at.format("%A, %B %-d, %Y at %-I:%M %p").to_string()))
                         .child(time_label(at, now)),
                 );
@@ -1015,7 +1152,7 @@ impl SwarmBoardView {
                 .rounded_xl()
                 .bg(p.chat_raised)
                 .border_1()
-                .border_color(if flashing { p.blue } else { gpui_kit::transparent_black() })
+                .border_color(if flashing { p.chat_accent } else { gpui_kit::transparent_black() })
                 .child(head);
             if post_folds(&post.text) {
                 let open = self.opened_posts.contains(&seq);
@@ -1026,7 +1163,7 @@ impl SwarmBoardView {
                         .gap_2()
                         .cursor_pointer()
                         .text_sm()
-                        .text_color(p.fg2)
+                        .text_color(p.chat_fg2)
                         .child(if open { "▾" } else { "▸" })
                         .child(div().min_w_0().child(thought_gist(&post.text)))
                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -1074,8 +1211,8 @@ impl SwarmBoardView {
                     .child(div().min_w_0().font_weight(FontWeight::SEMIBOLD).child(row.name.clone()))
                     .child(div().ml_auto().text_xs().text_color(Self::state_color(state, p)).child(state)),
             )
-            .when(!row.description.is_empty(), |d| d.child(div().pl_4().text_sm().text_color(p.fg2).child(row.description.clone())))
-            .when(!row.activity.is_empty(), |d| d.child(div().pl_4().text_xs().text_color(p.fg3).truncate().child(row.activity.clone())));
+            .when(!row.description.is_empty(), |d| d.child(div().pl_4().text_sm().text_color(p.chat_fg2).child(row.description.clone())))
+            .when(!row.activity.is_empty(), |d| d.child(div().pl_4().text_xs().text_color(p.chat_fg3).truncate().child(row.activity.clone())));
         if let Some(m) = row.member.clone().filter(|m| !m.conversation.is_empty()) {
             el = el.cursor_pointer().hover(|s| s.bg(p.chat_tint_strong)).on_click(cx.listener(move |this, _, _, cx| {
                 this.open_member(m.name.clone(), m.conversation.clone(), m.role.clone(), m.model.clone(), cx)
@@ -1098,11 +1235,11 @@ impl SwarmBoardView {
                     .gap_2()
                     .child(div().flex_1().font_weight(FontWeight::SEMIBOLD).child(if goal.title.is_empty() { "Swarm goal".to_string() } else { goal.title.clone() }))
                     .when(ov.tasks_total > 0, |d| {
-                        d.child(div().text_sm().text_color(p.fg2).child(format!("{} of {} tasks done", ov.tasks_done, ov.tasks_total)))
+                        d.child(div().text_sm().text_color(p.chat_fg2).child(format!("{} of {} tasks done", ov.tasks_done, ov.tasks_total)))
                     }),
             );
             if !goal.line.is_empty() {
-                c = c.child(div().mt_1().text_sm().text_color(p.fg2).child(goal.line.clone()));
+                c = c.child(div().mt_1().text_sm().text_color(p.chat_fg2).child(goal.line.clone()));
             }
             if ov.tasks_total > 0 {
                 let fraction = ov.tasks_done as f32 / ov.tasks_total as f32;
@@ -1112,7 +1249,7 @@ impl SwarmBoardView {
                             .h_full()
                             .w(relative(fraction))
                             .rounded_full()
-                            .bg(if ov.tasks_done == ov.tasks_total { p.green } else { p.blue }),
+                            .bg(if ov.tasks_done == ov.tasks_total { p.chat_green } else { p.chat_accent }),
                     ),
                 );
             }
@@ -1130,7 +1267,7 @@ impl SwarmBoardView {
                     .rounded_lg()
                     .bg(p.chat_raised)
                     .border_1()
-                    .border_color(p.red)
+                    .border_color(p.chat_red)
                     .child(
                         div()
                             .flex_1()
@@ -1140,8 +1277,8 @@ impl SwarmBoardView {
                             .items_baseline()
                             .gap_x_2()
                             .child(div().font_weight(FontWeight::SEMIBOLD).child(m.name.clone()))
-                            .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(p.red).child(if m.fail_kind == "quota" { "quota" } else { "error" }))
-                            .when(!m.fail_text.is_empty(), |d| d.child(div().w_full().text_sm().text_color(p.fg2).child(m.fail_text.clone()))),
+                            .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(p.chat_red).child(if m.fail_kind == "quota" { "quota" } else { "error" }))
+                            .when(!m.fail_text.is_empty(), |d| d.child(div().w_full().text_sm().text_color(p.chat_fg2).child(m.fail_text.clone()))),
                     );
                 if !m.conversation.is_empty() {
                     let m = m.clone();
@@ -1167,9 +1304,9 @@ impl SwarmBoardView {
                             .items_baseline()
                             .gap_2()
                             .child(div().flex_1().font_weight(FontWeight::SEMIBOLD).child(title))
-                            .when(!th.rows.is_empty(), |d| d.child(div().text_sm().text_color(p.fg2).child(format!("{}/{} done", th.done, th.rows.len())))),
+                            .when(!th.rows.is_empty(), |d| d.child(div().text_sm().text_color(p.chat_fg2).child(format!("{}/{} done", th.done, th.rows.len())))),
                     )
-                    .when(!th.goal.is_empty(), |d| d.child(div().mt_1().text_sm().text_color(p.fg2).child(th.goal.clone())))
+                    .when(!th.goal.is_empty(), |d| d.child(div().mt_1().text_sm().text_color(p.chat_fg2).child(th.goal.clone())))
                     .child(list)
                     .into_any_element(),
             );
@@ -1215,7 +1352,7 @@ impl SwarmBoardView {
         }
         let shown = sort_members(&snap.members, self.show_killed);
         if shown.is_empty() {
-            out.push(div().text_sm().text_color(p.fg3).child("No active members.").into_any_element());
+            out.push(div().text_sm().text_color(p.chat_fg3).child("No active members.").into_any_element());
             return out;
         }
         for (i, m) in shown.into_iter().enumerate() {
@@ -1228,9 +1365,9 @@ impl SwarmBoardView {
                 .min_w_0()
                 .child(Self::state_dot(st, p))
                 .child(div().font_weight(FontWeight::SEMIBOLD).child(m.name.clone()))
-                .when(!m.role.is_empty() && m.role != "worker", |d| d.child(pill(m.role.clone(), p.fg2, p.chat_tint)))
-                .when(!m.workspace_mode.is_empty() && m.workspace_mode != "inherit", |d| d.child(pill(m.workspace_mode.clone(), p.fg2, p.chat_tint)))
-                .when(!m.model.is_empty(), |d| d.child(div().text_xs().text_color(p.fg3).child(short_model(&m.model))));
+                .when(!m.role.is_empty() && m.role != "worker", |d| d.child(pill(m.role.clone(), p.chat_fg2, p.chat_tint)))
+                .when(!m.workspace_mode.is_empty() && m.workspace_mode != "inherit", |d| d.child(pill(m.workspace_mode.clone(), p.chat_fg2, p.chat_tint)))
+                .when(!m.model.is_empty(), |d| d.child(div().text_xs().text_color(p.chat_fg3).child(short_model(&m.model))));
             if !m.conversation.is_empty() {
                 let m2 = m.clone();
                 top = top.child(div().ml_auto().child(button(SharedString::from(format!("sd-sb-inspect-{i}")), "Inspect", Tone::Plain, true, self.act(cx, move |this, _, cx| {
@@ -1250,9 +1387,9 @@ impl SwarmBoardView {
                 parts.push(format!("{} unread", m.unread));
             }
             let meta_color = match st {
-                "working" => p.fg,
-                "failed" | "quota" => p.red,
-                _ => p.fg2,
+                "working" => p.chat_fg,
+                "failed" | "quota" => p.chat_red,
+                _ => p.chat_fg2,
             };
             let mut card = div()
                 .mb(px(10.))
@@ -1271,14 +1408,14 @@ impl SwarmBoardView {
                         .id(SharedString::from(format!("sd-sb-activity-{i}")))
                         .pl_4()
                         .text_sm()
-                        .text_color(p.fg2)
+                        .text_color(p.chat_fg2)
                         .truncate()
                         .tooltip(tip(m.activity.clone()))
                         .child(m.activity.clone()),
                 );
             }
             if !ended && !m.killed && m.failed && !m.fail_text.is_empty() {
-                card = card.child(div().pl_4().text_xs().text_color(p.red).child(m.fail_text.clone()));
+                card = card.child(div().pl_4().text_xs().text_color(p.chat_red).child(m.fail_text.clone()));
             }
             out.push(card.into_any_element());
         }
@@ -1295,7 +1432,7 @@ impl SwarmBoardView {
             .min_w_0()
             .cursor_pointer()
             .text_sm()
-            .text_color(p.fg2)
+            .text_color(p.chat_fg2)
             .child(if open { "▾" } else { "▸" })
             .children(parts)
             .on_click(cx.listener(move |this, _, _, cx| this.toggle_detail(k.clone(), cx)))
@@ -1333,7 +1470,7 @@ impl SwarmBoardView {
                 .pb(px(10.))
                 .mb_3()
                 .border_b_1()
-                .border_color(p.border)
+                .border_color(p.chat_line)
                 .child(
                     div()
                         .id("sd-sb-back-wrap")
@@ -1353,14 +1490,14 @@ impl SwarmBoardView {
                                 .items_center()
                                 .gap_2()
                                 .child(div().font_weight(FontWeight::SEMIBOLD).child(name))
-                                .when(!role.is_empty() && role != "worker", |d| d.child(pill(role.clone(), p.fg2, p.chat_tint)))
+                                .when(!role.is_empty() && role != "worker", |d| d.child(pill(role.clone(), p.chat_fg2, p.chat_tint)))
                                 .when_some(st, |d, st| d.child(div().text_xs().text_color(Self::state_color(st, p)).child(st))),
                         )
-                        .child(div().text_xs().text_color(p.fg3).child(sub.join(" · "))),
+                        .child(div().text_xs().text_color(p.chat_fg3).child(sub.join(" · "))),
                 )
                 .into_any_element(),
         ];
-        let note = |text: &str| div().text_sm().text_color(p.fg3).child(text.to_string()).into_any_element();
+        let note = |text: &str| div().text_sm().text_color(p.chat_fg3).child(text.to_string()).into_any_element();
         let Some(t) = loaded else {
             out.push(note(if self.member_snap == MemberSnap::Missing { "Member transcript not found." } else { "Loading transcript…" }));
             return out;
@@ -1375,8 +1512,8 @@ impl SwarmBoardView {
             match item {
                 SwarmMemberItem::User { index, text, .. } | SwarmMemberItem::System { index, text, .. } => {
                     let label = if matches!(item, SwarmMemberItem::User { .. }) { "Prompt" } else { "System" };
-                    let tag = div().flex_none().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(p.fg2).child(label);
-                    let body = div().mt_1().text_sm().text_color(p.fg2).whitespace_normal().child(text.clone());
+                    let tag = div().flex_none().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(p.chat_fg2).child(label);
+                    let body = div().mt_1().text_sm().text_color(p.chat_fg2).whitespace_normal().child(text.clone());
                     let mut boxed = div().mb(px(10.)).px_4().py_3().rounded_xl().bg(p.chat_raised);
                     if post_folds(text) {
                         let key = format!("in:{}", key_base(*index));
@@ -1401,7 +1538,7 @@ impl SwarmBoardView {
                         div()
                             .mb(px(10.))
                             .text_sm()
-                            .text_color(p.red)
+                            .text_color(p.chat_red)
                             .child(if text.is_empty() { "Error".to_string() } else { text.clone() })
                             .into_any_element(),
                     );
@@ -1417,13 +1554,13 @@ impl SwarmBoardView {
                             open,
                             vec![
                                 div().font_weight(FontWeight::SEMIBOLD).child("Thinking").into_any_element(),
-                                div().min_w_0().truncate().text_color(p.fg3).child(gist).into_any_element(),
+                                div().min_w_0().truncate().text_color(p.chat_fg3).child(gist).into_any_element(),
                             ],
                             p,
                             cx,
                         ));
                         if open {
-                            block = block.child(div().mt_1().pl_4().text_sm().text_color(p.fg2).child(thinking.clone()));
+                            block = block.child(div().mt_1().pl_4().text_sm().text_color(p.chat_fg2).child(thinking.clone()));
                         }
                         out.push(block.into_any_element());
                     }
@@ -1432,20 +1569,31 @@ impl SwarmBoardView {
                         let open = self.opened_details.contains(&key);
                         let failed = c.status.eq_ignore_ascii_case("error");
                         let mut parts = vec![
-                            div().flex_none().font_family(crate::theme::mono_font()).text_color(if failed { p.red } else { p.fg }).child(if c.name.is_empty() { "tool".to_string() } else { c.name.clone() }).into_any_element(),
-                            div().min_w_0().truncate().text_color(p.fg2).child(c.brief.clone()).into_any_element(),
+                            div()
+                                .flex_none()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(if failed { p.chat_red } else { p.chat_fg })
+                                .child(if c.name.is_empty() { "tool".to_string() } else { c.name.clone() })
+                                .into_any_element(),
+                            div().min_w_0().truncate().font_family(crate::theme::mono_font()).text_color(p.chat_fg2).child(c.brief.clone()).into_any_element(),
                         ];
                         if !c.status.is_empty() && !c.status.eq_ignore_ascii_case("done") {
-                            parts.push(div().flex_none().ml_auto().text_xs().text_color(if failed { p.red } else { p.fg3 }).child(c.status.to_lowercase()).into_any_element());
+                            parts.push(div().flex_none().ml_auto().text_xs().text_color(if failed { p.chat_red } else { p.chat_fg3 }).child(c.status.to_lowercase()).into_any_element());
                         }
-                        let mut block = div().mb_2().child(self.fold_head(key, open, parts, p, cx));
+                        let mut block = div().mb_2().child(self.fold_head(key.clone(), open, parts, p, cx));
                         if open {
-                            let pre = |text: &str, color: Hsla| {
+                            let pre = |id: String, text: &str, color: Hsla, error: bool| {
                                 div()
-                                    .mt_1()
-                                    .p_2()
-                                    .rounded_md()
+                                    .id(SharedString::from(id))
+                                    .mt_2()
+                                    .px_3()
+                                    .py(px(10.))
+                                    .max_h(px(PRE_MAX_PX))
+                                    .overflow_y_scroll()
+                                    .rounded(px(10.))
                                     .bg(p.chat_tint)
+                                    .border_1()
+                                    .border_color(if error { p.chat_red } else { gpui_kit::transparent_black() })
                                     .font_family(crate::theme::mono_font())
                                     .text_xs()
                                     .text_color(color)
@@ -1453,13 +1601,13 @@ impl SwarmBoardView {
                             };
                             let mut body = div().pl_4();
                             if !c.args.is_empty() {
-                                body = body.child(pre(&c.args, p.fg2));
+                                body = body.child(pre(format!("sd-sb-args-{conv}-{key}"), &c.args, p.chat_fg2, false));
                             }
                             if !c.output.is_empty() {
-                                body = body.child(pre(&c.output, if failed { p.red } else { p.fg2 }));
+                                body = body.child(pre(format!("sd-sb-out-{conv}-{key}"), &c.output, if failed { p.chat_red } else { p.chat_fg2 }, failed));
                             }
                             if c.args.is_empty() && c.output.is_empty() {
-                                body = body.child(div().mt_1().text_xs().text_color(p.fg3).child(if c.status.is_empty() { "No output recorded".to_string() } else { c.status.clone() }));
+                                body = body.child(div().mt_1().text_xs().text_color(p.chat_fg3).child(if c.status.is_empty() { "No output recorded".to_string() } else { c.status.clone() }));
                             }
                             block = block.child(body);
                         }
@@ -1508,7 +1656,7 @@ impl Render for SwarmBoardView {
                     } else {
                         "Looking for this conversation’s swarm…"
                     }))
-                    .when(found, |d| d.child(div().text_sm().text_color(p.fg3).child("Start one with /swarm <task>. Watching for a swarm…")))
+                    .when(found, |d| d.child(div().text_sm().text_color(p.chat_fg3).child("Start one with /swarm <task>. Watching for a swarm…")))
                     .into_any_element(),
             ]
         } else {
@@ -1522,13 +1670,17 @@ impl Render for SwarmBoardView {
         if self.stick && !sticks {
             self.stick = false;
         }
+        let range = f32::from(self.scroll.max_offset().y);
         if self.stick && !children.is_empty() {
             self.stick = false;
-            self.scroll.scroll_to_item(children.len() - 1);
+            self.far_up = false;
+            self.scroll.scroll_to_bottom();
+        } else if (range - self.range_seen).abs() < 0.5 {
+            self.track_scroll();
         }
-        let on_feed = self.member.is_none() && exists && self.tab == BoardTab::Feed;
-        let below = f32::from(self.scroll.max_offset().y) + f32::from(self.scroll.offset().y);
-        let latest = on_feed && !self.follow && below > LATEST_FROM_PX;
+        self.range_seen = range;
+        let latest = self.on_feed() && self.far_up && !self.follow;
+        let children: Vec<AnyElement> = children.into_iter().map(|c| inner(c).into_any_element()).collect();
 
         div()
             .id("sd-swarm-board")
@@ -1538,13 +1690,15 @@ impl Render for SwarmBoardView {
             .bg(p.chat_bg)
             .text_color(p.chat_fg)
             .track_focus(&self.focus)
-            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
-                if is_escape(ev) {
-                    if this.member.is_some() {
-                        this.close_member(cx);
-                    } else {
-                        this.close(cx);
-                    }
+            .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                let k = &ev.keystroke;
+                let m = &k.modifiers;
+                if k.key == "s" && m.alt && !m.control && !m.shift && !m.platform {
+                    this.toggle_closed(cx);
+                    cx.stop_propagation();
+                } else if is_escape(ev) {
+                    let search_focused = this.search.read(cx).focus_handle(cx).is_focused(window);
+                    this.escape(search_focused, cx);
                     cx.stop_propagation();
                 }
             }))
@@ -1560,25 +1714,41 @@ impl Render for SwarmBoardView {
                             .size_full()
                             .overflow_y_scroll()
                             .track_scroll(&self.scroll)
-                            .px_4()
                             .pt(px(14.))
                             .pb_6()
-                            .on_scroll(cx.listener(|this, ev: &ScrollEvent, _, cx| {
-                                if ev.delta.pixel_delta(px(20.)).y > px(0.) && this.follow && this.tab == BoardTab::Feed {
-                                    this.follow = false;
-                                    cx.notify();
-                                }
+                            .on_scroll(cx.listener(|_, _: &ScrollEvent, window, cx| {
+                                cx.on_next_frame(window, |this, _, cx| {
+                                    if this.track_scroll() {
+                                        cx.notify();
+                                    }
+                                });
                             }))
                             .children(children),
                     )
+                    .child(Scrollbar::vertical(&self.scroll))
                     .when(latest, |d| {
                         d.child(
                             div().absolute().bottom(px(18.)).left_0().right_0().flex().justify_center().child(
-                                Button::new("sd-sb-latest").label("Latest").small().on_click(cx.listener(|this, _, _, cx| {
-                                    this.follow = true;
-                                    this.stick = true;
-                                    cx.notify();
-                                })),
+                                div()
+                                    .id("sd-sb-latest")
+                                    .px(px(14.))
+                                    .py(px(6.))
+                                    .rounded_full()
+                                    .bg(p.chat_over)
+                                    .border_1()
+                                    .border_color(p.chat_edge)
+                                    .shadow_md()
+                                    .text_sm()
+                                    .text_color(p.chat_fg)
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(p.chat_raised))
+                                    .child("Latest")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.follow = true;
+                                        this.stick = true;
+                                        this.far_up = false;
+                                        cx.notify();
+                                    })),
                             ),
                         )
                     }),
@@ -1735,6 +1905,259 @@ mod tests {
         posted.total_posts = 1;
         assert!(header_meta(&posted, true).ends_with("1 post"));
         assert!(!has_plan(&SwarmBoardSnapshot { plan: Some(SwarmPlan::default()), ..SwarmBoardSnapshot::default() }));
+    }
+
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use gpui_kit::{Modifiers, ScrollDelta, ScrollEvent, size};
+    use gpui_test::{TestAppContext, VisualTestContext};
+    use sd_protocol::{DesktopSessionEntry, DesktopSnapshot};
+
+    #[derive(Clone, Default)]
+    struct Count(Arc<AtomicUsize>);
+
+    impl Count {
+        fn bump(&self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+
+        fn get(&self) -> usize {
+            self.0.load(Ordering::SeqCst)
+        }
+    }
+
+    struct Board {
+        view: Entity<SwarmBoardView>,
+        state: Entity<AppState>,
+        closes: Count,
+        polls: Count,
+    }
+
+    fn entry(session: &str) -> DesktopSessionEntry {
+        DesktopSessionEntry {
+            host_id: "h1".into(),
+            session_id: session.into(),
+            name: "h1".into(),
+            provider: "Agy".into(),
+            kind: "chat".into(),
+            port: 4101,
+            token: "t".into(),
+            ..Default::default()
+        }
+    }
+
+    fn sessions(state: &Entity<AppState>, session: &str, cx: &mut VisualTestContext) {
+        state.update(cx, |s, cx| {
+            s.apply_snapshot(DesktopSnapshot { sessions: vec![entry(session)], ..Default::default() });
+            cx.notify();
+        });
+        draw(cx);
+    }
+
+    fn draw(cx: &mut VisualTestContext) {
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        cx.run_until_parked();
+    }
+
+    fn many_posts(n: i64) -> SwarmBoardSnapshot {
+        SwarmBoardSnapshot {
+            exists: true,
+            etag: format!("e{n}"),
+            head: n,
+            total_posts: n as i32,
+            posts: (1..=n).map(|seq| post(seq, "worker-1", "main", &format!("post number {seq}"), &[], false)).collect(),
+            members: vec![member("worker-1", "worker", "working")],
+            ..SwarmBoardSnapshot::default()
+        }
+    }
+
+    fn board_window(app: &mut TestAppContext) -> (Board, &mut VisualTestContext) {
+        app.update(gpui_kit::init);
+        let (closes, polls) = (Count::default(), Count::default());
+        let (closed, polled) = (closes.clone(), polls.clone());
+        let (view, cx) = app.add_window_view(|window, cx| {
+            let state = cx.new(|_| {
+                let mut s = AppState::default();
+                s.apply_snapshot(DesktopSnapshot { sessions: vec![entry("s1")], ..Default::default() });
+                s
+            });
+            let mut view = SwarmBoardView::new(state, Arc::new(|_| {}), window, cx);
+            view.set_callbacks(
+                Arc::new(move || closed.bump()),
+                Arc::new(move |_| polled.bump()),
+                Arc::new(|_, _| {}),
+            );
+            view
+        });
+        cx.simulate_resize(size(px(1000.), px(700.)));
+        let state = view.read_with(cx, |v, _| v.state().clone());
+        view.update(cx, |v, cx| v.set_host("h1".into(), None, cx));
+        draw(cx);
+        (Board { view, state, closes, polls }, cx)
+    }
+
+    fn feed(b: &Board, snap: SwarmBoardSnapshot, cx: &mut VisualTestContext) {
+        b.view.update(cx, |v, cx| v.apply_board(snap, cx));
+        draw(cx);
+        draw(cx);
+    }
+
+    fn wheel(cx: &mut VisualTestContext, dy: f32) {
+        cx.simulate_event(ScrollEvent {
+            position: point(px(500.), px(450.)),
+            delta: ScrollDelta::Pixels(point(px(0.), px(dy))),
+            modifiers: Modifiers::default(),
+            ..Default::default()
+        });
+        cx.update(|window, cx| {
+            window.simulate_next_frame(cx);
+        });
+        draw(cx);
+    }
+
+    #[test]
+    fn esc_clears_the_search_then_leaves_a_member_then_closes_and_alt_s_closes_at_once() {
+        let mut app = TestAppContext::single();
+        let (b, cx) = board_window(&mut app);
+        feed(&b, many_posts(3), cx);
+        assert!(cx.update(|window, cx| b.view.read(cx).focus_handle().is_focused(window)), "the board takes the keyboard when it opens");
+
+        let search = b.view.read_with(cx, |v, _| v.search.clone());
+        cx.update(|window, cx| search.update(cx, |s, cx| s.focus(window, cx)));
+        draw(cx);
+        cx.simulate_input("worker");
+        draw(cx);
+        assert_eq!(b.view.read_with(cx, |v, _| v.query().to_string()), "worker", "control: a search is typed");
+
+        cx.simulate_keystrokes("escape");
+        draw(cx);
+        assert_eq!(b.view.read_with(cx, |v, _| v.query().to_string()), "", "the first Esc clears the search");
+        assert_eq!(search.read_with(cx, |s, _| s.value().to_string()), "", "and the box");
+        assert_eq!(b.closes.get(), 0, "and nothing else");
+
+        b.view.update(cx, |v, cx| v.open_member("worker-1".into(), "c-worker-1".into(), "worker".into(), String::new(), cx));
+        draw(cx);
+        assert!(b.view.read_with(cx, |v, _| v.member_open()), "control: a member's transcript is open");
+        cx.simulate_keystrokes("escape");
+        draw(cx);
+        assert!(b.view.read_with(cx, |v, _| !v.member_open()), "Esc goes back from the member to the board");
+        assert_eq!(b.closes.get(), 0);
+
+        cx.update(|window, cx| search.update(cx, |s, cx| s.focus(window, cx)));
+        draw(cx);
+        b.view.update(cx, |v, cx| v.pick_tab(BoardTab::Members, cx));
+        draw(cx);
+        assert!(cx.update(|window, cx| b.view.read(cx).focus_handle().is_focused(window)), "leaving the feed's search box, the board keeps the keyboard");
+        cx.simulate_keystrokes("escape");
+        draw(cx);
+        assert_eq!(b.closes.get(), 1, "then Esc closes the board");
+
+        b.view.update(cx, |v, cx| v.set_host("h1".into(), None, cx));
+        draw(cx);
+        cx.simulate_keystrokes("alt-s");
+        draw(cx);
+        assert_eq!(b.closes.get(), 2, "Alt+S, which opened it, closes it");
+    }
+
+    #[test]
+    fn a_board_whose_chat_moves_to_another_conversation_starts_over() {
+        let mut app = TestAppContext::single();
+        let (b, cx) = board_window(&mut app);
+        feed(&b, many_posts(5), cx);
+        b.view.update(cx, |v, cx| {
+            v.show_killed = true;
+            v.filter.channel = "main".into();
+            v.apply_poll_error(cx);
+        });
+        let polled = b.polls.get();
+
+        sessions(&b.state, "s1", cx);
+        assert!(b.view.read_with(cx, |v, _| v.snapshot().is_some()), "control: a snapshot of the same conversation keeps the board");
+
+        let search = b.view.read_with(cx, |v, _| v.search.clone());
+        cx.update(|window, cx| search.update(cx, |s, cx| s.focus(window, cx)));
+        draw(cx);
+        assert!(cx.update(|window, cx| search.read(cx).focus_handle(cx).is_focused(window)), "control: the search box has the caret");
+        sessions(&b.state, "s2", cx);
+        assert!(
+            cx.update(|window, cx| b.view.read(cx).focus_handle().is_focused(window)),
+            "the board takes the keyboard when the feed and its search box go"
+        );
+        b.view.read_with(cx, |v, _| {
+            assert!(v.snapshot().is_none(), "the old conversation's swarm is dropped");
+            assert!(v.filter.channel.is_empty() && !v.showing_stopped(), "with its filters and stopped members");
+            assert!(v.is_following());
+        });
+        assert!(b.polls.get() > polled, "and the new conversation's board is asked for at once");
+
+        feed(&b, many_posts(5), cx);
+        b.view.update(cx, |v, cx| {
+            v.show_killed = true;
+            v.jump_to(2, cx);
+        });
+        assert!(b.view.read_with(cx, |v, _| v.flash.is_some()), "control: a post is lit");
+        b.view.update(cx, |v, cx| v.set_host("h1".into(), None, cx));
+        b.view.read_with(cx, |v, _| {
+            assert!(!v.showing_stopped(), "opened again, stopped members are hidden again");
+            assert!(v.flash.is_none(), "and nothing is lit");
+            assert!(v.snapshot().is_some(), "the same conversation's board is kept");
+        });
+    }
+
+    #[test]
+    fn a_citation_jumps_to_any_post_on_the_board_past_the_newest_four_hundred() {
+        let mut app = TestAppContext::single();
+        let (b, cx) = board_window(&mut app);
+        feed(&b, many_posts(450), cx);
+        assert_eq!(b.view.read_with(cx, |v, _| v.shown_posts().len()), 450, "every post the daemon sent is shown");
+
+        b.view.update(cx, |v, cx| v.jump_to(5, cx));
+        draw(cx);
+        b.view.read_with(cx, |v, _| {
+            assert_eq!(v.flash.map(|(seq, _)| seq), Some(5), "the oldest posts can be cited too");
+            assert!(!v.is_following(), "a jump stops following");
+        });
+        assert!(b.view.read_with(cx, |v, _| v.distance_from_end()) > LATEST_FROM_PX, "and moves up to it");
+
+        b.view.update(cx, |v, cx| {
+            v.filter.agent = "nobody".into();
+            v.jump_to(440, cx);
+        });
+        b.view.read_with(cx, |v, _| {
+            assert_eq!(v.flash.map(|(seq, _)| seq), Some(440), "a post the filters hide clears them to show it");
+            assert!(v.filter.agent.is_empty());
+        });
+        b.view.update(cx, |v, cx| v.jump_to(9999, cx));
+        assert_eq!(b.view.read_with(cx, |v, _| v.flash.map(|(seq, _)| seq)), Some(440), "a post not on the board is no jump");
+    }
+
+    #[test]
+    fn scrolling_up_shows_latest_and_stops_following_and_scrolling_back_hides_it() {
+        let mut app = TestAppContext::single();
+        let (b, cx) = board_window(&mut app);
+        feed(&b, many_posts(80), cx);
+        assert!(b.view.read_with(cx, |v, _| v.distance_from_end()) < 1.0, "control: the feed opens at the newest post");
+        assert!(b.view.read_with(cx, |v, _| v.is_following() && !v.shows_latest()));
+
+        wheel(cx, 60.);
+        assert!(b.view.read_with(cx, |v, _| v.is_following() && !v.shows_latest()), "a little way up still follows");
+
+        wheel(cx, 2000.);
+        assert!(b.view.read_with(cx, |v, _| v.distance_from_end()) > LATEST_FROM_PX, "control: far from the end");
+        assert!(b.view.read_with(cx, |v, _| !v.is_following() && v.shows_latest()), "far up it stops following and offers Latest");
+
+        let mut more = many_posts(81);
+        more.etag = "e81b".into();
+        feed(&b, more, cx);
+        assert!(b.view.read_with(cx, |v, _| v.distance_from_end()) > LATEST_FROM_PX, "a new post does not pull the reader down");
+        assert!(b.view.read_with(cx, |v, _| v.shows_latest()));
+
+        wheel(cx, -100_000.);
+        assert!(b.view.read_with(cx, |v, _| !v.shows_latest()), "back at the end, Latest goes");
+        assert!(b.view.read_with(cx, |v, _| !v.is_following()), "but following stays off until Latest or the toggle, as in chat.js");
     }
 
     #[test]

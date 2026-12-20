@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -362,7 +362,8 @@ pub(super) struct Composer {
     pub picker: Option<PickerKind>,
     pub picked_model: String,
     pub skills_request: Option<String>,
-    pub mcp_requests: HashSet<String>,
+    /// Each live `/mcp` subcommand still waiting on its answer, by request, so the answer is said for what was asked.
+    pub mcp_requests: HashMap<String, McpAsk>,
     pub max_rows: usize,
     pub diff_open: bool,
     pub goal_open: bool,
@@ -399,7 +400,7 @@ impl Composer {
             picker: None,
             picked_model: String::new(),
             skills_request: None,
-            mcp_requests: HashSet::new(),
+            mcp_requests: HashMap::new(),
             max_rows: 12,
             diff_open: false,
             goal_open: false,
@@ -730,14 +731,15 @@ impl ChatView {
             SubmitRoute::Mcp(ask) => {
                 self.set_box("", window, cx);
                 let live = self.model.catalog.mcp && self.model.catalog.agent != "Antigravity";
-                match mcp_payload(&ask).filter(|_| live) {
-                    Some(payload) => {
+                match (mcp_payload(&ask), live) {
+                    (None, _) => (self.callbacks.open_mcp_panel)(),
+                    (Some(payload), true) => {
                         let request = self.model.request_id("m");
                         if self.send(&ClientMessage::Mcp { request: request.clone(), payload }) {
-                            self.composer.mcp_requests.insert(request);
+                            self.composer.mcp_requests.insert(request, ask);
                         }
                     }
-                    None => (self.callbacks.open_mcp_panel)(),
+                    (Some(_), false) => (self.callbacks.run_agy_mcp)(ask),
                 }
             }
             SubmitRoute::PdfNeedsRestart => self.note(Tone::Plain, "Restart this session to attach PDFs: it was started by an older version.", cx),
