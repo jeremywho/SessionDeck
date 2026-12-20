@@ -160,10 +160,12 @@ internal static class GatewayProcess
     /// The <c>--gateway</c> / <c>--daemon</c> entry point: serve until asked to quit. Returns the exit code. The loopback
     /// desktop listener always runs; the phone listener and the relay run while the settings turn the gateway on.
     /// </summary>
-    public static int Run()
+    public static int Run(bool daemon = false)
     {
         using var mutex = new Mutex(true, MutexName, out bool isNew);
         if (!isNew) { Log("another gateway holds the mutex; exiting"); return 0; }
+        // Read before anything scans: the first owned scan rewrites active-sessions.json without what a reboot took.
+        var orphans = OrphansToResume(daemon);
         var settings = Settings.Peek();
         string dataDir = Settings.DataDir;
 
@@ -232,6 +234,7 @@ internal static class GatewayProcess
             }
             mobile.ApplyAsync(settings).GetAwaiter().GetResult();
             Log($"listening: desktop 127.0.0.1:{server.DesktopPort}, phones {(server.Port > 0 ? $"port {server.Port}" : "off")}");
+            if (orphans.Count > 0) ResumeOrphansInBackground(orphans, state);
 
             state.RegisterShutdownHandler();
             state.StartWatchers();
@@ -267,6 +270,45 @@ internal static class GatewayProcess
             try { if (ReadRecord()?.Pid == self.Id) File.Delete(RecordPath); } catch { }
         }
     }
+
+    /// <summary>Sessions a reboot or crash took, when this process is the one to bring them back (see <see cref="OrphanRestore.DaemonShouldResume"/>).</summary>
+    static List<SavedSession> OrphansToResume(bool daemon)
+    {
+        try
+        {
+            bool wpf = daemon && OrphanRestore.WpfDeckRunning(OrphanRestore.MutexExists);
+            string? disable = Environment.GetEnvironmentVariable(OrphanRestore.DisableVariable);
+            if (!OrphanRestore.DaemonShouldResume(daemon, disable, wpf))
+            {
+                if (daemon) Log($"auto-resume off ({(disable == "1" ? OrphanRestore.DisableVariable + "=1" : "the WPF deck is running and resumes its own")})");
+                return new();
+            }
+            var orphans = OrphanRestore.ComputeOrphaned();
+            Log($"auto-resume: {orphans.Count} saved session(s) not live");
+            return orphans;
+        }
+        catch (Exception ex)
+        {
+            App.LogError(ex);
+            Log($"auto-resume: could not read the saved sessions: {ex.Message}");
+            return new();
+        }
+    }
+
+    /// <summary>After the listener answers: each spawn waits on its host, and the deck gives up on a daemon silent for 10 s.</summary>
+    static void ResumeOrphansInBackground(List<SavedSession> orphans, DesktopStateService state) => Task.Run(() =>
+    {
+        try
+        {
+            string home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+            var settings = state.SettingsSnapshot();
+            OrphanRestore.ResumeAll(orphans, s => OrphanRestore.PlanResume(s, settings, home), SessionStarter.Start, OrphanRestore.HostedNow,
+                line => { Log(line); PerformanceLog.Write(line); },
+                (s, ex) => { App.LogError(ex); Log($"auto-resume failed session={s.Id}: {ex.Message}"); });
+            state.Rebuild();
+        }
+        catch (Exception ex) { App.LogError(ex); Log($"auto-resume failed: {ex.Message}"); }
+    });
 
     /// <summary>What a phone can ask of the daemon beyond reading: mark read, end, start. Unchanged from the gateway's own.</summary>
     static void WirePhone(GatewayServer server, DesktopStateService state, PhoneReadStore phoneRead, PhoneEndStore phoneEnded, string dataDir)

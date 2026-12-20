@@ -779,28 +779,18 @@ internal partial class SessionsWindow : Wpf.Ui.Controls.FluentWindow
 
     Host.HostRecord? SpawnResumed(SavedSession s)
     {
-        string cwd = string.IsNullOrWhiteSpace(s.Cwd) ? HomeDir : s.Cwd;
-        bool chat = s.Kind == Host.ChatStream.Kind, translated = chat && s.Provider != SessionProvider.Claude;
-        try
-        {
-            string cmd = s.Provider switch
-            {
-                _ when translated => HostManager.TranslatedChatCommand(s.Provider),
-                SessionProvider.Codex => HostManager.ResumeCodexCommand(s.Id, _app.Settings.CodexFlags),
-                SessionProvider.Agy => HostManager.ResumeAgyCommand(s.Id, HostManager.AgyDefaultFlags),
-                _ => ClaudeCommandFor(s.Id, s.Name, SessionScanner.HasTranscript(s.Id, cwd, chat, ClaudeProfiles.ConfigDirFor(s.Profile)), s.Profile, chat),
-            };
-            // What a translated chat was set to is not saved with the session, only its model: a Codex chat asks or not as the
-            // deck's Codex terminals do, and an ACP agent comes back in the mode it starts in.
-            var restore = translated ? new HostManager.ChatRestore(s.Provider == SessionProvider.Codex ? HostManager.CodexChatMode(_app.Settings.CodexFlags) : "", "", s.Model) : null;
-            return HostManager.Spawn(s.Id, s.Provider, cmd, cwd, s.Name, profile: s.Profile, kind: chat ? Host.ChatStream.Kind : "", restore: restore);
-        }
+        try { return SessionStarter.Start(Daemon.OrphanRestore.PlanResume(s, _app.Settings, HomeDir)); }
         catch (Exception ex)
         {
-            App.LogError(ex);
-            LiveLabel.Text = "Could not start the session host: " + ex.Message;
+            SpawnFailed(ex);
             return null;
         }
+    }
+
+    void SpawnFailed(Exception ex)
+    {
+        App.LogError(ex);
+        LiveLabel.Text = "Could not start the session host: " + ex.Message;
     }
 
     /// <summary>
@@ -864,9 +854,8 @@ internal partial class SessionsWindow : Wpf.Ui.Controls.FluentWindow
     /// <summary>Hosts still running from a previous run of this app, and sessions resumed after a reboot: rebuild their tabs.</summary>
     void ReattachHosts()
     {
-        var resumed = _resumeOnAttach.Select(SpawnResumed).OfType<Host.HostRecord>().ToList();
-        if (_resumeOnAttach.Count > 0)
-            PerformanceLog.Write($"auto-resume after reboot/crash sessions={_resumeOnAttach.Count} started={resumed.Count} ids={string.Join(",", _resumeOnAttach.Select(s => s.Id))}");
+        Daemon.OrphanRestore.ResumeAll(_resumeOnAttach, s => Daemon.OrphanRestore.PlanResume(s, _app.Settings, HomeDir), SessionStarter.Start,
+            Daemon.OrphanRestore.HostedNow, PerformanceLog.Write, (_, ex) => SpawnFailed(ex));
         _resumeOnAttach = new();
         var hosts = HostManager.Discover().OrderBy(h => h.StartedAt).ToList();
         PerformanceLog.Write($"reattach hosts={hosts.Count} ids={string.Join(",", hosts.Select(h => h.Id))} columns={_app.Settings.Deck.Columns.Count}");

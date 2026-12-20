@@ -42,6 +42,18 @@ pub(crate) fn format_paste_record(at: &str, detail: &str) -> String {
     format!("{at} pid={} {detail}\n", std::process::id())
 }
 
+/// One record in [`log_path`] for a failure the deck carried on through. Tests never write to `%TEMP%`.
+pub(crate) fn note(detail: &str) {
+    #[cfg(not(test))]
+    append(&log_path(), &format_note(&utc_now(), detail));
+    #[cfg(test)]
+    let _ = detail;
+}
+
+pub(crate) fn format_note(at: &str, detail: &str) -> String {
+    format!("==== sessiondeck-desktop note {at}\nprocess: {}\n{detail}\n\n", std::process::id())
+}
+
 /// Records every panic to [`log_path`] before the previous hook runs. A panic inside a GPUI window procedure
 /// aborts the process, so this file is the only trace a crash leaves on a machine with no console.
 pub fn install() {
@@ -107,6 +119,15 @@ mod tests {
         assert!(record.contains("location: src/list.rs:776:28\n"));
         assert!(record.contains("message: already mutably borrowed: BorrowError\n"));
         assert!(record.ends_with("backtrace:\nframe 0\nframe 1\n\n"));
+    }
+
+    #[test]
+    fn a_note_names_when_which_process_and_what() {
+        let note = format_note("2026-12-20T10:00:00.000Z", "list hot keys owned elsewhere: F15,F16");
+        assert_eq!(
+            note,
+            format!("==== sessiondeck-desktop note 2026-12-20T10:00:00.000Z\nprocess: {}\nlist hot keys owned elsewhere: F15,F16\n\n", std::process::id())
+        );
     }
 
     #[test]

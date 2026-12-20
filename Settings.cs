@@ -81,10 +81,18 @@ internal sealed class Settings
         : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "SessionDeck");
 
     /// <summary>The single-instance lock is per data dir, so an isolated instance can run beside the installed one.</summary>
-    internal static string InstanceMutexName =>
+    internal static string InstanceMutexName => MutexNameFor("SessionDeck_SingleInstance");
+
+    /// <summary>Held by the WPF window alone, so the daemon can tell it from the native deck holding <see cref="InstanceMutexName"/> after cutover.</summary>
+    internal static string WpfDeckMutexName => MutexNameFor("SessionDeck_WpfDeck");
+
+    /// <summary>The native deck's own lock while it runs beside the WPF one (<c>platform::instance_mutex_name</c>).</summary>
+    internal static string NativeDeckMutexName => MutexNameFor("SessionDeckDesktop_SingleInstance");
+
+    static string MutexNameFor(string baseName) =>
         Environment.GetEnvironmentVariable("SD_DATA_DIR") is { Length: > 0 }
-            ? "SessionDeck_SingleInstance_" + Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(Path.GetFullPath(DataDir).ToUpperInvariant())))[..16]
-            : "SessionDeck_SingleInstance";
+            ? baseName + "_" + Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(Path.GetFullPath(DataDir).ToUpperInvariant())))[..16]
+            : baseName;
 
     static string Dir => DataDir;
     static string FilePath => Path.Combine(Dir, "settings.json");

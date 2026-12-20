@@ -37,6 +37,11 @@ enum Field {
 const FIELDS: [Field; 7] =
     [Field::Font, Field::FontSize, Field::Port, Field::RelayUrl, Field::RelayKey, Field::ClaudeFlags, Field::CodexFlags];
 
+/// A dev build says where the switch takes effect instead of promising what it cannot do.
+pub fn run_on_login_hint(applies: bool) -> &'static str {
+    if applies { "Start automatically when you sign in to Windows." } else { "Run at login applies to the installed app." }
+}
+
 pub fn version_label() -> String {
     format!("v{}", env!("CARGO_PKG_VERSION"))
 }
@@ -536,7 +541,7 @@ impl SettingsView {
             .child(div().flex_1().min_w_0().child(Input::new(self.input(field))))
     }
 
-    fn appearance(&self, s: &Settings, p: &DeckPalette) -> Div {
+    fn appearance(&self, s: &Settings, run_on_login_applies: bool, p: &DeckPalette) -> Div {
         div()
             .child(section_title("Appearance & window", p))
             .child(self.setting_row(
@@ -559,7 +564,7 @@ impl SettingsView {
             ))
             .child(self.setting_row(
                 "Run at login",
-                "Start automatically when you sign in to Windows.",
+                run_on_login_hint(run_on_login_applies),
                 self.switch("sd-set-login", s.run_on_login, |v| SettingsPatch {
                     run_on_login: Some(v),
                     ..SettingsPatch::default()
@@ -789,6 +794,7 @@ impl SettingsView {
 
 struct Shown {
     settings: Settings,
+    run_on_login_applies: bool,
     notice: Option<SettingsNotice>,
     pair_code: Option<PairCodeResponse>,
     devices: Vec<DeviceInfo>,
@@ -799,6 +805,7 @@ impl Shown {
     fn of(state: &AppState) -> Self {
         Self {
             settings: state.settings.clone(),
+            run_on_login_applies: state.run_on_login_applies,
             notice: state.settings_notice.clone(),
             pair_code: state.pair_code.clone(),
             devices: state.devices.clone(),
@@ -811,7 +818,7 @@ impl Render for SettingsView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = DeckPalette::get(cx);
         let shown = Shown::of(self.state.read(cx));
-        let appearance = self.appearance(&shown.settings, &p);
+        let appearance = self.appearance(&shown.settings, shown.run_on_login_applies, &p);
         let terminal = self.terminal(&shown.settings, &p, cx);
         let typed_port = port_value(&self.input(Field::Port).read(cx).value());
         let phone = self.phone(&shown, typed_port, &p);
@@ -1256,7 +1263,14 @@ mod tests {
     }
 
     #[test]
+    fn the_run_at_login_hint_says_where_the_switch_takes_effect() {
+        assert_eq!(run_on_login_hint(true), "Start automatically when you sign in to Windows.");
+        assert!(run_on_login_hint(false).starts_with(crate::platform::RUN_AT_LOGIN_INSTALLED_ONLY));
+    }
+
+    #[test]
     fn the_footer_names_this_build() {
+        assert_eq!(version_label(), "v0.5.146", "the release series the updater compares against");
         assert_eq!(version_label(), format!("v{}", env!("CARGO_PKG_VERSION")));
         assert!(version_label().starts_with('v') && version_label().matches('.').count() == 2);
     }

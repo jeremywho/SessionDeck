@@ -3,7 +3,7 @@ use std::path::Path;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -22,6 +22,7 @@ use crate::pane_host::PaneHost;
 use crate::platform::{self, ListNavKey, NativeShellCommand, NativeShellGuard, NativeShellStatus, SingleInstanceGuard, WINDOW_TITLE};
 use crate::state::{self, ActiveOverlay, AppActionSink, AppCommand, AppState, DaemonInbound, DaemonRequest, Effect, PlatformEffect};
 use crate::theme::{self, DeckPalette};
+use crate::updater::{self, CheckOutcome, InstallPaths, Updater};
 use crate::views::deck::{DeckView, fallback_renderer};
 use crate::views::modals::ModalsView;
 use crate::views::settings::SettingsView;
@@ -91,6 +92,7 @@ pub fn run_with(connect: Option<DaemonConnector>, live: Option<LiveBridgeHandle>
         return;
     };
     let settings = load_settings(&data_dir);
+    let lifecycle = Lifecycle::of_process();
 
     gpui_kit::application().with_assets(SessionDeckAssets).run(move |cx: &mut App| {
         gpui_kit::init(cx);
@@ -106,7 +108,7 @@ pub fn run_with(connect: Option<DaemonConnector>, live: Option<LiveBridgeHandle>
             window_min_size: Some(size(px(MIN_WIDTH), px(MIN_HEIGHT))),
             ..TitleBar::window_options()
         };
-        let init = AppInit { settings, cutover, shell_status, shell_rx, shell_guard, instance, connect, live };
+        let init = AppInit { settings, cutover, lifecycle, shell_status, shell_rx, shell_guard, instance, connect, live };
         let opened = gpui_kit::open_window(options, cx, move |window, cx| {
             let root = cx.new(|cx| SessionDeckApp::new(init, window, cx));
             let for_close = root.clone();
@@ -413,7 +415,7 @@ pub fn title_bar(status: String, update_tag: Option<&str>, on_top: bool, sink: &
                             .small()
                             .icon(IconName::CircleArrowUp)
                             .tooltip(tip)
-                            .on_click(move |_, _, _| update(AppCommand::CheckUpdates)),
+                            .on_click(move |_, _, _| update(AppCommand::ApplyUpdate)),
                     )
                 })
                 .child(
@@ -436,9 +438,27 @@ pub fn title_bar(status: String, update_tag: Option<&str>, on_top: bool, sink: &
         )
 }
 
+/// Whether this process is the installed copy, and its updater when it is. A dev or test build has neither.
+struct Lifecycle {
+    installed: bool,
+    updater: Option<Arc<Updater>>,
+    /// `SD_FAKE_UPDATE`: the update button shows for this tag and no `gh` runs, as in the WPF deck.
+    fake_update: Option<String>,
+}
+
+impl Lifecycle {
+    fn of_process() -> Self {
+        let installed = InstallPaths::of_running_instance().is_some();
+        let fake_update = std::env::var(updater::FAKE_UPDATE_ENV).ok().filter(|t| !t.trim().is_empty());
+        let updater = if installed && fake_update.is_none() { Updater::for_running_instance().map(Arc::new) } else { None };
+        Self { installed, updater, fake_update }
+    }
+}
+
 struct AppInit {
     settings: Settings,
     cutover: bool,
+    lifecycle: Lifecycle,
     shell_status: NativeShellStatus,
     shell_rx: async_channel::Receiver<NativeShellCommand>,
     shell_guard: NativeShellGuard,
@@ -454,6 +474,10 @@ pub struct SessionDeckApp {
     daemon_pid: Arc<AtomicU32>,
     shell_status: NativeShellStatus,
     cutover: bool,
+    installed: bool,
+    updater: Option<Arc<Updater>>,
+    fake_update: Option<String>,
+    run_on_login_synced: bool,
     quitting: bool,
     split: Entity<ResizableState>,
     sidebar_width_seen: f32,
@@ -476,8 +500,18 @@ pub struct SessionDeckApp {
 
 impl SessionDeckApp {
     fn new(init: AppInit, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let AppInit { settings, cutover, shell_status, shell_rx, shell_guard, instance, connect, live } = init;
-        let state = cx.new(|_| AppState::new(settings.clone()));
+        let AppInit { settings, cutover, lifecycle, shell_status, shell_rx, shell_guard, instance, connect, live } = init;
+        let Lifecycle { installed, updater, fake_update } = lifecycle;
+        let state = cx.new(|_| {
+            let mut s = AppState::new(settings.clone());
+            s.run_on_login_applies = platform::run_on_login_applies(installed, cutover);
+            s.update_ready_tag = fake_update.clone();
+            s
+        });
+        let missing_keys = platform::hotkeys_owned_elsewhere(&shell_status.hotkeys_owned);
+        if !missing_keys.is_empty() {
+            crate::panic_log::note(&format!("list hot keys owned elsewhere: {}", missing_keys.join(",")));
+        }
         let (cmd_tx, cmd_rx) = async_channel::unbounded();
         let sink = state::channel_sink(cmd_tx);
         let (daemon_tx, daemon_rx) = async_channel::unbounded();
@@ -510,11 +544,14 @@ impl SessionDeckApp {
             }),
             cx.observe_window_activation(window, |this, window, cx| this.report_visibility(window, cx)),
         ];
-        let tasks = vec![
+        let mut tasks = vec![
             Self::pump(cmd_rx, window, cx, Self::dispatch),
             Self::pump(inbound_rx, window, cx, Self::take_inbound),
             Self::pump(shell_rx, window, cx, Self::take_shell),
         ];
+        if let Some(updater) = &updater {
+            tasks.extend(Self::start_updater(updater.clone(), cx));
+        }
 
         let sidebar = cx.new(|cx| SidebarView::new(state.clone(), sink.clone(), window, cx));
         let deck = cx.new(|cx| DeckView::new(state.clone(), sink.clone(), window, cx));
@@ -544,6 +581,10 @@ impl SessionDeckApp {
             daemon_pid,
             shell_status,
             cutover,
+            installed,
+            updater,
+            fake_update,
+            run_on_login_synced: false,
             quitting: false,
             split: cx.new(|_| ResizableState::default()),
             sidebar_width_seen,
@@ -599,6 +640,108 @@ impl SessionDeckApp {
         self.run_effects(effects, window, cx);
         if hydrated {
             self.report_visibility(window, cx);
+            self.sync_run_on_login_once(cx);
+        }
+    }
+
+    // ---------------- lifecycle: update and run at login ----------------
+
+    /// `App.StartUpdater`: confirm this build started once it has stayed up, then check now and every 30 minutes.
+    fn start_updater(updater: Arc<Updater>, cx: &mut Context<Self>) -> Vec<Task<()>> {
+        let paths = updater.paths().clone();
+        let settle = cx.background_executor().timer(updater::CONFIRM_AFTER);
+        let confirm = cx.background_executor().spawn(async move {
+            settle.await;
+            updater::confirm_startup_ok(&paths);
+        });
+        let periodic = cx.spawn(async move |this, cx| {
+            loop {
+                let checking = updater.clone();
+                let outcome = cx.background_executor().spawn(async move { checking.check(false, Instant::now()) }).await;
+                if this.update(cx, |this, cx| this.take_check(outcome, false, cx)).is_err() {
+                    break;
+                }
+                cx.background_executor().timer(updater::CHECK_PERIOD).await;
+            }
+        });
+        vec![confirm, periodic]
+    }
+
+    /// `force` is a check asked for by hand: past the debounce, and answered in the title bar and from the tray.
+    fn check_for_update(&mut self, force: bool, cx: &mut Context<Self>) {
+        if let Some(tag) = &self.fake_update {
+            if force {
+                self.take_check(CheckOutcome::AlreadyStaged(tag.clone()), true, cx);
+            }
+            return;
+        }
+        let Some(updater) = self.updater.clone() else {
+            if force {
+                self.take_check(CheckOutcome::NotInstalled, true, cx);
+            }
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            let outcome = cx.background_executor().spawn(async move { updater.check(force, Instant::now()) }).await;
+            let _ = this.update(cx, |this, cx| this.take_check(outcome, force, cx));
+        })
+        .detach();
+    }
+
+    fn take_check(&mut self, outcome: CheckOutcome, feedback: bool, cx: &mut Context<Self>) {
+        if let Some(tag) = outcome.ready_tag() {
+            let tag = tag.to_string();
+            self.state.update(cx, |s, cx| {
+                s.update_ready_tag = Some(tag);
+                cx.notify();
+            });
+        }
+        if feedback {
+            let (text, warning) = outcome.feedback();
+            platform::show_tray_balloon(WINDOW_TITLE, &text, warning);
+            self.set_status(text, cx);
+        }
+    }
+
+    /// `App.ApplyUpdate`: what the deck holds is saved first, then the staged build takes this one's place and starts.
+    fn apply_update(&mut self, cx: &mut Context<Self>) {
+        if self.fake_update.is_some() {
+            self.set_status(format!("{} is set: there is no real update to apply", updater::FAKE_UPDATE_ENV), cx);
+            return;
+        }
+        let Some(updater) = self.updater.clone() else {
+            self.set_status(CheckOutcome::NotInstalled.feedback().0, cx);
+            return;
+        };
+        self.remember_geometry(cx);
+        crate::views::chat::flush_drafts();
+        let args: Vec<String> = std::env::args().collect();
+        match updater.apply_staged(|exe| updater::launch_detached(exe, &updater::relaunch_args(&args, true))) {
+            Ok(_) => self.quit(cx),
+            Err(message) => {
+                crate::panic_log::note(&format!("update: {message}"));
+                self.set_status(message, cx);
+            }
+        }
+    }
+
+    fn run_on_login_target(&self) -> Result<std::path::PathBuf, String> {
+        let installed_exe = InstallPaths::expected().map(|p| p.exe());
+        platform::run_on_login_target(self.installed, self.cutover, installed_exe.as_deref(), Path::is_file)
+    }
+
+    /// `App.ApplyRunOnLogin` at startup, from the daemon's settings, so the Run value follows the install if it moved.
+    fn sync_run_on_login_once(&mut self, cx: &mut Context<Self>) {
+        if self.run_on_login_synced {
+            return;
+        }
+        self.run_on_login_synced = true;
+        if !platform::run_on_login_applies(self.installed, self.cutover) {
+            return;
+        }
+        let enabled = self.state.read(cx).settings.run_on_login;
+        if let Err(message) = self.run_on_login_target().and_then(|exe| platform::set_run_on_login(enabled, &exe)) {
+            crate::panic_log::note(&format!("run at login: {message}"));
         }
     }
 
@@ -679,6 +822,7 @@ impl SessionDeckApp {
                 #[cfg(not(windows))]
                 window.activate_window();
                 self.report_visibility(window, cx);
+                self.check_for_update(false, cx);
             }
             PlatformEffect::SetAlwaysOnTop(on) => {
                 platform::set_always_on_top(WINDOW_TITLE, on);
@@ -687,16 +831,12 @@ impl SessionDeckApp {
                 platform::set_show_in_taskbar(WINDOW_TITLE, show);
             }
             PlatformEffect::SetRunOnLogin(enabled) => {
-                let outcome = if !self.cutover {
-                    Err("Run on login stays with the WPF deck until cutover".to_string())
-                } else {
-                    std::env::current_exe()
-                        .map_err(|e| e.to_string())
-                        .and_then(|exe| platform::set_run_on_login(enabled, &exe))
-                };
+                let applies = platform::run_on_login_applies(self.installed, self.cutover);
+                let outcome = self.run_on_login_target().and_then(|exe| platform::set_run_on_login(enabled, &exe));
                 self.state.update(cx, |s, cx| {
                     match outcome {
                         Ok(()) => s.settings_succeeded(state::SettingsAction::RunOnLogin),
+                        Err(message) if !applies => s.settings_noted(state::SettingsAction::RunOnLogin, message),
                         Err(message) => s.settings_failed(state::SettingsAction::RunOnLogin, message),
                     }
                     cx.notify();
@@ -717,9 +857,8 @@ impl SessionDeckApp {
                     platform::allow_daemon_foreground(pid);
                 }
             }
-            PlatformEffect::CheckUpdates => {
-                self.set_status("Update checks are not built into this deck yet".to_string(), cx);
-            }
+            PlatformEffect::CheckUpdates => self.check_for_update(true, cx),
+            PlatformEffect::ApplyUpdate => self.apply_update(cx),
             PlatformEffect::Quit => self.quit(cx),
         }
     }
@@ -1033,7 +1172,7 @@ mod tests {
 
         assert!(reaches_the_drag_area(cx, &probe, status.center()), "control: the status is in the drag area");
         for (id, expected) in [
-            ("sd-update", AppCommand::CheckUpdates),
+            ("sd-update", AppCommand::ApplyUpdate),
             ("sd-always-on-top", AppCommand::ToggleAlwaysOnTop),
             ("sd-settings", AppCommand::OpenSettings),
         ] {

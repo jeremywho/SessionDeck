@@ -66,6 +66,11 @@ impl ListNavKey {
     }
 }
 
+/// The list keys another app registered first, by name, as `App.RegisterListHotKeys` logs them.
+pub fn hotkeys_owned_elsewhere(owned: &[ListNavKey]) -> Vec<&'static str> {
+    ListNavKey::ALL.into_iter().filter(|k| !owned.contains(k)).map(ListNavKey::name).collect()
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NativeShellCommand {
     ShowWindow,
@@ -162,7 +167,14 @@ pub fn configure_process_identity() {
 #[cfg(not(windows))]
 pub fn configure_process_identity() {}
 
-/// After `--updated` the old instance may still be exiting, so the lock is retried for 8 s.
+pub const SINGLE_INSTANCE_STEP: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// `Program.AcquireSingleInstance`: a relaunch right behind an exiting instance waits for the lock, about 3 s, or
+/// 8 s after an update, whose old instance is still on its way out.
+pub fn single_instance_retries(updated: bool) -> u32 {
+    if updated { 80 } else { 30 }
+}
+
 #[cfg(windows)]
 pub fn acquire_single_instance(data_dir: &Path, window_title: &str) -> Option<SingleInstanceGuard> {
     use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError};
@@ -172,7 +184,7 @@ pub fn acquire_single_instance(data_dir: &Path, window_title: &str) -> Option<Si
     let override_dir = data_dir_override().map(|_| data_dir.to_path_buf());
     let mutex_name = instance_mutex_name(override_dir.as_deref(), cutover_from_process());
     let name = wide(&mutex_name);
-    let retries = if std::env::args().any(|a| a == UPDATED_FLAG) { 80 } else { 0 };
+    let retries = single_instance_retries(std::env::args().any(|a| a == UPDATED_FLAG));
     for attempt in 0..=retries {
         unsafe {
             let handle = CreateMutexW(None, false, PCWSTR(name.as_ptr())).ok()?;
@@ -182,9 +194,10 @@ pub fn acquire_single_instance(data_dir: &Path, window_title: &str) -> Option<Si
             let _ = CloseHandle(handle);
         }
         if attempt < retries {
-            std::thread::sleep(std::time::Duration::from_millis(100));
+            std::thread::sleep(SINGLE_INSTANCE_STEP);
         }
     }
+    crate::panic_log::note(&format!("launch: another instance holds {mutex_name} after {retries} retries; exiting"));
     focus_existing_gpui_window(window_title);
     None
 }
@@ -245,11 +258,15 @@ pub fn init_native_shell() -> (NativeShellStatus, async_channel::Receiver<Native
     let spawned = std::thread::Builder::new().name("sd-native-shell".into()).spawn(move || {
         let thread_id = unsafe { GetCurrentThreadId() };
         let tray = build_tray(&cmd_tx);
+        if let Some(tray) = &tray {
+            TRAY_HWND.store(tray.window_handle() as isize, std::sync::atomic::Ordering::Release);
+        }
         let owned = register_list_hotkeys();
         let status = NativeShellStatus { tray_active: tray.is_some(), hotkeys_owned: owned.clone() };
         let _ = ready_tx.send((status, thread_id));
         run_message_loop(&cmd_tx);
         unregister_list_hotkeys(&owned);
+        TRAY_HWND.store(0, std::sync::atomic::Ordering::Release);
         drop(tray);
     });
     let (status, thread_id) = match spawned {
@@ -309,6 +326,57 @@ fn build_tray(cmd_tx: &async_channel::Sender<NativeShellCommand>) -> Option<tray
         .with_icon(icon)
         .build()
         .ok()
+}
+
+/// The tray icon's own window, for a balloon from it. tray-icon numbers icons from 1 as it makes them, and this
+/// process makes one.
+#[cfg(windows)]
+static TRAY_HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+#[cfg(windows)]
+const TRAY_ICON_UID: u32 = 1;
+
+/// `NotifyIcon.ShowBalloonTip`: a notice from the tray icon, seen with the deck hidden. False when there is no tray
+/// icon to say it from.
+pub fn show_tray_balloon(title: &str, text: &str, warning: bool) -> bool {
+    #[cfg(windows)]
+    {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::Shell::{NIF_INFO, NIIF_INFO, NIIF_WARNING, NIM_MODIFY, NOTIFYICONDATAW, Shell_NotifyIconW};
+        let hwnd = TRAY_HWND.load(std::sync::atomic::Ordering::Acquire);
+        if hwnd == 0 {
+            return false;
+        }
+        let mut nid = NOTIFYICONDATAW {
+            cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: HWND(hwnd as *mut _),
+            uID: TRAY_ICON_UID,
+            uFlags: NIF_INFO,
+            dwInfoFlags: if warning { NIIF_WARNING } else { NIIF_INFO },
+            ..Default::default()
+        };
+        copy_wide(&mut nid.szInfo, text);
+        copy_wide(&mut nid.szInfoTitle, title);
+        unsafe { Shell_NotifyIconW(NIM_MODIFY, &nid) }.as_bool()
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (title, text, warning);
+        false
+    }
+}
+
+/// `text` into a fixed UTF-16 field, cut to fit with its terminating nul.
+pub fn copy_wide(dst: &mut [u16], text: &str) {
+    let Some(room) = dst.len().checked_sub(1) else { return };
+    let mut n = 0;
+    for (slot, unit) in dst.iter_mut().zip(text.encode_utf16().take(room)) {
+        *slot = unit;
+        n += 1;
+    }
+    if n > 0 && (0xD800..0xDC00).contains(&dst[n - 1]) {
+        n -= 1;
+    }
+    dst[n..].fill(0);
 }
 
 /// A null window registers the keys to this thread, which then gets `WM_HOTKEY` in its queue.
@@ -735,6 +803,31 @@ pub fn apply_window_placement(title: &str, left: f64, top: f64, width: f64, heig
     }
 }
 
+pub const RUN_AT_LOGIN_INSTALLED_ONLY: &str = "Run at login applies to the installed app";
+
+/// Whether this process may write the Run value: the installed copy, or one started with `--cutover`.
+pub fn run_on_login_applies(installed_instance: bool, cutover: bool) -> bool {
+    installed_instance || cutover
+}
+
+/// `App.ApplyRunOnLogin`: the Run value always names the installed exe, whoever writes it, so a dev build never
+/// points Windows at itself, and one without `--cutover` leaves the key to the deck in daily use.
+pub fn run_on_login_target(
+    installed_instance: bool,
+    cutover: bool,
+    installed_exe: Option<&Path>,
+    exists: impl Fn(&Path) -> bool,
+) -> Result<PathBuf, String> {
+    if !run_on_login_applies(installed_instance, cutover) {
+        return Err(RUN_AT_LOGIN_INSTALLED_ONLY.to_string());
+    }
+    let exe = installed_exe.ok_or_else(|| "No install folder: LOCALAPPDATA is not set".to_string())?;
+    if !installed_instance && !exists(exe) {
+        return Err(format!("{RUN_AT_LOGIN_INSTALLED_ONLY}, which is not at {}", exe.display()));
+    }
+    Ok(exe.to_path_buf())
+}
+
 /// The Run value is shared with the WPF deck; it belongs to whichever deck is the daily driver.
 pub fn set_run_on_login(enabled: bool, exe_path: &Path) -> Result<(), String> {
     #[cfg(windows)]
@@ -866,6 +959,51 @@ mod tests {
         let dir = Path::new(r"C:\Temp\sd-iso");
         assert_eq!(instance_mutex_name(Some(dir), true), "SessionDeck_SingleInstance_5AC162D6740D8002");
         assert_eq!(instance_mutex_name(Some(dir), false), "SessionDeckDesktop_SingleInstance_5AC162D6740D8002");
+    }
+
+    #[test]
+    fn list_keys_taken_by_another_app_are_named() {
+        assert_eq!(hotkeys_owned_elsewhere(&ListNavKey::ALL), Vec::<&str>::new());
+        assert_eq!(hotkeys_owned_elsewhere(&[ListNavKey::NextRow, ListNavKey::PrevRow]), vec!["F15", "F16"]);
+        assert_eq!(hotkeys_owned_elsewhere(&[]), vec!["F13", "F14", "F15", "F16"]);
+    }
+
+    #[test]
+    fn a_relaunch_waits_for_the_lock_as_the_wpf_deck_does() {
+        assert_eq!(single_instance_retries(false), 30);
+        assert_eq!(single_instance_retries(true), 80);
+        assert_eq!(SINGLE_INSTANCE_STEP, std::time::Duration::from_millis(100));
+    }
+
+    #[test]
+    fn run_at_login_names_the_installed_exe_and_only_the_installed_copy_or_cutover_writes_it() {
+        let installed = Path::new(r"C:\Users\me\AppData\Local\Programs\SessionDeck\sessiondeck-desktop.exe");
+        let there = |_: &Path| true;
+        let missing = |_: &Path| false;
+        assert_eq!(run_on_login_target(false, false, Some(installed), there), Err(RUN_AT_LOGIN_INSTALLED_ONLY.to_string()));
+        assert_eq!(run_on_login_target(true, false, Some(installed), missing), Ok(installed.to_path_buf()));
+        assert_eq!(run_on_login_target(false, true, Some(installed), there), Ok(installed.to_path_buf()), "a cutover dev build names the install");
+        let absent = run_on_login_target(false, true, Some(installed), missing).unwrap_err();
+        assert!(absent.starts_with(RUN_AT_LOGIN_INSTALLED_ONLY) && absent.contains("sessiondeck-desktop.exe"), "{absent}");
+        assert!(run_on_login_target(true, true, None, there).is_err());
+        assert!(run_on_login_applies(true, false) && run_on_login_applies(false, true) && !run_on_login_applies(false, false));
+    }
+
+    #[test]
+    fn a_balloon_text_is_cut_to_its_field_with_a_nul_and_never_splits_a_character() {
+        let mut field = [0xFFFFu16; 8];
+        copy_wide(&mut field, "Up to date");
+        assert_eq!(String::from_utf16(&field[..7]).unwrap(), "Up to d");
+        assert_eq!(field[7], 0);
+
+        let mut field = [0xFFFFu16; 8];
+        copy_wide(&mut field, "ok");
+        assert_eq!(field, [b'o' as u16, b'k' as u16, 0, 0, 0, 0, 0, 0]);
+
+        let mut field = [0xFFFFu16; 4];
+        copy_wide(&mut field, "ab\u{1F600}");
+        assert_eq!(field, [b'a' as u16, b'b' as u16, 0, 0], "half an emoji is left out");
+        copy_wide(&mut [], "nothing fits");
     }
 
     #[test]

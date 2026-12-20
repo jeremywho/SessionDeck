@@ -24,7 +24,7 @@ internal static class Program
         // any error is swallowed and the exit code is 0.
         if (args.Length > 0 && args[0] is "--gateway" or "--daemon")
         {
-            Environment.Exit(Gateway.GatewayProcess.Run());
+            Environment.Exit(Gateway.GatewayProcess.Run(daemon: args[0] == "--daemon"));
             return;
         }
 
@@ -137,6 +137,7 @@ internal static class Program
         var mutex = AcquireSingleInstance(args.Contains("--updated"));
         if (mutex == null) return;
         using (mutex)
+        using (new Mutex(true, Settings.WpfDeckMutexName))
         {
             // Keep the WPF chrome off D3D9 Copy-with-GPU-GDI (which stalls DWM ~70 ms/present);
             // WebView2 runs in its own DXGI Flip GPU process and stays hardware-accelerated.

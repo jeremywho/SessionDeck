@@ -7,6 +7,7 @@ pub mod platform;
 pub mod state;
 pub mod theme;
 pub mod title_marks;
+pub mod updater;
 pub mod views;
 
 pub use app::{DaemonConnector, DaemonLink, run, run_with, run_with_daemon};

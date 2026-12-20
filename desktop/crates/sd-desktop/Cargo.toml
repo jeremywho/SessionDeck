@@ -1,6 +1,6 @@
 [package]
 name = "sd-desktop"
-version.workspace = true
+version = "0.5.146"
 edition.workspace = true
 build = "build.rs"
 
@@ -29,7 +29,6 @@ sha2 = { workspace = true }
 png = { workspace = true }
 image = { workspace = true }
 tray-icon = { workspace = true }
-global-hotkey = { workspace = true }
 qrcode = { workspace = true }
 rfd = { workspace = true }
 

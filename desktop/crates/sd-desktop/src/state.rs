@@ -182,6 +182,8 @@ pub enum AppCommand {
     CopyText(String),
     ToggleAlwaysOnTop,
     CheckUpdates,
+    /// The title bar's update button: swap in the staged build and restart on it.
+    ApplyUpdate,
     Quit,
 }
 
@@ -246,6 +248,7 @@ pub enum PlatformEffect {
     CopyText(String),
     AllowDaemonForeground,
     CheckUpdates,
+    ApplyUpdate,
     Quit,
 }
 
@@ -322,8 +325,10 @@ pub struct AppState {
     pub status_message: Option<String>,
     /// Moves with every status message, so a timer clears only the message it was started for.
     pub status_generation: u64,
-    /// A staged release's tag; nothing in this deck stages one yet, so the title bar's update button stays hidden.
+    /// A staged release's tag; the title bar's update button shows only while there is one.
     pub update_ready_tag: Option<String>,
+    /// Whether the Run at login switch reaches the Run value: false for a dev build started without `--cutover`.
+    pub run_on_login_applies: bool,
     pub window_visible: bool,
     pub pair_code: Option<PairCodeResponse>,
     pub settings_notice: Option<SettingsNotice>,
@@ -365,6 +370,7 @@ impl Default for AppState {
             status_message: None,
             status_generation: 0,
             update_ready_tag: None,
+            run_on_login_applies: false,
             window_visible: false,
             pair_code: None,
             settings_notice: None,
@@ -678,6 +684,11 @@ impl AppState {
         if self.overlay == ActiveOverlay::Settings {
             self.settings_notice = Some(SettingsNotice { action, text, error });
         }
+    }
+
+    /// Says `message` inside the Settings modal as information, not as a failure.
+    pub fn settings_noted(&mut self, action: SettingsAction, message: impl Into<String>) {
+        self.tell_settings(action, message.into(), false);
     }
 
     pub fn settings_succeeded(&mut self, action: SettingsAction) {
@@ -1229,6 +1240,8 @@ impl AppState {
                 self.patch(SettingsPatch { always_on_top: Some(next), ..SettingsPatch::default() })
             }
             C::CheckUpdates => vec![Effect::Platform(PlatformEffect::CheckUpdates)],
+            C::ApplyUpdate if self.update_ready_tag.is_some() => vec![Effect::Platform(PlatformEffect::ApplyUpdate)],
+            C::ApplyUpdate => Vec::new(),
             C::Quit => vec![Effect::Platform(PlatformEffect::Quit)],
         }
     }
@@ -2495,9 +2508,9 @@ mod tests {
         state.apply_inbound(DaemonInbound::PairCode(code("BBBB")));
         assert_eq!(state.settings_notice, None);
 
-        state.settings_failed(SettingsAction::RunOnLogin, "Run on login stays with the WPF deck until cutover");
+        state.settings_failed(SettingsAction::RunOnLogin, "Failed to save the startup entry: access denied");
         assert_eq!(state.settings_notice.as_ref().map(|n| (n.action, n.error)), Some((SettingsAction::RunOnLogin, true)));
-        assert_eq!(state.status_message.as_deref(), Some("Run on login stays with the WPF deck until cutover"));
+        assert_eq!(state.status_message.as_deref(), Some("Failed to save the startup entry: access denied"));
         state.handle(AppCommand::OpenSettings);
         assert!(state.settings_notice.is_some(), "opening Settings again while it is open keeps what it says");
         state.settings_succeeded(SettingsAction::Save);
@@ -2509,6 +2522,31 @@ mod tests {
         assert_eq!(state.settings_notice, None);
         state.handle(AppCommand::OpenSettings);
         assert_eq!(state.settings_notice, None);
+    }
+
+    #[test]
+    fn a_dev_builds_run_at_login_answer_is_information_not_a_failure() {
+        let mut state = AppState::default();
+        state.handle(AppCommand::OpenSettings);
+        state.settings_noted(SettingsAction::RunOnLogin, crate::platform::RUN_AT_LOGIN_INSTALLED_ONLY);
+        assert_eq!(
+            state.settings_notice,
+            Some(SettingsNotice { action: SettingsAction::RunOnLogin, text: crate::platform::RUN_AT_LOGIN_INSTALLED_ONLY.into(), error: false })
+        );
+        assert_eq!(state.status_message, None, "the title bar is behind the modal and says nothing");
+        state.handle(AppCommand::CloseOverlay);
+        state.settings_noted(SettingsAction::RunOnLogin, "unseen");
+        assert_eq!(state.settings_notice, None, "said only while Settings is open");
+    }
+
+    #[test]
+    fn the_update_button_applies_only_a_staged_update_and_the_tray_still_checks() {
+        let mut state = AppState::default();
+        assert_eq!(state.handle(AppCommand::ApplyUpdate), Vec::new(), "nothing staged, nothing to apply");
+        state.update_ready_tag = Some("v0.5.147".into());
+        assert_eq!(state.handle(AppCommand::ApplyUpdate), vec![Effect::Platform(PlatformEffect::ApplyUpdate)]);
+        assert_eq!(state.handle(AppCommand::CheckUpdates), vec![Effect::Platform(PlatformEffect::CheckUpdates)]);
+        assert!(!state.run_on_login_applies, "a deck is a dev build until it says otherwise");
     }
 
     fn state_with_sessions_for_focus() -> AppState {
