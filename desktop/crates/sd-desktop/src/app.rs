@@ -100,8 +100,7 @@ pub fn run_with(connect: Option<DaemonConnector>, live: Option<LiveBridgeHandle>
         let (w, h) = initial_size(&settings);
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(Bounds::centered(None, size(px(w), px(h)), cx))),
-            // The native title names the window for Alt+Tab, the taskbar and every `FindWindowW` in `platform`.
-            titlebar: Some(TitlebarOptions { title: Some(WINDOW_TITLE.into()), ..TitleBar::title_bar_options() }),
+            titlebar: Some(titlebar_options()),
             window_min_size: Some(size(px(MIN_WIDTH), px(MIN_HEIGHT))),
             ..TitleBar::window_options()
         };
@@ -156,6 +155,11 @@ pub fn shortcut_command(key: &str, m: &Modifiers, secondary: bool) -> Option<App
 pub fn is_plain_paste(keystroke: &gpui_kit::Keystroke) -> bool {
     let m = &keystroke.modifiers;
     keystroke.key == "v" && m.control && !m.alt && !m.shift && !m.platform
+}
+
+/// The native title names the window for Alt+Tab, the taskbar and every `FindWindowW` in `platform`.
+pub fn titlebar_options() -> TitlebarOptions {
+    TitlebarOptions { title: Some(WINDOW_TITLE.into()), ..TitleBar::title_bar_options() }
 }
 
 /// `None` when the settings already hold this placement, to within the pixel a round trip through DPI scaling can move it.
@@ -692,6 +696,14 @@ mod tests {
         assert_eq!(initial_size(&s), (MIN_WIDTH, 900.0));
         s.window_width = f64::NAN;
         assert_eq!(initial_size(&s).0, 1280.0);
+    }
+
+    #[test]
+    fn the_integrated_bar_keeps_the_native_title_the_platform_finds_the_window_by() {
+        let options = titlebar_options();
+        assert_eq!(options.title.as_deref(), Some(WINDOW_TITLE));
+        assert_eq!(WINDOW_TITLE, "Session Deck");
+        assert!(options.appears_transparent, "the system caption is hidden for the drawn bar");
     }
 
     #[test]

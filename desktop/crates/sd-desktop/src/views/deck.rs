@@ -51,6 +51,32 @@ pub fn provider_mark(provider: &str) -> (&'static str, MarkTone) {
     }
 }
 
+#[derive(Debug, PartialEq)]
+pub struct TabLook {
+    pub fill: Option<Hsla>,
+    pub border: Hsla,
+    pub title: Hsla,
+}
+
+/// The tab the deck is on, the tab a column shows while another column has the deck, and every other tab.
+pub fn tab_look(active: bool, foreground: bool, exited: bool, p: &DeckPalette) -> TabLook {
+    let (fill, border) = if foreground {
+        (Some(p.row_front), p.blue)
+    } else if active {
+        (Some(p.surface2), p.border2)
+    } else {
+        (None, gpui_kit::transparent_black())
+    };
+    let title = if exited {
+        p.fg3
+    } else if active {
+        p.fg
+    } else {
+        p.fg2
+    };
+    TabLook { fill, border, title }
+}
+
 pub fn mark_color(tone: MarkTone, exited: bool, p: &DeckPalette) -> Hsla {
     if exited {
         return p.fg3;
@@ -839,20 +865,7 @@ impl DeckView {
             tab.provider,
             if tab.is_chat() { " chat" } else { "" }
         );
-        let (fill, border) = if foreground {
-            (Some(p.row_front), p.blue)
-        } else if is_active {
-            (Some(p.surface2), p.border2)
-        } else {
-            (None, gpui_kit::transparent_black())
-        };
-        let title_color = if tab.exited {
-            p.fg3
-        } else if is_active {
-            p.fg
-        } else {
-            p.fg2
-        };
+        let TabLook { fill, border, title: title_color } = tab_look(is_active, foreground, tab.exited, p);
         let (activate, middle, close, moved) = (self.sink.clone(), self.sink.clone(), self.sink.clone(), self.sink.clone());
         let drop_border = p.blue;
         let (h4, h5) = (tab.host_id.clone(), tab.host_id.clone());
@@ -1887,6 +1900,19 @@ mod tests {
         assert_eq!(edge_label(false, None, 0), "Sessions");
         assert_eq!(clipped_chars("abc", 5), vec!["a", "b", "c"]);
         assert_eq!(clipped_chars("abcdef", 4), vec!["a", "b", "c", "…"]);
+    }
+
+    #[test]
+    fn the_front_tab_is_blue_an_active_tab_elsewhere_is_raised_and_the_rest_are_bare() {
+        let p = DeckPalette::dark();
+        assert_eq!(tab_look(true, true, false, &p), TabLook { fill: Some(p.row_front), border: p.blue, title: p.fg });
+        assert_eq!(tab_look(true, false, false, &p), TabLook { fill: Some(p.surface2), border: p.border2, title: p.fg });
+        assert_eq!(
+            tab_look(false, false, false, &p),
+            TabLook { fill: None, border: gpui_kit::transparent_black(), title: p.fg2 }
+        );
+        assert_eq!(tab_look(false, false, true, &p).title, p.fg3, "an exited session's tab is dimmest");
+        assert_eq!(tab_look(true, true, true, &p).border, p.blue, "an exited tab in front still reads as the front");
     }
 
     mod drawn {

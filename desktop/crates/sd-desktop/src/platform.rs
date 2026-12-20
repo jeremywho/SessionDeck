@@ -562,6 +562,11 @@ pub fn set_show_in_taskbar(title: &str, show: bool) -> bool {
     }
 }
 
+/// A minimized window is neither shown maximized nor zoomed; only its restore flag says it was maximized.
+pub fn placement_maximized(shown_maximized: bool, minimized: bool, restores_maximized: bool) -> bool {
+    if minimized { restores_maximized } else { shown_maximized }
+}
+
 /// In DIPs, the units WPF kept in `Settings.Window*`.
 pub fn get_window_placement_rect(title: &str) -> Option<(f64, f64, f64, f64, bool)> {
     #[cfg(windows)]
@@ -570,12 +575,17 @@ pub fn get_window_placement_rect(title: &str) -> Option<(f64, f64, f64, f64, boo
         use windows::Win32::UI::HiDpi::GetDpiForWindow;
         use windows::Win32::UI::WindowsAndMessaging::{
             GetWindowPlacement, GetWindowRect, IsIconic, IsZoomed, SW_SHOWMAXIMIZED, WINDOWPLACEMENT,
+            WPF_RESTORETOMAXIMIZED,
         };
         let hwnd = win::find_main_hwnd(title)?;
         let mut wp = WINDOWPLACEMENT { length: std::mem::size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
         unsafe { GetWindowPlacement(hwnd, &mut wp) }.ok()?;
-        let maximized = wp.showCmd == SW_SHOWMAXIMIZED.0 as u32 || unsafe { IsZoomed(hwnd) }.as_bool();
         let iconic = unsafe { IsIconic(hwnd) }.as_bool();
+        let maximized = placement_maximized(
+            wp.showCmd == SW_SHOWMAXIMIZED.0 as u32 || unsafe { IsZoomed(hwnd) }.as_bool(),
+            iconic,
+            (wp.flags & WPF_RESTORETOMAXIMIZED).0 != 0,
+        );
         let rect = if !maximized && !iconic {
             let mut r = Default::default();
             unsafe { GetWindowRect(hwnd, &mut r) }.ok()?;
@@ -725,6 +735,14 @@ pub fn allow_daemon_foreground(daemon_pid: u32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_maximized_window_minimized_is_still_saved_as_maximized() {
+        assert!(placement_maximized(true, false, false));
+        assert!(!placement_maximized(false, false, true), "a restored window shown normally is not maximized");
+        assert!(placement_maximized(false, true, true), "minimized from maximized");
+        assert!(!placement_maximized(false, true, false), "minimized from a normal window");
+    }
 
     #[test]
     fn a_window_size_past_what_a_rect_holds_is_held_at_its_edge() {

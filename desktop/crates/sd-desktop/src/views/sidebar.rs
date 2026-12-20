@@ -1488,4 +1488,47 @@ mod tests {
         draw(cx);
         assert!(in_view("h07", cx), "asking for the front session again brings its row back");
     }
+
+    #[test]
+    fn a_front_session_in_a_collapsed_group_leaves_the_group_collapsed_and_the_list_still() {
+        let mut app = TestAppContext::single();
+        app.update(gpui_kit::init);
+        let cx = app.add_empty_window();
+        let rows = (0..40)
+            .map(|i| {
+                let e = entry(&format!("h{i:02}"), &format!("s{i:02}"), &format!("session {i:02}"));
+                if i == 5 { grouped(e, "G", 1) } else { e }
+            })
+            .collect();
+        let (state, sidebar) = cx.update(|window, cx| {
+            let state = cx.new(|_| state_with(rows, vec![group("G", true, &["s05"])]));
+            let sink: AppActionSink = Arc::new(|_| {});
+            let sidebar = cx.new(|cx| SidebarView::new(state.clone(), sink, window, cx));
+            (state, sidebar)
+        });
+        let draw = |cx: &mut gpui_test::VisualTestContext| {
+            cx.draw(point(px(0.), px(0.)), size(px(360.), px(400.)), |_, _| sidebar.clone().into_any_element());
+        };
+        let offset = |cx: &mut gpui_test::VisualTestContext| sidebar.read_with(cx, |s, _| s.scroll.offset().y);
+        let collapsed = |cx: &mut gpui_test::VisualTestContext| {
+            state.read_with(cx, |s, _| s.groups.iter().find(|g| g.name == "G").map(|g| g.collapsed))
+        };
+
+        draw(cx);
+        let start = offset(cx);
+        assert!(start < px(0.), "control: the list starts scrolled to the front row, h39");
+        assert_eq!(collapsed(cx), Some(true));
+
+        for cmd in [AppCommand::ActivateTab("h05".into()), AppCommand::OpenSession("h05".into())] {
+            state.update(cx, |s, cx| {
+                s.handle(cmd);
+                cx.notify();
+            });
+            draw(cx);
+            assert_eq!(state.read_with(cx, |s, _| s.active_host_id().map(str::to_string)), Some("h05".to_string()));
+            assert_eq!(collapsed(cx), Some(true), "bringing its tab forward does not open the group");
+            assert!(cx.debug_bounds("sd-row-h05").is_none(), "its row stays hidden");
+            assert_eq!(offset(cx), start, "and the list does not move");
+        }
+    }
 }
