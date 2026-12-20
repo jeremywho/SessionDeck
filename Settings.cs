@@ -33,6 +33,9 @@ internal sealed class Settings
     public double? WindowTop { get; set; }
     public bool WindowMaximized { get; set; }
     public double Zoom { get; set; } = 1.0;                                 // content zoom (Ctrl+wheel), 0.6–2.5
+    public double SidebarWidth { get; set; }
+    public double ChatZoom { get; set; } = 1.0;
+    public double? ChatColumnWidth { get; set; }
     public bool ShowInTaskbar { get; set; } = true;                         // false = tray-only (no taskbar button)
     public string TerminalFont { get; set; } = "CaskaydiaCove NF";          // xterm font family; falls back down the stack in terminal.html
     public double TerminalFontSize { get; set; } = 12;                     // points, like Windows Terminal's font.size

@@ -1,3 +1,4 @@
+using System.IO;
 using System.Text.Json;
 using Xunit;
 
@@ -56,6 +57,39 @@ public class SettingsRoundTripTests
         Assert.Equal(2, back.Deck.Focused);
         Assert.Equal(new[] { "c" }, back.Deck.ClosedHosts);
         Assert.Equal(new[] { "s-c" }, back.Deck.ClosedSessions);
+    }
+
+    [Fact]
+    public void A_settings_file_written_before_the_desktop_layout_fields_loads_their_defaults()
+    {
+        string dir = Path.Combine(Path.GetTempPath(), "sd-settings-defaults-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        try
+        {
+            string path = Path.Combine(dir, "settings.json");
+            File.WriteAllText(path, "{\"Theme\":\"Light\",\"Zoom\":1.25,\"WindowWidth\":1200,\"FlagsVersion\":2}");
+
+            foreach (var s in new[] { Settings.Load(path), Settings.Peek(path), JsonSerializer.Deserialize<Settings>(File.ReadAllText(path))! })
+            {
+                Assert.Equal(("Light", 1.25, 1200.0), (s.Theme, s.Zoom, s.WindowWidth));
+                Assert.Equal(0.0, s.SidebarWidth);
+                Assert.Equal(1.0, s.ChatZoom);
+                Assert.Null(s.ChatColumnWidth);
+                Assert.Null(s.Unknown);
+            }
+        }
+        finally { try { Directory.Delete(dir, recursive: true); } catch { } }
+    }
+
+    [Fact]
+    public void Desktop_layout_fields_survive_a_save_and_load()
+    {
+        var s = new Settings { SidebarWidth = 312.5, ChatZoom = 1.3, ChatColumnWidth = 1040 };
+        var back = JsonSerializer.Deserialize<Settings>(JsonSerializer.Serialize(s))!;
+        Assert.Equal((312.5, 1.3, (double?)1040), (back.SidebarWidth, back.ChatZoom, back.ChatColumnWidth));
+
+        var cleared = JsonSerializer.Deserialize<Settings>(JsonSerializer.Serialize(new Settings { ChatColumnWidth = null }))!;
+        Assert.Null(cleared.ChatColumnWidth);
     }
 
     [Fact]

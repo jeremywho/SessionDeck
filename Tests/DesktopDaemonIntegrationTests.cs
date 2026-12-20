@@ -646,6 +646,42 @@ public class DesktopDaemonIntegrationTests : IAsyncDisposable
     }
 
     [Fact]
+    public async Task Patching_the_desktop_layout_fields_saves_and_broadcasts_them_and_null_clears_the_chat_column_width()
+    {
+        var rig = NewRig();
+        using var ws = await rig.EventsAsync();
+        var first = new List<JsonElement>();
+        for (int i = 0; i < 6; i++) first.Add(await NextFrame(ws));
+        Assert.True(rig.State.DesktopOwned);
+        var initial = first.Single(f => f.GetProperty("type").GetString() == "settings").GetProperty("settings");
+        Assert.Equal(0, initial.GetProperty("sidebarWidth").GetDouble());
+        Assert.Equal(1.0, initial.GetProperty("chatZoom").GetDouble());
+        Assert.Equal(JsonValueKind.Null, initial.GetProperty("chatColumnWidth").ValueKind);
+
+        using var desktop = rig.Desktop();
+        var set = await desktop.PatchAsync("/desktop/settings", Json(new { sidebarWidth = 288.5, chatZoom = 1.15, chatColumnWidth = 1024 }));
+        Assert.Equal(HttpStatusCode.OK, set.StatusCode);
+        var body = await JsonOf(set);
+        Assert.Equal((288.5, 1.15, 1024.0), (body.GetProperty("sidebarWidth").GetDouble(), body.GetProperty("chatZoom").GetDouble(), body.GetProperty("chatColumnWidth").GetDouble()));
+        var frame = (await FrameOf(ws, "settings", f => f.GetProperty("settings").GetProperty("chatColumnWidth").ValueKind == JsonValueKind.Number)).GetProperty("settings");
+        Assert.Equal((288.5, 1.15, 1024.0), (frame.GetProperty("sidebarWidth").GetDouble(), frame.GetProperty("chatZoom").GetDouble(), frame.GetProperty("chatColumnWidth").GetDouble()));
+        var saved = Settings.Peek(rig.SettingsPath);
+        Assert.Equal((288.5, 1.15, (double?)1024), (saved.SidebarWidth, saved.ChatZoom, saved.ChatColumnWidth));
+
+        var reset = await desktop.PatchAsync("/desktop/settings", Json(new { chatColumnWidth = (double?)null }));
+        Assert.Equal(HttpStatusCode.OK, reset.StatusCode);
+        Assert.Equal(JsonValueKind.Null, (await JsonOf(reset)).GetProperty("chatColumnWidth").ValueKind);
+        var cleared = (await FrameOf(ws, "settings", f => f.GetProperty("settings").GetProperty("chatColumnWidth").ValueKind == JsonValueKind.Null)).GetProperty("settings");
+        Assert.Equal((288.5, 1.15), (cleared.GetProperty("sidebarWidth").GetDouble(), cleared.GetProperty("chatZoom").GetDouble()));
+        saved = Settings.Peek(rig.SettingsPath);
+        Assert.Null(saved.ChatColumnWidth);
+        Assert.Equal((288.5, 1.15), (saved.SidebarWidth, saved.ChatZoom));
+
+        Assert.Equal(HttpStatusCode.BadRequest, (await desktop.PatchAsync("/desktop/settings", Json(new { chatZoom = (double?)null }))).StatusCode);
+        Assert.Equal(1.15, Settings.Peek(rig.SettingsPath).ChatZoom);
+    }
+
+    [Fact]
     public async Task Visibility_and_pull_request_routes_drive_the_board()
     {
         var rig = NewRig();

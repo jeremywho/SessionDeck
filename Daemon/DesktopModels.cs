@@ -104,10 +104,11 @@ internal static class DesktopSettingsPatch
         nameof(Settings.AutoRestartOnUpdate), nameof(Settings.RowOrder), nameof(Settings.ResumeFlags), nameof(Settings.CodexFlags),
         nameof(Settings.RunOnLogin), nameof(Settings.ColumnVisible), nameof(Settings.ColumnOrder), nameof(Settings.ColumnWidth),
         nameof(Settings.PrRepoRoots), nameof(Settings.RecentFolders), nameof(Settings.PrPaneIntroduced), nameof(Settings.PrExpandedSeries),
-        nameof(Settings.PrCollapsedSections), nameof(Settings.Gateway),
+        nameof(Settings.PrCollapsedSections), nameof(Settings.Gateway), nameof(Settings.SidebarWidth), nameof(Settings.ChatZoom),
+        nameof(Settings.ChatColumnWidth),
     };
 
-    static readonly HashSet<string> NullableFields = new(StringComparer.Ordinal) { nameof(Settings.WindowLeft), nameof(Settings.WindowTop) };
+    static readonly HashSet<string> NullableFields = new(StringComparer.Ordinal) { nameof(Settings.WindowLeft), nameof(Settings.WindowTop), nameof(Settings.ChatColumnWidth) };
 
     /// <summary>Merged objects: everything else (including the column dictionaries) is replaced whole, so a key can be dropped.</summary>
     static readonly HashSet<string> Merged = new(StringComparer.Ordinal) { nameof(Settings.Gateway) };

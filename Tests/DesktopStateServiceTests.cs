@@ -416,6 +416,44 @@ public class DesktopStateServiceTests : IDisposable
     }
 
     [Fact]
+    public void PatchSettings_sets_and_saves_the_desktop_layout_fields_and_clears_the_chat_column_width()
+    {
+        var svc = Service("{\"ReadAt\":{},\"Theme\":\"Dark\"}");
+        int settingsChanged = 0;
+        svc.SettingsChanged += () => settingsChanged++;
+        var before = svc.SettingsSnapshot();
+        Assert.Equal((0.0, 1.0, (double?)null), (before.SidebarWidth, before.ChatZoom, before.ChatColumnWidth));
+
+        var (updated, gatewayChanged) = svc.PatchSettings(Json("{\"sidebarWidth\":296,\"chatZoom\":1.2,\"chatColumnWidth\":1040}"));
+        Assert.False(gatewayChanged);
+        Assert.Equal((296.0, 1.2, (double?)1040), (updated.SidebarWidth, updated.ChatZoom, updated.ChatColumnWidth));
+        Assert.Equal("Dark", updated.Theme);
+        var saved = Settings.Peek(SettingsPath);
+        Assert.Equal((296.0, 1.2, (double?)1040), (saved.SidebarWidth, saved.ChatZoom, saved.ChatColumnWidth));
+
+        (updated, _) = svc.PatchSettings(Json("{\"ChatColumnWidth\":null}"));
+        Assert.Null(updated.ChatColumnWidth);
+        Assert.Equal((296.0, 1.2), (updated.SidebarWidth, updated.ChatZoom));
+        using (var doc = JsonDocument.Parse(File.ReadAllText(SettingsPath)))
+            Assert.Equal(JsonValueKind.Null, doc.RootElement.GetProperty("ChatColumnWidth").ValueKind);
+        Assert.Null(Settings.Peek(SettingsPath).ChatColumnWidth);
+        Assert.Equal(2, settingsChanged);
+    }
+
+    [Fact]
+    public void The_sidebar_width_and_chat_zoom_cannot_be_patched_to_null_or_a_non_number()
+    {
+        var svc = Service("{\"ReadAt\":{}}");
+        svc.PatchSettings(Json("{\"sidebarWidth\":300,\"chatZoom\":1.1}"));
+        Assert.Throws<ArgumentException>(() => svc.PatchSettings(Json("{\"sidebarWidth\":null}")));
+        Assert.Throws<ArgumentException>(() => svc.PatchSettings(Json("{\"chatZoom\":null}")));
+        Assert.Throws<ArgumentException>(() => svc.PatchSettings(Json("{\"chatZoom\":\"NaN\"}")));
+        Assert.Throws<ArgumentException>(() => svc.PatchSettings(Json("{\"chatColumnWidth\":\"Infinity\"}")));
+        var now = svc.SettingsSnapshot();
+        Assert.Equal((300.0, 1.1, (double?)null), (now.SidebarWidth, now.ChatZoom, now.ChatColumnWidth));
+    }
+
+    [Fact]
     public void A_malformed_patch_changes_nothing()
     {
         var svc = Service("{\"ReadAt\":{},\"Theme\":\"Dark\"}");
