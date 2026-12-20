@@ -6,10 +6,11 @@ use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, ClickEvent, CursorStyle, Entity, FontWeight, ListState, MouseButton, MouseDownEvent, MouseMoveEvent,
-    SharedString, Subscription, Window, canvas, div, list, px, relative,
+    SharedString, Subscription, Window, canvas, div, list, px, relative, rems,
 };
-use sd_chat_core::display::{DisplayBlock, ToolOutput, ToolView};
+use sd_chat_core::display::{DisplayBlock, Interaction, SubView, ToolDetail, ToolOutput, ToolView};
 use sd_chat_core::model::{ChatState, ItemBody, ItemKey, QUIET_MS};
+use sd_chat_core::wire::HOST_REPLAYS;
 
 use super::{ChatView, GripDrag, now_ms};
 use crate::state::AppCommand;
@@ -126,20 +127,66 @@ pub fn find_matches(texts: &[String], query: &str) -> Vec<usize> {
         .collect()
 }
 
-fn tool_search_text(tool: &ToolView, out: &mut String) {
+fn tool_search_text(tool: &ToolView, questions: &dyn Fn(&ToolView) -> Vec<serde_json::Value>, out: &mut String) {
     out.push_str(&tool.name);
     out.push(' ');
     out.push_str(&tool.brief);
     out.push(' ');
+    match &tool.detail {
+        ToolDetail::ShellCommand(t) | ToolDetail::WriteFile(t) | ToolDetail::Json(t) | ToolDetail::SubagentPrompt(t) => {
+            out.push_str(t);
+            out.push('\n');
+        }
+        ToolDetail::EditDiff(diff) => diff.lines.iter().for_each(|l| {
+            out.push_str(&l.text);
+            out.push('\n');
+        }),
+        ToolDetail::UnifiedDiff(summary) => summary.view.lines.iter().for_each(|l| {
+            out.push_str(&l.text);
+            out.push('\n');
+        }),
+        ToolDetail::None => {}
+    }
     match &tool.output {
         ToolOutput::Verdict(t) | ToolOutput::Live(t) | ToolOutput::Block { text: t, .. } => out.push_str(t),
         ToolOutput::None => {}
     }
     out.push('\n');
+    if let Interaction::Plan { text, .. } = &tool.interaction {
+        out.push_str(text);
+        out.push('\n');
+    }
+    if matches!(tool.interaction, Interaction::Question { .. }) {
+        for q in questions(tool) {
+            for key in ["header", "question"] {
+                if let Some(t) = q.get(key).and_then(serde_json::Value::as_str) {
+                    out.push_str(t);
+                    out.push('\n');
+                }
+            }
+            for o in q.get("options").and_then(serde_json::Value::as_array).into_iter().flatten() {
+                for key in ["label", "description"] {
+                    if let Some(t) = o.get(key).and_then(serde_json::Value::as_str) {
+                        out.push_str(t);
+                        out.push('\n');
+                    }
+                }
+            }
+        }
+    }
+    for step in &tool.subagents {
+        match step {
+            SubView::Tool(child) => tool_search_text(child, questions, out),
+            SubView::Said(t) => {
+                out.push_str(t);
+                out.push('\n');
+            }
+        }
+    }
 }
 
-/// The words a row is found by.
-pub(super) fn block_search_text(block: &DisplayBlock<'_>) -> String {
+/// The words a row is found by. `questions` reads a question card's questions, which live on its request.
+pub(super) fn block_search_text(block: &DisplayBlock<'_>, questions: &dyn Fn(&ToolView) -> Vec<serde_json::Value>) -> String {
     let mut out = String::new();
     match block {
         DisplayBlock::TimeDivider { .. } => {}
@@ -152,8 +199,8 @@ pub(super) fn block_search_text(block: &DisplayBlock<'_>) -> String {
                 out.push_str(detail);
             }
         }
-        DisplayBlock::ToolRun { tools, .. } => tools.iter().for_each(|t| tool_search_text(t, &mut out)),
-        DisplayBlock::Tool { tool, .. } => tool_search_text(tool, &mut out),
+        DisplayBlock::ToolRun { tools, .. } => tools.iter().for_each(|t| tool_search_text(t, questions, &mut out)),
+        DisplayBlock::Tool { tool, .. } => tool_search_text(tool, questions, &mut out),
         DisplayBlock::SwarmRoster { roster, .. } => {
             out.push_str(&roster.title);
             for m in &roster.members {
@@ -257,20 +304,62 @@ pub(super) fn ago(at: i64, now: i64) -> String {
     }
 }
 
-/// The line under the conversation: what the session is doing, or how long it has been quiet.
-pub(super) fn status_line(state: ChatState, last_activity: Option<i64>, last_at: Option<i64>, exit: Option<i64>, now: i64) -> Option<String> {
-    match state {
-        ChatState::Busy => Some(match last_activity.filter(|&at| now - at >= QUIET_MS) {
-            Some(at) => format!("Working… last activity {}, {}", since(at, now), time_label(at, now, true)),
-            None => "Working…".into(),
-        }),
-        ChatState::Waiting => Some("Waiting for your answer".into()),
-        ChatState::Ended => Some(match exit {
-            Some(code) if code != 0 => format!("Session ended (exit {code})"),
-            _ => "Session ended".into(),
-        }),
-        ChatState::Idle => last_at.filter(|&at| now - at >= QUIET_MS).map(|at| since(at, now)),
+/// The line under the last message (`chat.js` `paintTail`): "Working…" while a turn runs, saying how long it has
+/// been quiet once that is a minute; otherwise, once the conversation has been quiet a minute, when it was last heard.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct TailLine {
+    pub text: String,
+    /// When the quiet began, for the full time on hover.
+    pub at: Option<i64>,
+    pub working: bool,
+}
+
+pub(super) fn tail_line(state: ChatState, last_activity: Option<i64>, last_at: Option<i64>, has_items: bool, now: i64) -> Option<TailLine> {
+    if state == ChatState::Busy {
+        let quiet = last_activity.filter(|&at| now - at >= QUIET_MS);
+        return Some(match quiet {
+            Some(at) => TailLine { text: format!("Working… last activity {}, {}", since(at, now), time_label(at, now, true)), at: Some(at), working: true },
+            None => TailLine { text: "Working…".into(), at: None, working: true },
+        });
     }
+    last_at.filter(|&at| has_items && now - at >= QUIET_MS).map(|at| TailLine {
+        text: format!("Last message {}, {}", since(at, now), time_label(at, now, true)),
+        at: Some(at),
+        working: false,
+    })
+}
+
+pub(super) const HOST_BEHIND_TEXT: &str =
+    "This session was started by an older Session Deck. Restart it from the sidebar to pick up newer features.";
+
+/// A host that says a revision, and one older than the one that tells every viewer the same thing.
+pub(super) fn host_behind(revision: u32) -> bool {
+    revision > 0 && revision < HOST_REPLAYS
+}
+
+/// The list holds a head row (load earlier, the empty state) before the conversation and a tail row after it.
+pub(super) const HEAD_ROWS: usize = 1;
+
+/// What a list row is: the head, an item of the conversation (by its index), or the tail.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ListRow {
+    Head,
+    Item(usize),
+    Tail,
+}
+
+pub(super) fn list_row(list_ix: usize, items: usize) -> ListRow {
+    if list_ix < HEAD_ROWS {
+        ListRow::Head
+    } else if list_ix - HEAD_ROWS < items {
+        ListRow::Item(list_ix - HEAD_ROWS)
+    } else {
+        ListRow::Tail
+    }
+}
+
+pub(super) fn item_list_ix(item_ix: usize) -> usize {
+    item_ix + HEAD_ROWS
 }
 
 pub(super) struct FindState {
@@ -301,7 +390,9 @@ impl FindState {
 impl ChatView {
     pub(super) fn refind(&mut self, cx: &mut Context<Self>) {
         let query = self.find.input.read(cx).value().to_string();
-        let texts: Vec<String> = self.model.display_blocks().iter().map(block_search_text).collect();
+        let model = &self.model;
+        let questions = |tool: &ToolView| super::interactive::questions_of(model, tool.idx);
+        let texts: Vec<String> = model.display_blocks().iter().map(|b| block_search_text(b, &questions)).collect();
         self.find.matches = find_matches(&texts, &query);
         self.find.query = query;
         if self.find.current >= self.find.matches.len() {
@@ -311,7 +402,7 @@ impl ChatView {
 
     fn reveal_match(&mut self) {
         if let Some(&row) = self.find.matches.get(self.find.current) {
-            self.list.scroll_to_reveal_item(row);
+            self.list.scroll_to_reveal_item(item_list_ix(row));
             self.follow_bottom = false;
         }
     }
@@ -343,17 +434,30 @@ impl ChatView {
         if self.find.open { self.find.matches.get(self.find.current).copied() } else { None }
     }
 
-    pub(super) fn render_row(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn render_row(&mut self, list_ix: usize, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        match list_row(list_ix, self.model.items().len()) {
+            ListRow::Head => self.render_head(cx),
+            ListRow::Tail => self.render_tail(cx),
+            ListRow::Item(ix) => self.render_item(ix, window, cx),
+        }
+    }
+
+    fn render_item(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         self.prepare_row(ix, window, cx);
         let p = DeckPalette::get(cx);
+        let head = self.head_shows();
+        let tail_empty = self.tail_content(now_ms()).is_none();
         let items = self.model.items();
         let Some(item) = items.get(ix) else { return div().into_any_element() };
-        let prev = ix.checked_sub(1).and_then(|i| items.get(i)).map(|i| row_kind(&i.body));
+        let prev = match ix.checked_sub(1) {
+            Some(i) => items.get(i).map(|i| row_kind(&i.body)),
+            None => head.then_some(RowKind::Other),
+        };
         let gap = row_gap(prev, row_kind(&item.body));
         let block = self.model.display_block(item);
         let width = self.column();
         let found = self.current_match_row() == Some(ix);
-        let last = ix + 1 == items.len();
+        let last = ix + 1 == items.len() && tail_empty;
         let zoom = self.zoom;
         let content = self.render_block(ix, &block, &p, window, cx);
         div()
@@ -375,12 +479,125 @@ impl ChatView {
             .into_any_element()
     }
 
+    /// Load earlier sits above the conversation only when the host can page and there is more; the empty state shows
+    /// while there is nothing.
+    pub(super) fn head_shows(&self) -> bool {
+        self.earlier_offered() || self.model.items().is_empty()
+    }
+
+    pub(super) fn earlier_offered(&self) -> bool {
+        self.model.has_earlier() && self.model.host_pages()
+    }
+
+    /// What the head draws, as words: the list measures it again when this changes.
+    pub(super) fn head_signature(&self) -> String {
+        let earlier = if self.earlier_offered() { if self.model.loading_earlier() { "loading" } else if self.connected { "earlier" } else { "earlier-off" } } else { "" };
+        format!("{earlier}|{}", self.model.items().is_empty())
+    }
+
+    fn render_head(&self, cx: &mut Context<Self>) -> AnyElement {
+        let p = DeckPalette::get(cx);
+        let zoom = self.zoom;
+        let earlier = self.earlier_offered();
+        let empty = self.model.items().is_empty();
+        let slot = div().debug_selector(|| "chat-head".into()).w_full().flex().flex_col().items_center();
+        if !earlier && !empty {
+            return slot.into_any_element();
+        }
+        let loading = self.model.loading_earlier();
+        let usable = self.connected && !loading;
+        slot.pt(px(EDGE_GAP * zoom))
+            .when(earlier, |d| {
+                d.child(
+                    div()
+                        .id("chat-earlier")
+                        .debug_selector(|| "chat-earlier".into())
+                        .px(px(14. * zoom))
+                        .py(px(6. * zoom))
+                        .rounded(px(8. * zoom))
+                        .border_1()
+                        .border_color(p.chat_edge)
+                        .text_size(rems(0.875))
+                        .text_color(if usable { p.chat_fg } else { p.chat_fg2 })
+                        .when(usable, |d| {
+                            d.cursor_pointer().hover(|s| s.bg(p.chat_over)).on_click(cx.listener(|this, _, _, cx| {
+                                if this.connected
+                                    && !this.model.loading_earlier()
+                                    && let Some(ask) = this.model.ask_earlier()
+                                {
+                                    this.send(&ask);
+                                    this.after_model_change(cx);
+                                }
+                            }))
+                        })
+                        .child(if loading { "Loading…" } else { "Load earlier messages" }),
+                )
+            })
+            .when(empty, |d| {
+                d.child(
+                    chat_body(div(), zoom)
+                        .debug_selector(|| "chat-empty".into())
+                        .py(px(56. * zoom))
+                        .text_color(p.chat_fg3)
+                        .child("Type a message to start."),
+                )
+            })
+            .into_any_element()
+    }
+
+    /// The tail's line and whether the host-behind note shows; `None` when the tail draws nothing.
+    pub(super) fn tail_content(&self, now: i64) -> Option<(Option<TailLine>, bool)> {
+        let line = tail_line(self.model.state(), self.model.last_activity_ms(), self.model.last_at(), !self.model.items().is_empty(), now);
+        let behind = host_behind(self.model.stream.host_revision);
+        (line.is_some() || behind).then_some((line, behind))
+    }
+
+    pub(super) fn tail_signature(&self) -> String {
+        match self.tail_content(now_ms()) {
+            None => String::new(),
+            Some((line, behind)) => format!("{}|{}|{behind}", line.as_ref().map_or("", |l| l.text.as_str()), self.model.items().len()),
+        }
+    }
+
+    fn render_tail(&self, cx: &mut Context<Self>) -> AnyElement {
+        let slot = div().debug_selector(|| "chat-tail".into()).w_full().flex().justify_center();
+        let Some((line, behind)) = self.tail_content(now_ms()) else { return slot.into_any_element() };
+        let p = DeckPalette::get(cx);
+        let zoom = self.zoom;
+        let prev = self.model.items().last().map(|i| row_kind(&i.body));
+        let gap = row_gap(prev, RowKind::Other);
+        slot.pt(px(gap * zoom)).pb(px(TRANSCRIPT_BOTTOM_PAD * zoom))
+            .child(
+                chat_body(div(), zoom)
+                    .debug_selector(|| "chat-tail-column".into())
+                    .w(px(self.column()))
+                    .max_w_full()
+                    .min_w_0()
+                    .px(px(CHAT_SIDE_PADDING * zoom))
+                    .flex()
+                    .flex_col()
+                    .gap(px(BLOCK_GAP * zoom))
+                    .when_some(line, |d, line| {
+                        let tip = line.at.map(full_time).filter(|t| !t.is_empty());
+                        d.child(
+                            div()
+                                .id("chat-tail-line")
+                                .w_full()
+                                .text_size(rems(0.875))
+                                .text_color(p.chat_fg3)
+                                .when(!line.working, |d| d.flex().justify_center())
+                                .child(line.text)
+                                .when_some(tip, |d, tip| d.tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx))),
+                        )
+                    })
+                    .when(behind, |d| d.child(div().text_size(rems(0.875)).text_color(p.chat_amber).child(HOST_BEHIND_TEXT))),
+            )
+            .into_any_element()
+    }
+
     pub(super) fn render_transcript(&mut self, p: &DeckPalette, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let width = self.column();
         let rows = list(self.list.clone(), cx.processor(|this: &mut ChatView, ix: usize, window, cx| this.render_row(ix, window, cx))).size_full();
-        let now = now_ms();
-        let status = status_line(self.model.state(), self.model.last_activity_ms(), self.model.last_at(), self.model.exit_code(), now);
-        let earlier = self.model.earlier() && self.model.history_ask().is_some();
         let show_jump = !self.row_keys.is_empty() && (self.far_from_bottom || (self.has_unread_below && !self.follow_bottom));
 
         div()
@@ -390,33 +607,6 @@ impl ChatView {
             .relative()
             .flex()
             .flex_col()
-            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, window, cx| this.drag_grip(event, window, cx)))
-            .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| this.end_grip(cx)))
-            .when(earlier, |d| {
-                d.child(
-                    div().w_full().flex().justify_center().py_1().child(
-                        div()
-                            .id("chat-earlier")
-                            .px_3()
-                            .py_1()
-                            .rounded_full()
-                            .border_1()
-                            .border_color(p.chat_line)
-                            .bg(p.chat_raised)
-                            .text_xs()
-                            .text_color(p.chat_fg2)
-                            .cursor_pointer()
-                            .hover(|s| s.bg(p.chat_over).text_color(p.chat_fg))
-                            .child("Load earlier messages")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                if let Some(ask) = this.model.ask_earlier() {
-                                    this.send(&ask);
-                                    cx.notify();
-                                }
-                            })),
-                    ),
-                )
-            })
             .child(
                 div()
                     .id("chat-rows")
@@ -428,20 +618,6 @@ impl ChatView {
                     .child(self.render_grips(width, p, cx))
                     .on_click(cx.listener(|this, event: &ClickEvent, window, cx| this.clicked_transcript(event, window, cx))),
             )
-            .when_some(status, |d, text| {
-                let busy = self.model.busy();
-                d.child(
-                    div().w_full().flex().justify_center().pb_1().child(
-                        div()
-                            .w(px(width))
-                            .max_w_full()
-                            .px(px(CHAT_SIDE_PADDING * self.zoom))
-                            .text_sm()
-                            .text_color(if busy { p.chat_fg2 } else { p.chat_fg3 })
-                            .child(text),
-                    ),
-                )
-            })
             .when(self.find.open, |d| d.child(self.render_find_bar(p, cx)))
             .when(show_jump, |d| d.child(self.render_jump(p, cx)))
     }
@@ -509,7 +685,7 @@ impl ChatView {
         )
     }
 
-    fn drag_grip(&mut self, event: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn drag_grip(&mut self, event: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
         let Some(drag) = self.grip else { return };
         if event.pressed_button != Some(MouseButton::Left) {
             self.end_grip(cx);
@@ -528,7 +704,7 @@ impl ChatView {
         window.refresh();
     }
 
-    fn end_grip(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn end_grip(&mut self, cx: &mut Context<Self>) {
         if self.grip.take().is_some() {
             (self.sink)(AppCommand::SetChatColumnWidth(self.chosen_width));
             cx.notify();
@@ -606,13 +782,19 @@ impl ChatView {
     }
 
     pub(super) fn render_time_divider(&self, at_ms: i64, p: &DeckPalette) -> AnyElement {
+        let tip = full_time(at_ms);
         div()
             .w_full()
             .flex()
             .justify_center()
-            .text_sm()
-            .text_color(p.chat_fg3)
-            .child(SharedString::from(time_label(at_ms, now_ms(), false)))
+            .child(
+                div()
+                    .id(SharedString::from(format!("time-{at_ms}")))
+                    .text_size(rems(0.875))
+                    .text_color(p.chat_fg3)
+                    .child(SharedString::from(time_label(at_ms, now_ms(), false)))
+                    .when(!tip.is_empty(), |d| d.tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx))),
+            )
             .into_any_element()
     }
 }
@@ -641,9 +823,41 @@ mod tests {
         let mut model = ChatModel::new();
         model.add_pending_user("where is the needle", vec![], vec![], vec![]);
         model.add_note(sd_chat_core::model::Tone::Plain, "a haystack note");
-        let rows: Vec<String> = model.display_blocks().iter().map(block_search_text).collect();
+        let none = |_: &ToolView| Vec::new();
+        let rows: Vec<String> = model.display_blocks().iter().map(|b| block_search_text(b, &none)).collect();
         assert_eq!(find_matches(&rows, "needle").len(), 1);
         assert_eq!(find_matches(&rows, "haystack").len(), 1);
+    }
+
+    #[test]
+    fn find_reads_what_a_call_carries_its_subagent_its_questions_and_its_plan() {
+        use sd_chat_core::model::ChatModel;
+        use serde_json::json;
+        let call = |id: &str, name: &str, input: serde_json::Value| {
+            json!({ "type": "assistant", "message": { "role": "assistant", "content": [{ "type": "tool_use", "id": id, "name": name, "input": input }] }, "parent_tool_use_id": null })
+        };
+        let mut model = ChatModel::new();
+        model.ingest_durable_line(&call("w1", "Write", json!({ "file_path": "a.txt", "content": "giraffe content" })));
+        model.ingest_durable_line(&call("e1", "Edit", json!({ "file_path": "b.rs", "old_string": "ocelot", "new_string": "okapi" })));
+        model.ingest_durable_line(&call("j1", "Frobnicate", json!({ "thing": "pangolin" })));
+        model.ingest_durable_line(&call("a1", "Agent", json!({ "description": "look around", "prompt": "find the narwhal" })));
+        model.ingest_durable_line(&json!({ "type": "assistant", "message": { "role": "assistant", "content": [{ "type": "text", "text": "the wombat is here" }] }, "parent_tool_use_id": "a1" }));
+        model.ingest_durable_line(&call("q1", "AskUserQuestion", json!({})));
+        model.ingest_durable_line(&json!({ "type": "control_request", "request_id": "r1", "request": { "subtype": "can_use_tool", "tool_name": "AskUserQuestion", "tool_use_id": "q1",
+            "input": { "questions": [{ "header": "Pick", "question": "Which quokka?", "options": [{ "label": "Tapir", "description": "a striped marmoset" }] }] } } }));
+        model.ingest_durable_line(&call("p1", "ExitPlanMode", json!({})));
+        model.ingest_durable_line(&json!({ "type": "control_request", "request_id": "r2", "request": { "subtype": "can_use_tool", "tool_name": "ExitPlanMode", "tool_use_id": "p1",
+            "input": { "plan": "# Plan
+build the capybara" } } }));
+
+        let questions = |tool: &ToolView| crate::views::chat::interactive::questions_of(&model, tool.idx);
+        let rows: Vec<String> = model.display_blocks().iter().map(|b| block_search_text(b, &questions)).collect();
+        for word in ["giraffe", "ocelot", "okapi", "pangolin", "narwhal", "wombat", "quokka", "tapir", "marmoset", "capybara"] {
+            assert_eq!(find_matches(&rows, word).len(), 1, "{word} in {rows:#?}");
+        }
+        let none = |_: &ToolView| Vec::new();
+        let blind: Vec<String> = model.display_blocks().iter().map(|b| block_search_text(b, &none)).collect();
+        assert!(find_matches(&blind, "marmoset").is_empty(), "control: an option's words come from the request, through the reader");
     }
 
     #[test]
@@ -684,10 +898,51 @@ mod tests {
         assert_eq!(since(now - 3 * 3_600_000, now), "3 hours ago");
         assert_eq!(ago(now - 10_000, now), "just now");
         assert_eq!(ago(now - 2 * 3_600_000, now), "2h ago");
-        assert_eq!(status_line(ChatState::Busy, Some(now - 1_000), None, None, now).as_deref(), Some("Working…"));
-        assert!(status_line(ChatState::Busy, Some(now - 120_000), None, None, now).unwrap().starts_with("Working… last activity 2 minutes ago"));
-        assert_eq!(status_line(ChatState::Idle, None, Some(now - 1_000), None, now), None);
-        assert_eq!(status_line(ChatState::Ended, None, None, Some(3), now).as_deref(), Some("Session ended (exit 3)"));
+    }
+
+    #[test]
+    fn the_tail_says_working_or_when_the_conversation_was_last_heard_from() {
+        let now = 10 * 86_400_000;
+        let working = tail_line(ChatState::Busy, Some(now - 1_000), None, true, now).expect("a turn is running");
+        assert_eq!((working.text.as_str(), working.at, working.working), ("Working…", None, true));
+        let still = tail_line(ChatState::Busy, Some(now - 120_000), None, true, now).unwrap();
+        assert!(still.text.starts_with("Working… last activity 2 minutes ago, "), "{}", still.text);
+        assert_eq!(still.at, Some(now - 120_000));
+        assert_eq!(tail_line(ChatState::Busy, None, None, false, now).map(|l| l.text), Some("Working…".into()), "busy before anything is said");
+
+        assert_eq!(tail_line(ChatState::Idle, None, Some(now - 1_000), true, now), None, "not quiet for a minute yet");
+        let quiet = tail_line(ChatState::Idle, None, Some(now - 5 * 60_000), true, now).unwrap();
+        assert!(quiet.text.starts_with("Last message 5 minutes ago, "), "{}", quiet.text);
+        assert_eq!((quiet.at, quiet.working), (Some(now - 5 * 60_000), false));
+        assert!(tail_line(ChatState::Waiting, None, Some(now - 5 * 60_000), true, now).is_some(), "a question waiting still says when");
+        assert!(tail_line(ChatState::Ended, None, Some(now - 5 * 60_000), true, now).is_some());
+        assert_eq!(tail_line(ChatState::Idle, None, Some(now - 5 * 60_000), false, now), None, "nothing shown, nothing to time");
+    }
+
+    #[test]
+    fn a_host_from_before_replays_is_behind_and_an_unknown_one_is_not() {
+        assert!(!host_behind(0), "a host that has not said its revision yet");
+        assert!(host_behind(1));
+        assert!(host_behind(HOST_REPLAYS - 1));
+        assert!(!host_behind(HOST_REPLAYS));
+        assert!(!host_behind(HOST_REPLAYS + 4));
+    }
+
+    #[test]
+    fn the_list_holds_a_head_then_the_items_then_a_tail() {
+        assert_eq!(list_row(0, 3), ListRow::Head);
+        assert_eq!(list_row(1, 3), ListRow::Item(0));
+        assert_eq!(list_row(3, 3), ListRow::Item(2));
+        assert_eq!(list_row(4, 3), ListRow::Tail);
+        assert_eq!(list_row(1, 0), ListRow::Tail);
+        assert_eq!(item_list_ix(0), 1);
+        assert_eq!(item_list_ix(5), 6);
+    }
+
+    #[test]
+    fn a_full_time_names_the_day_the_date_and_the_clock() {
+        let at = Local.with_ymd_and_hms(2026, 11, 24, 15, 7, 0).single().unwrap().timestamp_millis();
+        assert_eq!(full_time(at), "Tuesday, November 24, 2026 at 3:07 PM");
     }
 
     #[test]

@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     App, ClipboardItem, Entity, ExternalPaths, FocusHandle, Focusable, FollowMode, Image, ImageFormat, KeyDownEvent, ListAlignment,
-    ListScrollEvent, ListState, Subscription, Task, Window, div, px,
+    ListScrollEvent, ListState, MouseButton, MouseMoveEvent, Subscription, Task, Window, div, px,
 };
 use sd_chat_core::model::{ChatModel, ChatState, FrameOutcome, ItemKey, Tone};
 use sd_chat_core::wire::{ClientMessage, HostFrame};
@@ -139,6 +139,10 @@ pub struct ChatView {
 
     list: ListState,
     row_keys: Vec<ItemKey>,
+    /// The last item and its revision as last synced: new words in it count as news below, like a new item.
+    tail_mark: Option<(ItemKey, u64)>,
+    head_sig: String,
+    tail_sig: String,
     follow_bottom: bool,
     has_unread_below: bool,
     far_from_bottom: bool,
@@ -173,7 +177,7 @@ impl ChatView {
         cx: &mut Context<Self>,
     ) -> Self {
         let model = ChatModel::new().with_clock(Arc::new(now_ms)).with_local_offset(Arc::new(local_offset_ms));
-        let list = ListState::new(0, ListAlignment::Bottom, px(600.));
+        let list = ListState::new(transcript::HEAD_ROWS + 1, ListAlignment::Bottom, px(600.));
         list.set_follow_mode(FollowMode::Tail);
         let weak = cx.entity().downgrade();
         // gpui calls this while holding the list's state mutably borrowed, so reading the list here panics.
@@ -217,6 +221,9 @@ impl ChatView {
             pane_width: Rc::new(Cell::new(0.0)),
             list,
             row_keys: Vec::new(),
+            tail_mark: None,
+            head_sig: String::new(),
+            tail_sig: String::new(),
             follow_bottom: true,
             has_unread_below: false,
             far_from_bottom: false,
@@ -495,15 +502,19 @@ impl ChatView {
 
     fn sync_rows(&mut self) {
         let keys: Vec<ItemKey> = self.model.items().iter().map(|i| i.key).collect();
+        let tail = self.model.items().last().map(|i| (i.key, i.rev));
         let grew_at_end = keys.len() > self.row_keys.len() && keys.last() != self.row_keys.last();
         if let Some(splice) = transcript::key_splice(&self.row_keys, &keys) {
-            self.list.splice(splice.old.clone(), splice.count);
+            let at = transcript::item_list_ix(splice.old.start)..transcript::item_list_ix(splice.old.end);
+            self.list.splice(at, splice.count);
             let after = splice.old.start + splice.count;
             if after < keys.len() {
-                self.list.remeasure_items(after..after + 1);
+                self.remeasure_row(after);
             }
         }
         let dirty = self.model.take_dirty();
+        let last_same = tail.is_some() && keys.last() == self.row_keys.last();
+        let last_moved = last_same && (tail.map(|t| t.1) != self.tail_mark.map(|t| t.1) || keys.last().is_some_and(|k| dirty.changed.contains(k)));
         let mut index: HashMap<ItemKey, usize> = HashMap::with_capacity(dirty.changed.len());
         if !dirty.changed.is_empty() {
             for (ix, key) in keys.iter().enumerate() {
@@ -512,13 +523,34 @@ impl ChatView {
         }
         for key in dirty.changed {
             if let Some(&ix) = index.get(&key) {
-                self.list.remeasure_items(ix..ix + 1);
+                self.list.remeasure_items(transcript::item_list_ix(ix)..transcript::item_list_ix(ix) + 1);
             }
         }
-        if grew_at_end && !self.follow_bottom {
+        if (grew_at_end || last_moved) && !self.follow_bottom {
             self.has_unread_below = true;
         }
         self.row_keys = keys;
+        self.tail_mark = tail;
+    }
+
+    /// The head and tail rows change with the clock and the connection, not the model: the list measures them again
+    /// when what they say changes, and the rows beside them whose room depends on them.
+    fn sync_edges(&mut self) {
+        let head = self.head_signature();
+        if head != self.head_sig {
+            self.head_sig = head;
+            self.list.remeasure_items(0..transcript::HEAD_ROWS);
+            self.remeasure_row(0);
+        }
+        let tail = self.tail_signature();
+        if tail != self.tail_sig {
+            self.tail_sig = tail;
+            let end = transcript::item_list_ix(self.row_keys.len());
+            self.list.remeasure_items(end..end + 1);
+            if let Some(last) = self.row_keys.len().checked_sub(1) {
+                self.remeasure_row(last);
+            }
+        }
     }
 
     fn sync_rewind(&mut self, cx: &mut Context<Self>) {
@@ -617,9 +649,11 @@ impl ChatView {
         cx.notify();
     }
 
+    /// `row` is an item's index; the list holds the head row before it.
     fn remeasure_row(&self, row: usize) {
         if row < self.row_keys.len() {
-            self.list.remeasure_items(row..row + 1);
+            let ix = transcript::item_list_ix(row);
+            self.list.remeasure_items(ix..ix + 1);
         }
     }
 
@@ -691,6 +725,7 @@ impl Render for ChatView {
             self.chosen_width = chosen_width;
             self.list.remeasure();
         }
+        self.sync_edges();
         self.composer.prepare(window, cx);
         let pane = div()
             .id("chat-pane")
@@ -699,6 +734,9 @@ impl Render for ChatView {
             .key_context("ChatView")
             .capture_key_down(cx.listener(Self::on_root_key))
             .on_drop(cx.listener(|this, paths: &ExternalPaths, _window, cx| this.attach_paths(paths.paths().to_vec(), cx)))
+            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, window, cx| this.drag_grip(event, window, cx)))
+            .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| this.end_grip(cx)))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(|this, _, _, cx| this.end_grip(cx)))
             .size_full()
             .relative()
             .flex()
@@ -1100,6 +1138,124 @@ mod tests {
         cx.simulate_click(option.center(), gpui_kit::Modifiers::default());
         frame(cx);
         assert_eq!(sent.lock().unwrap().len(), 1, "control: a live card's single question is answered by a click");
+    }
+
+    fn host_lines(chat: &Entity<ChatView>, cx: &mut gpui_test::VisualTestContext) -> Arc<Mutex<Vec<String>>> {
+        let sent = Arc::new(Mutex::new(Vec::<String>::new()));
+        chat.update(cx, |chat, _| {
+            let sink = sent.clone();
+            chat.callbacks.send_host_json = Arc::new(move |line| sink.lock().unwrap().push(line));
+            chat.connected = true;
+        });
+        sent
+    }
+
+    #[test]
+    fn an_empty_chat_says_to_type_and_the_first_message_takes_its_place() {
+        let mut app = TestAppContext::single();
+        let (chat, cx) = chat_window(&mut app);
+        assert!(cx.debug_bounds("chat-empty").is_some(), "nothing said yet");
+        chat.update(cx, |chat, cx| with_notes(chat, 1, cx));
+        frame(cx);
+        assert!(cx.debug_bounds("chat-empty").is_none());
+        assert!(cx.debug_bounds("chat-row-0").is_some());
+    }
+
+    #[test]
+    fn load_earlier_is_the_first_row_of_the_list_and_asks_once_while_connected() {
+        let mut app = TestAppContext::single();
+        let (chat, cx) = chat_window(&mut app);
+        let sent = host_lines(&chat, cx);
+        let said = serde_json::json!({ "type": "assistant", "uuid": "a-1", "message": { "role": "assistant", "content": [{ "type": "text", "text": "hi" }] }, "parent_tool_use_id": null });
+        chat.update(cx, |chat, cx| {
+            chat.model.stream.host_revision = 2;
+            chat.model.set_earlier(true);
+            chat.model.ingest_durable_line(&said);
+            chat.after_model_change(cx);
+        });
+        frame(cx);
+        assert!(cx.debug_bounds("chat-earlier").is_none(), "a host that cannot page is not asked");
+
+        chat.update(cx, |chat, cx| {
+            chat.model.stream.host_revision = 7;
+            cx.notify();
+        });
+        frame(cx);
+        let button = cx.debug_bounds("chat-earlier").expect("the host pages and there is more");
+        let first = cx.debug_bounds("chat-row-0").unwrap();
+        assert!(button.bottom() <= first.top(), "it sits in the list above the first message: {button:?} {first:?}");
+
+        chat.update(cx, |chat, _| chat.connected = false);
+        cx.simulate_click(button.center(), gpui_kit::Modifiers::default());
+        frame(cx);
+        assert!(sent.lock().unwrap().is_empty(), "nothing is asked on a closed socket");
+
+        chat.update(cx, |chat, cx| {
+            chat.connected = true;
+            cx.notify();
+        });
+        frame(cx);
+        let button = cx.debug_bounds("chat-earlier").unwrap();
+        cx.simulate_click(button.center(), gpui_kit::Modifiers::default());
+        frame(cx);
+        assert_eq!(sent.lock().unwrap().len(), 1, "one page is asked for");
+        assert!(sent.lock().unwrap()[0].contains("history"), "{:?}", sent.lock().unwrap());
+        assert!(chat.read_with(cx, |chat, _| chat.model.loading_earlier()));
+        let button = cx.debug_bounds("chat-earlier").expect("it stays while the page comes");
+        cx.simulate_click(button.center(), gpui_kit::Modifiers::default());
+        frame(cx);
+        assert_eq!(sent.lock().unwrap().len(), 1, "and is not asked for twice");
+    }
+
+    #[test]
+    fn the_tail_row_comes_after_the_last_message_and_takes_the_bottom_padding_from_it() {
+        let mut app = TestAppContext::single();
+        let (_sent, _state, chat, cx) = wide_chat(&mut app, sd_protocol::Settings::default());
+        let pad = |cx: &mut gpui_test::VisualTestContext| {
+            frame(cx);
+            let slot = cx.debug_bounds("chat-slot-0").expect("the note is drawn");
+            let row = cx.debug_bounds("chat-row-0").unwrap();
+            f32::from(slot.bottom() - row.bottom())
+        };
+        assert_eq!(pad(cx), transcript::TRANSCRIPT_BOTTOM_PAD);
+        assert!(cx.debug_bounds("chat-tail-column").is_none(), "control: nothing to say under it");
+
+        chat.update(cx, |chat, cx| {
+            chat.model.stream.host_revision = 5;
+            cx.notify();
+        });
+        assert_eq!(pad(cx), 0.0, "the note gives up the padding");
+        let row = cx.debug_bounds("chat-row-0").unwrap();
+        let tail = cx.debug_bounds("chat-tail-column").expect("a host from before replays says so under the conversation");
+        assert_eq!(f32::from(tail.top() - row.bottom()), transcript::BLOCK_GAP);
+
+        chat.update(cx, |chat, cx| {
+            chat.model.stream.host_revision = 7;
+            cx.notify();
+        });
+        assert_eq!(pad(cx), transcript::TRANSCRIPT_BOTTOM_PAD, "and takes it back when the tail is empty again");
+        assert!(cx.debug_bounds("chat-tail-column").is_none());
+    }
+
+    #[test]
+    fn new_words_in_the_last_message_count_as_news_below_for_a_reader_further_up() {
+        let mut app = TestAppContext::single();
+        let (chat, cx) = chat_window(&mut app);
+        let call = serde_json::json!({ "type": "assistant", "message": { "role": "assistant", "content": [{ "type": "tool_use", "id": "b1", "name": "Bash", "input": { "command": "ls" } }] }, "parent_tool_use_id": null });
+        let result = serde_json::json!({ "type": "user", "message": { "role": "user", "content": [{ "type": "tool_result", "tool_use_id": "b1", "content": "a.txt", "is_error": false }] }, "parent_tool_use_id": null });
+        chat.update(cx, |chat, cx| {
+            chat.model.ingest_durable_line(&call);
+            chat.after_model_change(cx);
+            chat.follow_bottom = false;
+            chat.has_unread_below = false;
+            chat.after_model_change(cx);
+        });
+        assert!(!chat.read_with(cx, |chat, _| chat.has_unread_below), "control: nothing changed");
+        chat.update(cx, |chat, cx| {
+            chat.model.ingest_durable_line(&result);
+            chat.after_model_change(cx);
+        });
+        assert!(chat.read_with(cx, |chat, _| chat.has_unread_below), "the last call's result arrived below");
     }
 
     fn frame(cx: &mut gpui_test::VisualTestContext) {
