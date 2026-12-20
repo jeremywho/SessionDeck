@@ -198,7 +198,8 @@ internal sealed class DesktopActionService
     public void EndSession(HostRecord host, string? liveSessionId = null)
     {
         ForgetSession(liveSessionId is { Length: > 0 } ? liveSessionId : host.SessionId);
-        if (!host.HasExited) KillHost(host);
+        if (host.HasExited) ForgetHost(host);
+        else KillHost(host);
     }
 
     public void ForgetExitedHost(HostRecord host, string? liveSessionId = null)

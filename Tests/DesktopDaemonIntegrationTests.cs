@@ -60,6 +60,7 @@ public class DesktopDaemonIntegrationTests : IAsyncDisposable
         public int PrFetches;
         public bool HostsAlive = true;
         public Func<TimeSpan, Task> KillWait = _ => Task.CompletedTask;
+        public Func<TimeSpan, Task> ContextWait = _ => Task.CompletedTask;
         public readonly ConcurrentQueue<StartPlan> Spawned = new();
         public readonly ConcurrentQueue<string> Calls = new();
         public readonly ConcurrentQueue<int> KilledTrees = new();
@@ -155,7 +156,7 @@ public class DesktopDaemonIntegrationTests : IAsyncDisposable
                 LanAddress = () => "192.0.2.10",
                 Folders = _ => new List<string> { @"C:\work" },
                 ApplyGateway = s => Server.SetMobileListenerAsync(s.Gateway.Enabled, s.Gateway.Port, s.Gateway.Relay.Key),
-                Delay = _ => Task.CompletedTask,
+                Delay = t => ContextWait(t),
             };
             Context.Attach(Server);
             Server.Machine = () => new MachineLoad(12, 40, 51.2, 128.0, 3, T0);
@@ -178,6 +179,12 @@ public class DesktopDaemonIntegrationTests : IAsyncDisposable
                 foreach (var (k, v) in parents ?? new()) _parents[k] = v;
             }
             State.Rebuild();
+        }
+
+        /// <summary>The host's process is gone and its record pruned, with no rebuild: only the next scan sees it.</summary>
+        public void Exit(string hostId)
+        {
+            lock (_lock) _hosts.RemoveAll(h => h.Id == hostId);
         }
 
         public HttpClient Desktop(string? token = Admin)
@@ -733,6 +740,45 @@ public class DesktopDaemonIntegrationTests : IAsyncDisposable
         Assert.Contains("forget-host:h1", rig.Calls);
         Assert.Equal(HttpStatusCode.NotFound, (await desktop.PostAsync("/desktop/sessions/nohost/restart", new StringContent(""))).StatusCode);
         Assert.Equal(HttpStatusCode.MethodNotAllowed, (await desktop.GetAsync("/desktop/sessions/h1/end")).StatusCode);
+    }
+
+    [Fact]
+    public async Task Ending_an_exited_host_forgets_its_record_and_drops_it_from_the_list()
+    {
+        var rig = NewRig();
+        var host = Host("h1", "s1");
+        host.ExitCode = 1;
+        rig.Live(new[] { host }, new[] { Info("s1", "deck one") });
+        Assert.Contains(rig.State.DesktopSessions.Sessions, e => e.HostId == "h1");
+        using var desktop = rig.Desktop();
+
+        Assert.Equal(HttpStatusCode.NoContent, (await desktop.PostAsync("/desktop/sessions/h1/end", new StringContent(""))).StatusCode);
+        Assert.Contains("forget-session:s1", rig.Calls);
+        Assert.Contains("forget-host:h1", rig.Calls);
+        Assert.DoesNotContain("kill:h1", rig.Calls);
+        await WaitUntil(() => rig.State.DesktopSessions.Sessions.All(e => e.HostId != "h1"));
+    }
+
+    [Fact]
+    public async Task Ending_a_live_host_rebuilds_the_list_once_the_host_has_exited()
+    {
+        var rig = NewRig();
+        Standard(rig);
+        var exited = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        int waits = 0;
+        rig.ContextWait = _ => { Interlocked.Increment(ref waits); return exited.Task; };
+        using var desktop = rig.Desktop();
+
+        Assert.Equal(HttpStatusCode.NoContent, (await desktop.PostAsync("/desktop/sessions/h1/end", new StringContent(""))).StatusCode);
+        Assert.Contains("kill:h1", rig.Calls);
+        await WaitUntil(() => Volatile.Read(ref waits) == 1);
+        Assert.Contains(rig.State.DesktopSessions.Sessions, e => e.HostId == "h1");
+
+        rig.Exit("h1");
+        rig.HostsAlive = false;
+        exited.SetResult();
+        await WaitUntil(() => rig.State.DesktopSessions.Sessions.All(e => e.HostId != "h1"));
+        Assert.Equal(1, Volatile.Read(ref waits));
     }
 
     [Fact]

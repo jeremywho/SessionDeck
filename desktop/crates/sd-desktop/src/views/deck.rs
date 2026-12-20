@@ -317,7 +317,7 @@ pub fn tab_menu(tab: &TabItem, group_idx: usize, session_id: &str, cwd: &str) ->
     let h = || tab.host_id.clone();
     vec![
         item("Close tab", vec![C::CloseTab(h())]),
-        item("Close & end session", vec![C::CloseTab(h()), C::EndSession(h())]),
+        item("Close & end session", vec![C::EndSession(h())]),
         MenuEntry::Separator,
         item("Close other tabs", vec![C::CloseOtherTabs(h())]),
         item("Close all tabs", vec![C::CloseAllTabsInGroup(group_idx)]),
@@ -1660,7 +1660,7 @@ mod tests {
         assert_eq!(commands(&entries, "Close tab"), vec![vec![AppCommand::CloseTab("h1".into())]]);
         assert_eq!(
             commands(&entries, "Close & end session"),
-            vec![vec![AppCommand::CloseTab("h1".into()), AppCommand::EndSession("h1".into())]]
+            vec![vec![AppCommand::EndSession("h1".into())]]
         );
         assert_eq!(commands(&entries, "Close other tabs"), vec![vec![AppCommand::CloseOtherTabs("h1".into())]]);
         assert_eq!(commands(&entries, "Close all tabs"), vec![vec![AppCommand::CloseAllTabsInGroup(3)]]);

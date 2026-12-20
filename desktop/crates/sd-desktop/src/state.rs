@@ -1,5 +1,5 @@
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use sd_deck::{DeckModel, DeckTab, DropSide, HostRef};
@@ -274,6 +274,8 @@ pub struct AppState {
     pub pair_code: Option<PairCodeResponse>,
     /// Titles hosts reported over their sockets (a terminal's OSC title), by host id; they win over the scan's.
     pub live_titles: BTreeMap<String, String>,
+    /// Hosts asked to end or be removed, hidden from scans that still list them until one does not.
+    pub ending: BTreeSet<String>,
     pub has_snapshot: bool,
 }
 
@@ -304,6 +306,7 @@ impl Default for AppState {
             status_message: None,
             pair_code: None,
             live_titles: BTreeMap::new(),
+            ending: BTreeSet::new(),
             has_snapshot: false,
         }
     }
@@ -449,6 +452,7 @@ impl AppState {
         let hosts: Vec<TabItem> =
             self.sessions.iter().filter(|s| !s.is_background_agent).map(TabItem::from_entry).collect();
         self.deck.restore(&deck, &hosts, |h| h);
+        self.ending.clear();
         if !self.has_snapshot {
             self.focus_request += 1;
         }
@@ -458,7 +462,9 @@ impl AppState {
 
     pub fn apply_event(&mut self, event: DesktopEvent) {
         match event {
-            DesktopEvent::Sessions(payload) => {
+            DesktopEvent::Sessions(mut payload) => {
+                self.ending.retain(|id| payload.sessions.iter().any(|s| s.host_id == *id));
+                payload.sessions.retain(|s| !self.ending.contains(&s.host_id));
                 self.sessions = payload.sessions;
                 self.external = payload.external;
                 self.external_count = payload.external_count.max(0) as usize;
@@ -548,6 +554,9 @@ impl AppState {
             }
             DaemonInbound::Settings(settings) => self.replace_settings(*settings),
             DaemonInbound::Failed { request, error } => {
+                if request == "End session" || request == "Remove session" {
+                    self.ending.clear();
+                }
                 self.status_message = Some(if error.is_empty() { format!("{request} failed") } else { format!("{request}: {error}") });
             }
         }
@@ -684,6 +693,16 @@ impl AppState {
         if changed { self.persist_layout().into_iter().collect() } else { Vec::new() }
     }
 
+    fn drop_session(&mut self, host_id: &str, request: DaemonRequest) -> Vec<Effect> {
+        let closed = self.deck.close(host_id).is_some();
+        self.sessions.retain(|s| s.host_id != host_id);
+        self.live_titles.remove(host_id);
+        self.ending.insert(host_id.to_string());
+        let mut effects = vec![Effect::Daemon(request)];
+        effects.extend(self.deck_changed(closed));
+        effects
+    }
+
     fn mark_read(&mut self, session_id: &str) -> Vec<Effect> {
         if session_id.is_empty() {
             return Vec::new();
@@ -722,14 +741,13 @@ impl AppState {
             C::OpenSession(host_id) => self.open_session(&host_id),
             C::StartSession(req) => daemon(D::StartSession(req)),
             C::RestartSession(host_id) => daemon(D::RestartSession { host_id, force: false }),
-            C::EndSession(host_id) => daemon(D::EndSession(host_id)),
-            C::RemoveSession(host_id) => {
-                let closed = self.deck.close(&host_id).is_some();
-                self.sessions.retain(|s| s.host_id != host_id);
-                let mut effects = vec![Effect::Daemon(D::RemoveSession(host_id))];
-                effects.extend(self.deck_changed(closed));
-                effects
+            C::EndSession(host_id) => {
+                let already_exited = self.session(&host_id).is_some_and(|s| s.host_exited)
+                    || self.deck.find_by_host(&host_id).is_some_and(|t| t.exited);
+                let request = if already_exited { D::RemoveSession(host_id.clone()) } else { D::EndSession(host_id.clone()) };
+                self.drop_session(&host_id, request)
             }
+            C::RemoveSession(host_id) => self.drop_session(&host_id, D::RemoveSession(host_id.clone())),
             C::AdoptExternal(session_id, chat) => {
                 daemon(D::Adopt(AdoptRequest { session_id, chat, ..AdoptRequest::default() }))
             }
@@ -1534,6 +1552,111 @@ mod tests {
         state.handle(AppCommand::RemoveSession("h1".into()));
         state.apply_event(DesktopEvent::Sessions(DesktopSessionsPayload::default()));
         assert!(state.live_titles.is_empty(), "titles of hosts that are gone are dropped");
+    }
+
+    fn scanned(sessions: Vec<DesktopSessionEntry>) -> DesktopEvent {
+        DesktopEvent::Sessions(DesktopSessionsPayload { sessions, external: vec![], external_count: 0 })
+    }
+
+    fn daemon_requests(effects: &[Effect]) -> Vec<&DaemonRequest> {
+        effects
+            .iter()
+            .filter_map(|e| match e {
+                Effect::Daemon(DaemonRequest::PutLayout(_)) => None,
+                Effect::Daemon(r) => Some(r),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn ending_a_session_closes_its_tab_and_its_row_at_once() {
+        let mut state = state_with(vec![entry("h1", "s1", "a"), entry("h2", "s2", "b")]);
+        state.handle(AppCommand::SplitTabRight("h2".into()));
+        state.handle(AppCommand::UnpinGroup(1));
+        state.handle(AppCommand::OpenSession("h2".into()));
+        state.handle(AppCommand::SetTabTitle { host_id: "h2".into(), title: "vim".into() });
+        assert_eq!(state.active_flyout, Some(1));
+
+        let effects = state.handle(AppCommand::EndSession("h2".into()));
+        assert_eq!(daemon_requests(&effects), vec![&DaemonRequest::EndSession("h2".into())]);
+        assert_eq!(layouts(&effects), 1);
+        assert!(state.deck.find_by_host("h2").is_none());
+        assert!(state.session("h2").is_none());
+        assert!(!state.live_titles.contains_key("h2"));
+        assert_eq!(state.active_flyout, None, "the slide-out it was alone in went with it");
+        assert!(state.session("h1").is_some() && state.deck.find_by_host("h1").is_some());
+    }
+
+    #[test]
+    fn ending_a_session_with_no_tab_removes_its_row_and_saves_no_layout() {
+        let mut state = state_with(vec![entry("h1", "s1", "a"), entry("h2", "s2", "b")]);
+        state.handle(AppCommand::CloseTab("h2".into()));
+        let effects = state.handle(AppCommand::EndSession("h2".into()));
+        assert_eq!(effects, vec![Effect::Daemon(DaemonRequest::EndSession("h2".into()))]);
+        assert!(state.session("h2").is_none());
+    }
+
+    #[test]
+    fn a_scan_from_before_the_host_exited_does_not_bring_an_ended_session_back() {
+        let mut state = state_with(vec![entry("h1", "s1", "a"), entry("h2", "s2", "b")]);
+        state.handle(AppCommand::EndSession("h2".into()));
+
+        state.apply_event(scanned(vec![entry("h1", "s1", "a"), entry("h2", "s2", "b")]));
+        assert!(state.session("h2").is_none());
+        assert!(state.deck.find_by_host("h2").is_none());
+        assert!(state.ending.contains("h2"));
+
+        state.apply_event(scanned(vec![entry("h1", "s1", "a")]));
+        assert!(state.ending.is_empty(), "retired once the daemon stops listing it");
+
+        state.handle(AppCommand::EndSession("h1".into()));
+        state.apply_snapshot(DesktopSnapshot::default());
+        assert!(state.ending.is_empty(), "a snapshot is the whole truth");
+    }
+
+    #[test]
+    fn ending_a_session_whose_host_already_exited_removes_it() {
+        let mut state = state_with(vec![entry("h1", "s1", "a"), entry("h2", "s2", "b")]);
+        let mut gone = entry("h1", "s1", "a");
+        gone.host_exited = true;
+        state.apply_event(scanned(vec![gone, entry("h2", "s2", "b")]));
+        assert!(state.deck.find_by_host("h1").is_some_and(|t| t.exited));
+
+        let effects = state.handle(AppCommand::EndSession("h1".into()));
+        assert_eq!(daemon_requests(&effects), vec![&DaemonRequest::RemoveSession("h1".into())]);
+        assert_eq!(layouts(&effects), 1);
+        assert!(state.deck.find_by_host("h1").is_none());
+        assert!(state.session("h1").is_none());
+
+        state.deck.add(TabItem { host_id: "h9".into(), exited: true, ..TabItem::default() }, false);
+        let effects = state.handle(AppCommand::EndSession("h9".into()));
+        assert_eq!(daemon_requests(&effects), vec![&DaemonRequest::RemoveSession("h9".into())], "an exited tab with no row");
+        assert_eq!(layouts(&effects), 1);
+        assert!(state.deck.find_by_host("h9").is_none());
+    }
+
+    #[test]
+    fn a_failed_end_shows_the_session_again_on_the_next_scan() {
+        let mut state = state_with(vec![entry("h1", "s1", "a")]);
+        state.handle(AppCommand::EndSession("h1".into()));
+        state.apply_inbound(DaemonInbound::Failed { request: "End session".into(), error: "refused".into() });
+        assert!(state.ending.is_empty());
+        state.apply_event(scanned(vec![entry("h1", "s1", "a")]));
+        assert!(state.session("h1").is_some());
+    }
+
+    #[test]
+    fn closing_a_tab_leaves_its_session_running() {
+        let mut state = state_with(vec![entry("h1", "s1", "a"), entry("h2", "s2", "b")]);
+        let effects = state.handle(AppCommand::CloseTab("h2".into()));
+        assert!(daemon_requests(&effects).is_empty());
+        assert_eq!(layouts(&effects), 1);
+        assert!(state.deck.find_by_host("h2").is_none());
+        assert!(state.session("h2").is_some());
+        assert!(state.ending.is_empty());
+        state.apply_event(scanned(vec![entry("h1", "s1", "a"), entry("h2", "s2", "b")]));
+        assert!(state.session("h2").is_some());
     }
 
     #[test]

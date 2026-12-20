@@ -271,7 +271,8 @@ internal sealed class DesktopDaemonContext : IDesktopApi
     {
         if (_state.HostDetail(hostId) is not { } detail) return DesktopResponse.NotFound;
         _actions.EndSession(detail.Host, detail.LiveSessionId);
-        RebuildSoon();
+        if (detail.Host.HasExited) RebuildSoon();
+        else RebuildAfterExit(detail.Host);
         return DesktopResponse.NoContent;
     }
 
@@ -427,6 +428,21 @@ internal sealed class DesktopDaemonContext : IDesktopApi
     void RebuildSoon() => Task.Run(() =>
     {
         try { _state.Rebuild(); }
+        catch (Exception ex) { App.LogError(ex); }
+    });
+
+    /// <summary>A kill is fire-and-forget, and the host's process exits after its last record write, which no watcher sees: the scan that drops it is asked for here.</summary>
+    void RebuildAfterExit(HostRecord host) => Task.Run(async () =>
+    {
+        try
+        {
+            for (int i = 0; i < 30; i++)
+            {
+                await Delay(TimeSpan.FromMilliseconds(100));
+                if (!_actions.HostAlive(host)) break;
+            }
+            _state.Rebuild();
+        }
         catch (Exception ex) { App.LogError(ex); }
     });
 

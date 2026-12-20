@@ -476,12 +476,12 @@ public class DesktopActionServiceTests : IDisposable
     }
 
     [Fact]
-    public void Ending_an_exited_host_only_forgets_the_session()
+    public void Ending_an_exited_host_forgets_the_session_and_its_record()
     {
         var host = LiveHost();
         host.ExitCode = 1;
         Service().EndSession(host);
-        Assert.Equal(new[] { "forget-session:" + Id }, _calls);
+        Assert.Equal(new[] { "forget-session:" + Id, "forget-host:old" }, _calls);
     }
 
     [Fact]
