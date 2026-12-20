@@ -504,6 +504,7 @@ pub struct ChatModel {
     task_seq: u64,
     next_ask: u64,
     history_request: Option<String>,
+    takes_images: bool,
     rewind_waiters: HashMap<String, (ItemKey, bool)>,
     armed_rewind: Option<ArmedRewind>,
 }
@@ -565,6 +566,7 @@ impl ChatModel {
             task_seq: 0,
             next_ask: 1,
             history_request: None,
+            takes_images: false,
             rewind_waiters: HashMap::new(),
             armed_rewind: None,
         }
@@ -674,6 +676,21 @@ impl ChatModel {
 
     pub fn set_earlier(&mut self, earlier: bool) {
         self.earlier = earlier;
+    }
+
+    /// There is conversation before what is shown, and somewhere to ask for it from.
+    pub fn has_earlier(&self) -> bool {
+        self.earlier && self.history_ask().is_some()
+    }
+
+    /// A page of earlier conversation has been asked for and has not come.
+    pub fn loading_earlier(&self) -> bool {
+        self.history_request.is_some()
+    }
+
+    /// `chat.js` `hostTakesImages`: a host that says what is in force also takes attachments.
+    pub fn host_takes_images(&self) -> bool {
+        self.takes_images
     }
 
     pub fn oldest(&self) -> Option<&Oldest> {
@@ -1883,6 +1900,7 @@ impl ChatModel {
             HostFrame::Live(line) => self.ingest_live_line(&line),
             HostFrame::Catalog(c) => self.catalog = c,
             HostFrame::Settings(s) => {
+                self.takes_images = true;
                 if !s.model.is_empty() {
                     self.model = s.model.clone();
                 }

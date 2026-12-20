@@ -427,6 +427,7 @@ impl ChatModel {
             ItemBody::AssistantText(block) => DisplayBlock::AssistantText { key, rev, block },
             ItemBody::Thinking(block) => DisplayBlock::Thinking { key, rev, block, gist: thought_gist(&block.text) },
             ItemBody::Note(note) => DisplayBlock::Note { key, rev, note },
+            ItemBody::ToolRun(list) if list.len() == 1 => DisplayBlock::Tool { key, rev: rev + self.tool(list[0]).rev, tool: tool_view(self, list[0]) },
             ItemBody::ToolRun(list) => DisplayBlock::ToolRun {
                 key,
                 rev: rev + list.iter().map(|&i| self.tool(i).rev).sum::<u64>(),
@@ -440,5 +441,60 @@ impl ChatModel {
                 DisplayBlock::SwarmPost { key, rev, post, folds, gist: if folds { thought_gist(&post.text) } else { String::new() } }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::{Value, json};
+
+    use super::*;
+    use crate::wire::HostFrame;
+
+    fn used(id: &str, name: &str, input: Value) -> Value {
+        json!({ "type": "assistant", "message": { "role": "assistant", "content": [{ "type": "tool_use", "id": id, "name": name, "input": input }] }, "parent_tool_use_id": null })
+    }
+
+    fn returned(id: &str, text: &str) -> Value {
+        json!({ "type": "user", "message": { "role": "user", "content": [{ "type": "tool_result", "tool_use_id": id, "content": text, "is_error": false }] }, "parent_tool_use_id": null })
+    }
+
+    #[test]
+    fn a_run_of_one_call_is_drawn_as_that_call_and_a_second_call_makes_it_a_run() {
+        let mut m = ChatModel::new();
+        m.ingest_durable_line(&used("t1", "Bash", json!({ "command": "ls" })));
+        let key = m.items()[0].key;
+        let DisplayBlock::Tool { key: drawn, rev, tool } = &m.display_blocks()[0] else { panic!("{:?}", m.display_blocks()[0]) };
+        assert_eq!((*drawn, tool.id.as_str(), tool.state), (key, "t1", ToolState::Running));
+        let before = *rev;
+        m.ingest_durable_line(&returned("t1", "a.txt"));
+        let DisplayBlock::Tool { rev, tool, .. } = &m.display_blocks()[0] else { panic!("still one call") };
+        assert!(*rev > before, "a result moves the rev of the call drawn alone");
+        assert_eq!(tool.state, ToolState::Done);
+
+        m.ingest_durable_line(&used("t2", "Read", json!({ "file_path": "a.txt" })));
+        let DisplayBlock::ToolRun { key: run, tools, overview, .. } = &m.display_blocks()[0] else { panic!("two calls are a run") };
+        assert_eq!(*run, key, "the run keeps the key the call was drawn under");
+        assert_eq!(tools.len(), 2);
+        assert_eq!(overview.words, "2 tool calls");
+    }
+
+    #[test]
+    fn earlier_pages_and_images_follow_what_the_host_has_said() {
+        let mut m = ChatModel::new();
+        assert!(!m.host_takes_images(), "before the host says what is in force");
+        m.apply_frame(HostFrame::Settings(Default::default()));
+        assert!(m.host_takes_images());
+        assert!(!m.has_earlier() && !m.loading_earlier());
+
+        m.set_earlier(true);
+        assert!(!m.has_earlier(), "more is said to be there, but nothing shown names where to ask from");
+        m.ingest_durable_line(&json!({ "type": "assistant", "uuid": "a-1", "message": { "role": "assistant", "content": [{ "type": "text", "text": "hi" }] }, "parent_tool_use_id": null }));
+        assert!(m.has_earlier());
+        assert!(m.ask_earlier().is_some());
+        assert!(m.loading_earlier(), "a page is asked for");
+        assert!(m.ask_earlier().is_none(), "and not asked for twice");
+        m.disconnected();
+        assert!(!m.loading_earlier(), "a page asked for on a socket that closed will not come");
     }
 }

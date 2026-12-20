@@ -5,6 +5,7 @@ pub mod diff;
 pub mod display;
 pub mod gist;
 pub mod js;
+pub mod markdown;
 pub mod model;
 pub mod recall;
 pub mod slash;
