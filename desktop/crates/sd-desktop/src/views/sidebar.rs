@@ -11,8 +11,8 @@ use gpui_kit::component::{Icon, VirtualListScrollHandle, v_virtual_list};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, AnyView, App, ClickEvent, Context, DismissEvent, DispatchPhase, Entity, EntityId, FontWeight,
-    HitboxBehavior, Hsla, MouseButton, Pixels, Point, ScrollEvent, SharedString, Size, Subscription, WeakEntity, Window,
-    canvas, div, px, relative, size, white,
+    HitboxBehavior, Hsla, MouseButton, Pixels, Point, ScrollEvent, ScrollStrategy, SharedString, Size, Subscription,
+    WeakEntity, Window, canvas, div, px, relative, size, white,
 };
 use sd_protocol::{DesktopSessionEntry, ROW_ORDER_NAME, ROW_ORDER_STATE, SessionGroup, Settings};
 
@@ -545,6 +545,7 @@ pub struct SidebarView {
     sizes: Rc<Vec<Size<Pixels>>>,
     columns: Rc<Vec<(OptionalColumn, f32)>>,
     front: Option<String>,
+    focus_request: u64,
     zoom: f32,
     scroll: VirtualListScrollHandle,
     press: Rc<Cell<Option<Press>>>,
@@ -566,6 +567,7 @@ impl SidebarView {
             sizes: Rc::default(),
             columns: Rc::default(),
             front: None,
+            focus_request: 0,
             zoom: 1.0,
             scroll: VirtualListScrollHandle::new(),
             press: Rc::default(),
@@ -615,8 +617,22 @@ impl SidebarView {
         self.zoom = s.zoom;
         self.sizes = Rc::new(item_sizes(&items, s.zoom));
         self.columns = Rc::new(visible_columns(&s.settings));
-        self.front = s.active_host_id().map(str::to_string);
+        let front = s.active_host_id().map(str::to_string);
+        let moved = front != self.front || s.focus_request != self.focus_request;
+        self.front = front;
+        self.focus_request = s.focus_request;
         self.items = Rc::new(items);
+        if moved {
+            self.reveal_front();
+        }
+    }
+
+    fn reveal_front(&self) {
+        let Some(front) = self.front.as_deref() else { return };
+        let row = self.items.iter().position(|item| matches!(item, FlatItem::SessionRow(r) if r.host_id == front));
+        if let Some(ix) = row {
+            self.scroll.scroll_to_item(ix, ScrollStrategy::Nearest);
+        }
     }
 
     fn z(&self, v: f32) -> Pixels {
@@ -914,8 +930,10 @@ impl SidebarView {
         };
         let hover = p.row_hover;
         let columns = self.columns.clone();
+        let selector = format!("sd-row-{}", row.host_id);
         let mut el = div()
-            .id(SharedString::from(format!("sd-row-{}", row.host_id)))
+            .id(SharedString::from(selector.clone()))
+            .debug_selector(|| selector)
             .group(ROW_GROUP)
             .h(self.z(ROW_HEIGHT))
             .w_full()
@@ -1346,16 +1364,17 @@ mod tests {
         cx.draw(point(px(0.), px(0.)), size(px(360.), px(400.)), |_, _| sidebar.clone().into_any_element());
         let over_a_row = point(px(120.), px(ROW_HEIGHT * 2.5));
         let offset = |cx: &mut gpui_test::VisualTestContext| sidebar.read_with(cx, |s, _| s.scroll.offset().y);
+        let start = offset(cx);
 
         wheel(cx, over_a_row, 3.0, true);
         assert_eq!(zooms(&sent), vec![1.1], "Windows reports the wheel turned up as positive lines: that zooms in");
         wheel(cx, over_a_row, -3.0, true);
         assert_eq!(zooms(&sent), vec![1.1, 0.9]);
-        assert_eq!(offset(cx), px(0.), "the list does not scroll while zooming");
+        assert_eq!(offset(cx), start, "the list does not scroll while zooming");
 
         wheel(cx, over_a_row, -3.0, false);
         assert_eq!(zooms(&sent).len(), 2, "a plain wheel is not a zoom");
-        assert!(offset(cx) < px(0.), "a plain wheel still scrolls the list");
+        assert!(offset(cx) < start, "a plain wheel still scrolls the list");
     }
 
     fn frame(cx: &mut gpui_test::VisualTestContext) {
@@ -1414,5 +1433,59 @@ mod tests {
         frame(cx);
         assert!(!sidebar.read_with(cx, |s, _| s.menu_open()), "dismissing the menu clears it");
         assert!(tip_shown_after_hover(cx, first), "tooltips come back once the menu is gone");
+    }
+
+    #[test]
+    fn the_front_row_is_kept_in_view_as_tabs_come_forward_and_a_row_in_view_stays_put() {
+        let mut app = TestAppContext::single();
+        app.update(gpui_kit::init);
+        let cx = app.add_empty_window();
+        let rows = (0..40).map(|i| entry(&format!("h{i:02}"), &format!("s{i:02}"), &format!("session {i:02}"))).collect();
+        let (state, sidebar) = cx.update(|window, cx| {
+            let state = cx.new(|_| state_with(rows, vec![]));
+            let sink: AppActionSink = Arc::new(|_| {});
+            let sidebar = cx.new(|cx| SidebarView::new(state.clone(), sink, window, cx));
+            (state, sidebar)
+        });
+        let area = size(px(360.), px(400.));
+        let draw = |cx: &mut gpui_test::VisualTestContext| {
+            cx.draw(point(px(0.), px(0.)), area, |_, _| sidebar.clone().into_any_element());
+        };
+        let in_view = |id: &str, cx: &mut gpui_test::VisualTestContext| {
+            cx.debug_bounds(Box::leak(format!("sd-row-{id}").into_boxed_str()))
+                .is_some_and(|row| row.top() >= px(0.) && row.bottom() <= area.height)
+        };
+        let send = |cmd: AppCommand, cx: &mut gpui_test::VisualTestContext| {
+            state.update(cx, |s, cx| {
+                s.handle(cmd);
+                cx.notify();
+            });
+        };
+        let offset = |cx: &mut gpui_test::VisualTestContext| sidebar.read_with(cx, |s, _| s.scroll.offset().y);
+
+        draw(cx);
+        let front = state.read_with(cx, |s, _| s.active_host_id().map(str::to_string)).expect("a tab is in front");
+        assert_eq!(front, "h39", "the snapshot leaves the last row's tab in front");
+        assert!(in_view("h39", cx), "the front row is in view from the first frame");
+        assert!(!in_view("h05", cx), "control: row 5 is above the fold");
+
+        send(AppCommand::ActivateTab("h05".into()), cx);
+        draw(cx);
+        assert!(in_view("h05", cx), "the row of the tab brought forward in the deck is scrolled into view");
+        assert_eq!(sidebar.read_with(cx, |s, _| s.front.clone()), Some("h05".to_string()), "and is the highlighted row");
+
+        let settled = offset(cx);
+        assert!(in_view("h07", cx), "a neighbour is in view too");
+        send(AppCommand::ActivateTab("h07".into()), cx);
+        draw(cx);
+        assert_eq!(offset(cx), settled, "a row already in view does not move the list");
+        assert!(in_view("h07", cx));
+
+        sidebar.update(cx, |s, _| s.scroll.base_handle().set_offset(point(px(0.), px(-1440.))));
+        draw(cx);
+        assert!(!in_view("h07", cx), "control: scrolled away to the bottom");
+        send(AppCommand::OpenSession("h07".into()), cx);
+        draw(cx);
+        assert!(in_view("h07", cx), "asking for the front session again brings its row back");
     }
 }

@@ -20,6 +20,7 @@ pub const MAX_CHAT_ZOOM: f32 = 2.2;
 pub const MIN_TERMINAL_FONT: f64 = 7.0;
 pub const MAX_TERMINAL_FONT: f64 = 36.0;
 pub const DEFAULT_SIDEBAR_WIDTH: f32 = 420.0;
+pub const SIDEBAR_RANGE: std::ops::Range<f32> = 260.0..900.0;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TabItem {
@@ -125,6 +126,9 @@ pub enum AppCommand {
     SetZoom(f32),
     SetChatZoom(f32),
     ResetZoom,
+    SetSidebarWidth(f32),
+    /// The chat column's width once a grip is let go; `None` is back to the stylesheet's.
+    SetChatColumnWidth(Option<f32>),
     StepTerminalFont(i32),
     ListKey(ListNavKey),
 
@@ -259,8 +263,9 @@ pub struct AppState {
     pub overlay: ActiveOverlay,
     pub sidebar_width: f32,
     pub zoom: f32,
-    /// Kept for this run only, like the WebView's own page zoom was.
     pub chat_zoom: f32,
+    /// Unzoomed, shared by every chat pane. Set without a notify while a grip is dragged.
+    pub chat_column_width: Option<f32>,
     /// Bumped whenever a session is opened or a tab activated, so the pane in front takes the keyboard even
     /// when it was already in front.
     pub focus_request: u64,
@@ -293,6 +298,7 @@ impl Default for AppState {
             sidebar_width: DEFAULT_SIDEBAR_WIDTH,
             zoom: 1.0,
             chat_zoom: 1.0,
+            chat_column_width: None,
             focus_request: 0,
             daemon_connected: false,
             status_message: None,
@@ -305,8 +311,20 @@ impl Default for AppState {
 
 impl AppState {
     pub fn new(settings: Settings) -> Self {
-        let zoom = clamp_zoom(settings.zoom as f32);
-        Self { groups: settings.session_groups.clone(), settings, zoom, ..Self::default() }
+        let mut state = Self { groups: settings.session_groups.clone(), settings, ..Self::default() };
+        state.take_view_sizes();
+        state
+    }
+
+    fn take_view_sizes(&mut self) {
+        let s = &self.settings;
+        self.zoom = clamp_zoom(s.zoom as f32);
+        self.chat_zoom = if s.chat_zoom.is_finite() && s.chat_zoom > 0.0 { clamp_chat_zoom(s.chat_zoom as f32) } else { 1.0 };
+        self.sidebar_width = sidebar_width_of(s.sidebar_width);
+        self.chat_column_width = s
+            .chat_column_width
+            .filter(|w| w.is_finite() && *w >= f64::from(crate::views::chat::MIN_COLUMN_WIDTH))
+            .map(|w| w as f32);
     }
 
     pub fn from_snapshot(snapshot: DesktopSnapshot) -> Self {
@@ -419,8 +437,8 @@ impl AppState {
         self.external = external;
         self.external_count = external_count.max(0) as usize;
         self.groups = groups;
-        self.zoom = clamp_zoom(settings.zoom as f32);
         self.settings = settings;
+        self.take_view_sizes();
         self.usage = usage;
         self.prs = prs;
         self.machine = machine;
@@ -571,8 +589,8 @@ impl WindowLook {
 impl AppState {
     fn replace_settings(&mut self, settings: Settings) {
         self.groups = settings.session_groups.clone();
-        self.zoom = clamp_zoom(settings.zoom as f32);
         self.settings = settings;
+        self.take_view_sizes();
     }
 
     /// The tab for an entry, carrying the title its host last reported over its socket.
@@ -691,7 +709,7 @@ impl AppState {
             effects.push(Effect::Platform(PlatformEffect::ApplyTheme { dark: crate::theme::is_dark_theme(theme) }));
         }
         apply_settings_patch(&mut self.settings, &patch);
-        self.zoom = clamp_zoom(self.settings.zoom as f32);
+        self.take_view_sizes();
         effects.push(Effect::Daemon(DaemonRequest::PatchSettings(Box::new(patch))));
         effects
     }
@@ -755,12 +773,29 @@ impl AppState {
                 self.patch(SettingsPatch { zoom: Some(f64::from(zoom)), ..SettingsPatch::default() })
             }
             C::SetChatZoom(zoom) => {
-                self.chat_zoom = clamp_chat_zoom(zoom);
-                Vec::new()
+                let zoom = f64::from(clamp_chat_zoom(zoom));
+                if zoom == self.settings.chat_zoom {
+                    self.chat_zoom = zoom as f32;
+                    return Vec::new();
+                }
+                self.patch(SettingsPatch { chat_zoom: Some(zoom), ..SettingsPatch::default() })
             }
-            C::ResetZoom => {
-                self.chat_zoom = 1.0;
-                self.handle(C::SetZoom(1.0))
+            C::ResetZoom => self.patch(SettingsPatch { zoom: Some(1.0), chat_zoom: Some(1.0), ..SettingsPatch::default() }),
+            C::SetSidebarWidth(width) => {
+                let width = f64::from(sidebar_width_of(f64::from(width)));
+                if width == self.settings.sidebar_width {
+                    self.sidebar_width = width as f32;
+                    return Vec::new();
+                }
+                self.patch(SettingsPatch { sidebar_width: Some(width), ..SettingsPatch::default() })
+            }
+            C::SetChatColumnWidth(width) => {
+                let width = width.filter(|w| w.is_finite()).map(|w| f64::from(crate::views::chat::clamp_column_width(w)));
+                if width == self.settings.chat_column_width {
+                    self.chat_column_width = width.map(|w| w as f32);
+                    return Vec::new();
+                }
+                self.patch(SettingsPatch { chat_column_width: Some(width), ..SettingsPatch::default() })
             }
             C::StepTerminalFont(step) => {
                 let current = self.settings.terminal_font_size;
@@ -936,9 +971,7 @@ impl AppState {
             self.deck.add(TabItem::from_entry(&entry), true);
         }
         let mut effects = self.deck_changed(true);
-        if let Some(gi) = self.deck.group_of(host_id).filter(|&gi| self.deck.groups()[gi].is_unpinned()) {
-            self.active_flyout = Some(gi);
-        }
+        self.active_flyout = self.deck.group_of(host_id).filter(|&gi| self.deck.groups()[gi].is_unpinned());
         if entry.is_unread {
             effects.extend(self.mark_read(&entry.session_id));
         }
@@ -963,6 +996,14 @@ impl AppState {
 
 pub fn clamp_zoom(zoom: f32) -> f32 {
     if zoom.is_finite() { zoom.clamp(MIN_ZOOM, MAX_ZOOM) } else { 1.0 }
+}
+
+pub fn sidebar_width_of(width: f64) -> f32 {
+    if width.is_finite() && width > 0.0 {
+        (width as f32).clamp(SIDEBAR_RANGE.start, SIDEBAR_RANGE.end)
+    } else {
+        DEFAULT_SIDEBAR_WIDTH
+    }
 }
 
 pub fn clamp_chat_zoom(zoom: f32) -> f32 {
@@ -1026,6 +1067,9 @@ pub fn apply_settings_patch(s: &mut Settings, p: &SettingsPatch) {
     set(&mut s.window_top, &p.window_top);
     set(&mut s.window_maximized, &p.window_maximized);
     set(&mut s.zoom, &p.zoom);
+    set(&mut s.sidebar_width, &p.sidebar_width);
+    set(&mut s.chat_zoom, &p.chat_zoom);
+    set(&mut s.chat_column_width, &p.chat_column_width);
     set(&mut s.show_in_taskbar, &p.show_in_taskbar);
     set(&mut s.terminal_font, &p.terminal_font);
     set(&mut s.terminal_font_size, &p.terminal_font_size);
@@ -1598,6 +1642,106 @@ mod tests {
         state.handle(AppCommand::ActivateTab("h2".into()));
         assert_eq!(state.active_flyout, Some(1), "its tab taken by a click keeps it open");
         assert_eq!((state.active_host_id(), state.focus_request), (Some("h2"), asked + 1));
+    }
+
+    fn patches(effects: &[Effect]) -> Vec<SettingsPatch> {
+        effects
+            .iter()
+            .filter_map(|e| if let Effect::Daemon(DaemonRequest::PatchSettings(p)) = e { Some((**p).clone()) } else { None })
+            .collect()
+    }
+
+    #[test]
+    fn the_list_width_chat_zoom_and_chat_width_come_back_from_the_settings() {
+        let saved = Settings { sidebar_width: 515.0, chat_zoom: 1.3, chat_column_width: Some(960.0), ..Settings::default() };
+        let state = AppState::new(saved.clone());
+        assert_eq!((state.sidebar_width, state.chat_zoom, state.chat_column_width), (515.0, 1.3, Some(960.0)));
+
+        let state = AppState::from_snapshot(DesktopSnapshot { settings: saved.clone(), ..Default::default() });
+        assert_eq!((state.sidebar_width, state.chat_zoom, state.chat_column_width), (515.0, 1.3, Some(960.0)));
+
+        let mut state = AppState::default();
+        state.apply_inbound(DaemonInbound::Event(Box::new(DesktopEvent::Settings { settings: saved })));
+        assert_eq!((state.sidebar_width, state.chat_zoom, state.chat_column_width), (515.0, 1.3, Some(960.0)));
+    }
+
+    #[test]
+    fn unset_or_unreasonable_saved_sizes_fall_back_or_clamp() {
+        let unset = AppState::new(Settings::default());
+        assert_eq!((unset.sidebar_width, unset.chat_zoom, unset.chat_column_width), (DEFAULT_SIDEBAR_WIDTH, 1.0, None));
+
+        let wild = |sidebar: f64, zoom: f64, column: Option<f64>| {
+            let s = AppState::new(Settings { sidebar_width: sidebar, chat_zoom: zoom, chat_column_width: column, ..Settings::default() });
+            (s.sidebar_width, s.chat_zoom, s.chat_column_width)
+        };
+        assert_eq!(wild(5000.0, 9.0, Some(100.0)), (SIDEBAR_RANGE.end, MAX_CHAT_ZOOM, None), "a column under the minimum is the default one");
+        assert_eq!(wild(10.0, 0.1, Some(f64::NAN)), (SIDEBAR_RANGE.start, MIN_CHAT_ZOOM, None));
+        assert_eq!(wild(f64::NAN, -1.0, Some(f64::INFINITY)), (DEFAULT_SIDEBAR_WIDTH, 1.0, None));
+        assert_eq!(wild(-3.0, f64::NAN, None), (DEFAULT_SIDEBAR_WIDTH, 1.0, None));
+    }
+
+    #[test]
+    fn a_dragged_list_edge_is_saved_once_and_not_again_unchanged() {
+        let mut state = AppState::default();
+        let effects = state.handle(AppCommand::SetSidebarWidth(512.4));
+        assert_eq!(patches(&effects), vec![SettingsPatch { sidebar_width: Some(f64::from(512.4f32)), ..Default::default() }]);
+        assert_eq!(state.sidebar_width, 512.4);
+        assert_eq!(state.settings.sidebar_width, f64::from(512.4f32));
+        assert!(state.handle(AppCommand::SetSidebarWidth(512.4)).is_empty(), "the same width again is not written");
+        let effects = state.handle(AppCommand::SetSidebarWidth(4000.0));
+        assert_eq!(patches(&effects)[0].sidebar_width, Some(f64::from(SIDEBAR_RANGE.end)));
+    }
+
+    #[test]
+    fn chat_zoom_is_saved_and_ctrl_zero_saves_both_zooms_in_one_patch() {
+        let mut state = AppState::default();
+        let effects = state.handle(AppCommand::SetChatZoom(1.5));
+        assert_eq!(patches(&effects), vec![SettingsPatch { chat_zoom: Some(1.5), ..Default::default() }]);
+        assert_eq!((state.chat_zoom, state.settings.chat_zoom), (1.5, 1.5));
+        assert!(state.handle(AppCommand::SetChatZoom(1.5)).is_empty(), "an unchanged zoom is not written");
+
+        state.handle(AppCommand::SetZoom(1.4));
+        let effects = state.handle(AppCommand::ResetZoom);
+        assert_eq!(patches(&effects), vec![SettingsPatch { zoom: Some(1.0), chat_zoom: Some(1.0), ..Default::default() }]);
+        assert_eq!((state.zoom, state.chat_zoom, state.settings.zoom, state.settings.chat_zoom), (1.0, 1.0, 1.0, 1.0));
+    }
+
+    #[test]
+    fn a_chosen_chat_width_is_saved_and_a_reset_saves_null() {
+        let mut state = AppState::default();
+        let effects = state.handle(AppCommand::SetChatColumnWidth(Some(960.0)));
+        assert_eq!(patches(&effects), vec![SettingsPatch { chat_column_width: Some(Some(960.0)), ..Default::default() }]);
+        assert_eq!((state.chat_column_width, state.settings.chat_column_width), (Some(960.0), Some(960.0)));
+        assert!(state.handle(AppCommand::SetChatColumnWidth(Some(960.0))).is_empty(), "a grip let go where it was is not written");
+
+        let effects = state.handle(AppCommand::SetChatColumnWidth(Some(100.0)));
+        assert_eq!(patches(&effects)[0].chat_column_width, Some(Some(f64::from(crate::views::chat::MIN_COLUMN_WIDTH))));
+
+        let effects = state.handle(AppCommand::SetChatColumnWidth(None));
+        assert_eq!(patches(&effects), vec![SettingsPatch { chat_column_width: Some(None), ..Default::default() }]);
+        assert_eq!((state.chat_column_width, state.settings.chat_column_width), (None, None));
+        assert!(state.handle(AppCommand::SetChatColumnWidth(None)).is_empty());
+    }
+
+    #[test]
+    fn a_width_dragged_but_not_yet_saved_is_written_when_let_go_at_the_saved_width_is_not() {
+        let mut state = AppState::new(Settings { chat_column_width: Some(900.0), ..Settings::default() });
+        state.chat_column_width = Some(1000.0);
+        assert!(state.handle(AppCommand::SetChatColumnWidth(Some(900.0))).is_empty());
+        assert_eq!(state.chat_column_width, Some(900.0), "let go back where it started, the pane shows the saved width");
+    }
+
+    #[test]
+    fn opening_a_session_in_a_pinned_column_closes_an_open_slide_out() {
+        let mut state = state_with(vec![entry("h1", "s1", "a"), entry("h2", "s2", "b")]);
+        state.handle(AppCommand::SplitTabRight("h2".into()));
+        state.handle(AppCommand::UnpinGroup(1));
+        state.handle(AppCommand::OpenSession("h2".into()));
+        assert_eq!(state.active_flyout, Some(1), "a session in the slide-out opens it");
+
+        state.handle(AppCommand::OpenSession("h1".into()));
+        assert_eq!(state.active_flyout, None, "the slide-out no longer covers the pinned tab");
+        assert_eq!(state.active_host_id(), Some("h1"));
     }
 
     fn state_with_sessions_for_focus() -> AppState {

@@ -48,6 +48,14 @@ pub struct Settings {
     pub window_maximized: bool,
     #[serde(alias = "Zoom")]
     pub zoom: f64,
+    /// 0 is unset: the deck's default width.
+    #[serde(alias = "SidebarWidth")]
+    pub sidebar_width: f64,
+    #[serde(alias = "ChatZoom")]
+    pub chat_zoom: f64,
+    /// The chat column's chosen width before zoom; null is the stylesheet's.
+    #[serde(alias = "ChatColumnWidth")]
+    pub chat_column_width: Option<f64>,
     #[serde(alias = "ShowInTaskbar")]
     pub show_in_taskbar: bool,
     #[serde(alias = "TerminalFont")]
@@ -116,6 +124,9 @@ impl Default for Settings {
             window_top: None,
             window_maximized: false,
             zoom: 1.0,
+            sidebar_width: 0.0,
+            chat_zoom: 1.0,
+            chat_column_width: None,
             show_in_taskbar: true,
             terminal_font: "CaskaydiaCove NF".into(),
             terminal_font_size: 12.0,
@@ -314,7 +325,7 @@ pub struct SettingsPatch {
     pub window_width: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub window_height: Option<f64>,
-    /// `Some(None)` sends an explicit null, which the daemon accepts for these two fields only.
+    /// `Some(None)` sends an explicit null.
     #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "double_option")]
     pub window_left: Option<Option<f64>>,
     #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "double_option")]
@@ -323,6 +334,13 @@ pub struct SettingsPatch {
     pub window_maximized: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub zoom: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sidebar_width: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub chat_zoom: Option<f64>,
+    /// `Some(None)` sends an explicit null: back to the stylesheet's width.
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "double_option")]
+    pub chat_column_width: Option<Option<f64>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub show_in_taskbar: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -422,6 +440,9 @@ mod tests {
   "windowTop": null,
   "windowMaximized": false,
   "zoom": 1.25,
+  "sidebarWidth": 512.5,
+  "chatZoom": 1.3,
+  "chatColumnWidth": 900,
   "showInTaskbar": false,
   "terminalFont": "CaskaydiaCove NF",
   "terminalFontSize": 12,
@@ -485,6 +506,41 @@ mod tests {
         assert_eq!(s.deck.closed_columns, vec![-1]);
         assert_eq!(s.gateway.unknown["FutureGatewayKey"], json!({"x": 1}));
         assert_eq!(s.gateway.relay.key, "k3y");
+        assert_eq!((s.sidebar_width, s.chat_zoom, s.chat_column_width), (512.5, 1.3, Some(900.0)));
+    }
+
+    #[test]
+    fn the_deck_view_sizes_default_when_missing_and_read_from_either_casing() {
+        let s: Settings = serde_json::from_str("{}").unwrap();
+        assert_eq!((s.sidebar_width, s.chat_zoom, s.chat_column_width), (0.0, 1.0, None));
+
+        let disk: Settings =
+            serde_json::from_str(r#"{"SidebarWidth": 333, "ChatZoom": 0.8, "ChatColumnWidth": 720.5}"#).unwrap();
+        assert_eq!((disk.sidebar_width, disk.chat_zoom, disk.chat_column_width), (333.0, 0.8, Some(720.5)));
+
+        let reset: Settings = serde_json::from_str(r#"{"chatColumnWidth": null}"#).unwrap();
+        assert_eq!(reset.chat_column_width, None);
+        assert_eq!(serde_json::to_value(&reset).unwrap()["chatColumnWidth"], json!(null));
+    }
+
+    #[test]
+    fn a_patch_sets_the_chat_width_or_sends_null_to_reset_it() {
+        let widened = SettingsPatch {
+            sidebar_width: Some(480.0),
+            chat_zoom: Some(1.2),
+            chat_column_width: Some(Some(960.0)),
+            ..Default::default()
+        };
+        let v = serde_json::to_value(&widened).unwrap();
+        assert_eq!(normalize(v), normalize(json!({"sidebarWidth": 480, "chatZoom": 1.2, "chatColumnWidth": 960})));
+
+        let reset = SettingsPatch { chat_column_width: Some(None), ..Default::default() };
+        assert_eq!(serde_json::to_value(&reset).unwrap(), json!({"chatColumnWidth": null}));
+
+        let back: SettingsPatch = serde_json::from_str(r#"{"chatColumnWidth":null,"chatZoom":0.9}"#).unwrap();
+        assert_eq!((back.chat_column_width, back.chat_zoom, back.sidebar_width), (Some(None), Some(0.9), None));
+        let back: SettingsPatch = serde_json::from_str(r#"{"chatColumnWidth":700}"#).unwrap();
+        assert_eq!(back.chat_column_width, Some(Some(700.0)));
     }
 
     #[test]

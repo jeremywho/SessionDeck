@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
@@ -7,8 +8,8 @@ use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, App, Bounds, Context, DragMoveEvent, Entity, FontWeight, Hsla, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, Pixels, Point, SharedString, Stateful, Subscription, Task, Window, canvas, div, px,
-    relative,
+    MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollHandle, SharedString, Stateful, Subscription, Task, Window,
+    canvas, div, px, relative,
 };
 use sd_deck::{DividerDrag, DropColumn, DropSide, drop_target, tab_strip_widths};
 use sd_protocol::{ClaudeProfileDto, DesktopStartRequest};
@@ -498,6 +499,7 @@ struct DeckSnapshot {
     pinned: Vec<ColumnView>,
     unpinned: Vec<ColumnView>,
     focused: Option<usize>,
+    focus_request: u64,
     flyout: Option<usize>,
     has_pr_pane: bool,
     pr_total: i32,
@@ -536,6 +538,7 @@ impl DeckSnapshot {
             pinned,
             unpinned,
             focused: state.deck.focused_index(),
+            focus_request: state.focus_request,
             flyout: state.active_flyout,
             has_pr_pane: state.deck.pr_pane().is_some(),
             pr_total: state.prs.total,
@@ -566,6 +569,13 @@ impl DeckSnapshot {
     }
 }
 
+struct StripScroll {
+    handle: ScrollHandle,
+    active: Option<String>,
+    focus_request: u64,
+    pending: bool,
+}
+
 struct DividerState {
     drag: DividerDrag,
     base: Vec<f64>,
@@ -583,6 +593,7 @@ pub struct DeckView {
     tab_target: Option<(String, bool)>,
     flyout: FlyoutHover,
     hide_task: Option<Task<()>>,
+    strips: HashMap<usize, StripScroll>,
     _state_changed: Subscription,
 }
 
@@ -601,6 +612,7 @@ impl DeckView {
             tab_target: None,
             flyout: FlyoutHover::default(),
             hide_task: None,
+            strips: HashMap::new(),
             _state_changed,
         }
     }
@@ -619,6 +631,39 @@ impl DeckView {
 
     pub fn set_pane_renderer(&mut self, renderer: PaneRenderer) {
         self.pane_renderer = renderer;
+    }
+
+    /// A strip not yet laid out has recorded neither its viewport nor its overflow, and gpui drops a scroll request made then.
+    fn follow_active_tabs(&mut self, snap: &DeckSnapshot, window: &mut Window) {
+        let columns: Vec<&ColumnView> = snap.pinned.iter().filter(|c| c.kind == ColumnKind::Tabs).collect();
+        self.strips.retain(|gi, _| columns.iter().any(|c| c.gi == *gi));
+        for col in columns {
+            let strip = self.strips.entry(col.gi).or_insert_with(|| StripScroll {
+                handle: ScrollHandle::new(),
+                active: None,
+                focus_request: snap.focus_request,
+                pending: true,
+            });
+            let asked_again = snap.focused == Some(col.gi) && strip.focus_request != snap.focus_request;
+            if strip.active != col.active || asked_again {
+                strip.pending = true;
+            }
+            strip.active = col.active.clone();
+            strip.focus_request = snap.focus_request;
+            if !strip.pending {
+                continue;
+            }
+            let Some(ix) = col.active.as_deref().and_then(|id| col.tabs.iter().position(|t| t.host_id == id)) else {
+                strip.pending = false;
+                continue;
+            };
+            if strip.handle.bounds().size.width > px(0.) {
+                strip.handle.scroll_to_item(ix);
+                strip.pending = false;
+            } else {
+                window.request_animation_frame();
+            }
+        }
     }
 
     fn begin_divider(&mut self, left: usize, cx: &mut Context<Self>) {
@@ -794,12 +839,19 @@ impl DeckView {
             tab.provider,
             if tab.is_chat() { " chat" } else { "" }
         );
-        let border = if foreground {
-            p.blue
+        let (fill, border) = if foreground {
+            (Some(p.row_front), p.blue)
         } else if is_active {
-            p.border2
+            (Some(p.surface2), p.border2)
         } else {
-            gpui_kit::transparent_black()
+            (None, gpui_kit::transparent_black())
+        };
+        let title_color = if tab.exited {
+            p.fg3
+        } else if is_active {
+            p.fg
+        } else {
+            p.fg2
         };
         let (activate, middle, close, moved) = (self.sink.clone(), self.sink.clone(), self.sink.clone(), self.sink.clone());
         let drop_border = p.blue;
@@ -826,9 +878,11 @@ impl DeckView {
                 close(AppCommand::CloseTab(h3.clone()));
             })
             .child("×");
+        let selector = format!("sd-tab-{}", tab.host_id);
         div()
-            .id(SharedString::from(format!("sd-tab-{}", tab.host_id)))
-            .group(group)
+            .id(SharedString::from(selector.clone()))
+            .debug_selector(|| selector)
+            .group(group.clone())
             .flex_none()
             .flex()
             .items_center()
@@ -839,8 +893,8 @@ impl DeckView {
             .rounded(px(6.))
             .border_1()
             .border_color(border)
-            .when(is_active, |d| d.bg(p.surface2))
-            .hover(|s| s.bg(p.row_hover))
+            .when_some(fill, |d, fill| d.bg(fill))
+            .when(!is_active, |d| d.hover(|s| s.bg(p.row_hover)))
             .cursor_pointer()
             .child(div().text_size(px(9.5)).text_color(mark_color(tone, tab.exited, p)).child(glyph))
             .child(
@@ -848,7 +902,8 @@ impl DeckView {
                     .max_w(px(180.))
                     .truncate()
                     .text_size(px(12.5))
-                    .text_color(if tab.exited { p.fg3 } else { p.fg })
+                    .text_color(title_color)
+                    .when(!is_active && !tab.exited, |d| d.group_hover(group, |s| s.text_color(p.fg)))
                     .child(title.clone()),
             )
             .when(tab.exited, |d| d.child(div().text_size(px(10.)).text_color(p.fg3).child("exited")))
@@ -896,17 +951,20 @@ impl DeckView {
         let moved = self.sink.clone();
         let menu = launcher_menu(&snap.launch_menu(Some(gi), col.active.as_deref()));
         let default = launch_commands(col.active.as_deref(), default_launch_request(&snap.folders));
+        let scroll_id = format!("sd-strip-scroll-{gi}");
         Self::strip_base(format!("sd-strip-{gi}").into(), p)
             .px(px(6.))
             .gap_1()
             .child(
                 div()
-                    .id(SharedString::from(format!("sd-strip-scroll-{gi}")))
+                    .id(SharedString::from(scroll_id.clone()))
+                    .debug_selector(|| scroll_id)
                     .min_w_0()
                     .flex()
                     .items_center()
                     .gap_1()
                     .overflow_x_scroll()
+                    .when_some(self.strips.get(&gi), |d, strip| d.track_scroll(&strip.handle))
                     .children(tabs),
             )
             .child(self.render_launcher(format!("sd-new-{gi}").into(), menu, default, p))
@@ -1380,6 +1438,7 @@ impl Render for DeckView {
         if self.divider.as_ref().is_some_and(|d| d.base.len() != snap.pinned.len()) {
             self.divider = None;
         }
+        self.follow_active_tabs(&snap, window);
         let flyout = snap.flyout.and_then(|gi| snap.unpinned.iter().find(|c| c.gi == gi));
         self.flyout.drawn(flyout.map(|c| c.gi), !snap.unpinned.is_empty());
 
@@ -1828,5 +1887,126 @@ mod tests {
         assert_eq!(edge_label(false, None, 0), "Sessions");
         assert_eq!(clipped_chars("abc", 5), vec!["a", "b", "c"]);
         assert_eq!(clipped_chars("abcdef", 4), vec!["a", "b", "c", "…"]);
+    }
+
+    mod drawn {
+        use super::*;
+        use gpui_kit::{ScrollDelta, ScrollEvent, point, size};
+        use gpui_test::{TestAppContext, VisualTestContext};
+        use sd_protocol::{DeckColumn, DeckLayout, DesktopSessionEntry, DesktopSnapshot};
+
+        const WIDE: usize = 30;
+
+        fn host(i: usize) -> String {
+            format!("h{i:02}")
+        }
+
+        fn deck_with_tabs<'a>(app: &'a mut TestAppContext, active: &str) -> (Entity<AppState>, Entity<DeckView>, &'a mut VisualTestContext) {
+            app.update(gpui_kit::init);
+            let cx = app.add_empty_window();
+            let sessions: Vec<DesktopSessionEntry> = (0..WIDE)
+                .map(|i| DesktopSessionEntry {
+                    host_id: host(i),
+                    session_id: format!("s{i:02}"),
+                    name: format!("a session named {i:02}"),
+                    provider: "Claude".into(),
+                    kind: "terminal".into(),
+                    ..Default::default()
+                })
+                .collect();
+            let column = DeckColumn {
+                hosts: sessions.iter().map(|s| s.host_id.clone()).collect(),
+                sessions: sessions.iter().map(|s| s.session_id.clone()).collect(),
+                active: active.into(),
+                fraction: 1.0,
+                ..Default::default()
+            };
+            let snapshot = DesktopSnapshot { sessions, deck: DeckLayout { columns: vec![column], ..Default::default() }, ..Default::default() };
+            let (state, deck) = cx.update(|window, cx| {
+                let state = cx.new(|_| AppState::from_snapshot(snapshot));
+                let sink: AppActionSink = Arc::new(|_| {});
+                let deck = cx.new(|cx| DeckView::new(state.clone(), sink, window, cx));
+                (state, deck)
+            });
+            (state, deck, cx)
+        }
+
+        fn draw(deck: &Entity<DeckView>, cx: &mut VisualTestContext) {
+            cx.draw(point(px(0.), px(0.)), size(px(640.), px(400.)), |_, _| deck.clone().into_any_element());
+        }
+
+        fn shown(id: &str, cx: &mut VisualTestContext) -> bool {
+            let strip = cx.debug_bounds("sd-strip-scroll-0").expect("the strip is drawn");
+            let selector: &'static str = Box::leak(format!("sd-tab-{id}").into_boxed_str());
+            let tab = cx.debug_bounds(selector).expect("every tab is laid out");
+            tab.left() >= strip.left() && tab.right() <= strip.right()
+        }
+
+        fn command(state: &Entity<AppState>, cmd: AppCommand, cx: &mut VisualTestContext) {
+            state.update(cx, |s, cx| {
+                s.handle(cmd);
+                cx.notify();
+            });
+        }
+
+        fn strip_offset(deck: &Entity<DeckView>, cx: &mut VisualTestContext) -> Pixels {
+            deck.read_with(cx, |d, _| d.strips[&0].handle.offset().x)
+        }
+
+        #[test]
+        fn the_front_tab_of_a_restored_deck_is_scrolled_into_view_once_the_strip_is_laid_out() {
+            let mut app = TestAppContext::single();
+            let (state, deck, cx) = deck_with_tabs(&mut app, &host(25));
+            draw(&deck, cx);
+            assert!(!shown(&host(25), cx), "control: on the first frame the strip has no viewport yet");
+            draw(&deck, cx);
+            assert!(shown(&host(25), cx), "the restored front tab is brought into view on the next frame");
+            assert_eq!(state.read_with(cx, |s, _| s.active_host_id().map(str::to_string)), Some(host(25)));
+        }
+
+        #[test]
+        fn opening_a_session_from_the_list_scrolls_its_tab_into_view_and_asking_again_brings_it_back() {
+            let mut app = TestAppContext::single();
+            let (state, deck, cx) = deck_with_tabs(&mut app, &host(0));
+            draw(&deck, cx);
+            draw(&deck, cx);
+            assert!(shown(&host(0), cx));
+            assert!(!shown(&host(27), cx), "control: tab 27 starts off the right of a narrow strip");
+
+            command(&state, AppCommand::OpenSession(host(27)), cx);
+            draw(&deck, cx);
+            assert!(shown(&host(27), cx), "the opened session's tab is scrolled into view");
+            assert_eq!(state.read_with(cx, |s, _| s.active_host_id().map(str::to_string)), Some(host(27)), "and is the front tab");
+            assert!(!shown(&host(0), cx));
+
+            let at = cx.debug_bounds("sd-strip-scroll-0").unwrap().center();
+            let before = strip_offset(&deck, cx);
+            cx.simulate_event(ScrollEvent { position: at, delta: ScrollDelta::Lines(point(0., 30.)), ..Default::default() });
+            draw(&deck, cx);
+            assert!(strip_offset(&deck, cx) > before, "a plain wheel turned up scrolls the strip left");
+            assert!(!shown(&host(27), cx), "control: the wheel took the front tab out of view");
+
+            command(&state, AppCommand::OpenSession(host(27)), cx);
+            draw(&deck, cx);
+            assert!(shown(&host(27), cx), "opening the front session again brings its tab back");
+
+            let before = strip_offset(&deck, cx);
+            command(&state, AppCommand::ActivateTab(host(26)), cx);
+            draw(&deck, cx);
+            assert!(shown(&host(26), cx));
+            assert_eq!(strip_offset(&deck, cx), before, "a tab already in view does not move the strip");
+        }
+
+        #[test]
+        fn a_plain_wheel_over_the_strip_scrolls_it_sideways_as_deck_pane_did() {
+            let mut app = TestAppContext::single();
+            let (_, deck, cx) = deck_with_tabs(&mut app, &host(0));
+            draw(&deck, cx);
+            draw(&deck, cx);
+            let at = cx.debug_bounds("sd-strip-scroll-0").unwrap().center();
+            cx.simulate_event(ScrollEvent { position: at, delta: ScrollDelta::Lines(point(0., -3.)), ..Default::default() });
+            draw(&deck, cx);
+            assert!(strip_offset(&deck, cx) < px(0.), "the wheel turned down moves the tabs left, showing those to the right");
+        }
     }
 }

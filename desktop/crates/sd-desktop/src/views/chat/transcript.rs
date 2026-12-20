@@ -11,7 +11,8 @@ use gpui_kit::{
 use sd_chat_core::display::{DisplayBlock, ToolOutput, ToolView};
 use sd_chat_core::model::{ChatState, ItemBody, ItemKey, QUIET_MS};
 
-use super::{ChatView, GripDrag, chosen_width, now_ms, set_chosen_width};
+use super::{ChatView, GripDrag, now_ms};
+use crate::state::AppCommand;
 use crate::theme::DeckPalette;
 
 pub const MIN_COLUMN_WIDTH: f32 = 480.0;
@@ -361,8 +362,8 @@ impl ChatView {
             .relative()
             .flex()
             .flex_col()
-            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, window, _cx| this.drag_grip(event, window)))
-            .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, _| this.grip = None))
+            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, window, cx| this.drag_grip(event, window, cx)))
+            .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, _| this.end_grip()))
             .when(earlier, |d| {
                 d.child(
                     div().w_full().flex().justify_center().py_1().child(
@@ -419,6 +420,7 @@ impl ChatView {
         let grip = |id: &'static str, side: f32| {
             div()
                 .id(id)
+                .debug_selector(move || id.into())
                 .absolute()
                 .top_0()
                 .bottom_0()
@@ -434,12 +436,11 @@ impl ChatView {
                     MouseButton::Left,
                     cx.listener(move |this, event: &MouseDownEvent, window, cx| {
                         if event.click_count >= 2 {
-                            set_chosen_width(None);
                             this.grip = None;
-                            this.list.remeasure();
-                            window.refresh();
+                            this.show_column_width(None, window, cx);
+                            (this.sink)(AppCommand::SetChatColumnWidth(None));
                         } else {
-                            let start = column_width(chosen_width(), f32::INFINITY);
+                            let start = column_width(this.chosen_width, f32::INFINITY);
                             this.grip = Some(GripDrag { start_x: f32::from(event.position.x), start_width: start, side });
                         }
                         cx.stop_propagation();
@@ -458,16 +459,28 @@ impl ChatView {
         )
     }
 
-    fn drag_grip(&mut self, event: &MouseMoveEvent, window: &mut Window) {
+    fn drag_grip(&mut self, event: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
         let Some(drag) = self.grip else { return };
         if event.pressed_button != Some(MouseButton::Left) {
-            self.grip = None;
+            self.end_grip();
             return;
         }
         let dx = (f32::from(event.position.x) - drag.start_x) / self.zoom;
-        set_chosen_width(Some(drag.start_width + 2.0 * drag.side * dx));
+        self.show_column_width(Some(clamp_column_width(drag.start_width + 2.0 * drag.side * dx)), window, cx);
+    }
+
+    /// Every pane reads the width from the state; saving it waits for the grip to be let go.
+    fn show_column_width(&mut self, width: Option<f32>, window: &mut Window, cx: &mut Context<Self>) {
+        self.state.update(cx, |s, _| s.chat_column_width = width);
+        self.chosen_width = width;
         self.list.remeasure();
         window.refresh();
+    }
+
+    fn end_grip(&mut self) {
+        if self.grip.take().is_some() {
+            (self.sink)(AppCommand::SetChatColumnWidth(self.chosen_width));
+        }
     }
 
     fn render_find_bar(&self, p: &DeckPalette, cx: &mut Context<Self>) -> impl IntoElement {

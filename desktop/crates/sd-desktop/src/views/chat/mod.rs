@@ -59,7 +59,6 @@ const CLOCK_EVERY: Duration = Duration::from_secs(60);
 
 static COPIED: LazyLock<Mutex<Option<(String, Instant)>>> = LazyLock::new(|| Mutex::new(None));
 static DRAFTS: LazyLock<Mutex<HashMap<String, String>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
-static CHOSEN_WIDTH: LazyLock<Mutex<Option<f32>>> = LazyLock::new(|| Mutex::new(None));
 
 pub(crate) fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
@@ -87,16 +86,6 @@ pub(crate) fn copy_text(key: String, text: String, cx: &mut App) {
 
 pub(crate) fn was_copied(key: &str) -> bool {
     COPIED.lock().ok().and_then(|c| c.as_ref().map(|(k, at)| k == key && at.elapsed() < COPIED_FOR)).unwrap_or(false)
-}
-
-fn chosen_width() -> Option<f32> {
-    CHOSEN_WIDTH.lock().ok().and_then(|w| *w)
-}
-
-fn set_chosen_width(width: Option<f32>) {
-    if let Ok(mut w) = CHOSEN_WIDTH.lock() {
-        *w = width.map(clamp_column_width);
-    }
 }
 
 /// The paste as the composer takes it. In tests the clipboard is gpui's, so no test touches the machine's own.
@@ -144,6 +133,7 @@ pub struct ChatView {
     title: String,
     focus: FocusHandle,
     zoom: f32,
+    chosen_width: Option<f32>,
 
     list: ListState,
     row_keys: Vec<ItemKey>,
@@ -194,7 +184,10 @@ impl ChatView {
 
         let (composer, composer_subs) = Composer::new(&host_id, window, cx);
         let (find, find_subs) = FindState::new(window, cx);
-        let zoom = state.read(cx).chat_zoom;
+        let (zoom, chosen_width) = {
+            let s = state.read(cx);
+            (s.chat_zoom, s.chat_column_width)
+        };
         let mut subscriptions = vec![cx.observe(&state, |_, _, cx| cx.notify())];
         subscriptions.extend(composer_subs);
         subscriptions.extend(find_subs);
@@ -218,6 +211,7 @@ impl ChatView {
             title: String::new(),
             focus: cx.focus_handle(),
             zoom,
+            chosen_width,
             list,
             row_keys: Vec::new(),
             follow_bottom: true,
@@ -349,7 +343,7 @@ impl ChatView {
 
     /// The column as drawn at this pane's zoom; the width a grip saves stays unzoomed.
     fn column(&self) -> f32 {
-        column_width(chosen_width(), f32::INFINITY) * self.zoom
+        column_width(self.chosen_width, f32::INFINITY) * self.zoom
     }
 
     fn ctrl_wheel(&self) -> zoom::OnCtrlWheel {
@@ -657,9 +651,13 @@ impl Focusable for ChatView {
 impl Render for ChatView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = DeckPalette::get(cx);
-        let zoom = self.state.read(cx).chat_zoom;
-        if zoom != self.zoom {
+        let (zoom, chosen_width) = {
+            let s = self.state.read(cx);
+            (s.chat_zoom, s.chat_column_width)
+        };
+        if zoom != self.zoom || chosen_width != self.chosen_width {
             self.zoom = zoom;
+            self.chosen_width = chosen_width;
             self.list.remeasure();
         }
         self.composer.prepare(window, cx);
@@ -685,7 +683,7 @@ impl Render for ChatView {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui_kit::{ScrollDelta, ScrollEvent, list, point, size};
+    use gpui_kit::{MouseButton, MouseDownEvent, ScrollDelta, ScrollEvent, list, point, size};
     use gpui_test::TestAppContext;
 
     struct ListOnly(Entity<ChatView>);
@@ -836,6 +834,88 @@ mod tests {
         let ratio = zoomed / normal;
         assert!((1.4..=1.6).contains(&ratio), "a note {normal}px tall at 100% is {zoomed}px at 150%");
         chat.read_with(cx, |chat, _| assert_eq!(chat.zoom, 1.5));
+    }
+
+    struct Wide(Entity<ChatView>);
+
+    impl Render for Wide {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            div().w(px(1400.)).h(px(600.)).child(self.0.clone())
+        }
+    }
+
+    /// A window whose own root is the chat: a press makes the window draw its root again, which `cx.draw` is not.
+    fn wide_chat(
+        app: &mut TestAppContext,
+        saved: sd_protocol::Settings,
+    ) -> (Sent, Entity<AppState>, Entity<ChatView>, &mut gpui_test::VisualTestContext) {
+        app.update(gpui_kit::init);
+        let (sink, sent) = recording_sink();
+        let (wide, cx) = app.add_window_view(|window, cx| {
+            let state = cx.new(|_| AppState::new(saved));
+            let chat = cx.new(|cx| ChatView::new(state, sink, window, cx));
+            chat.update(cx, |chat, cx| with_notes(chat, 1, cx));
+            Wide(chat)
+        });
+        let chat = wide.read_with(cx, |w, _| w.0.clone());
+        let state = chat.read_with(cx, |c, _| c.state.clone());
+        frame(cx);
+        (sent, state, chat, cx)
+    }
+
+    fn row_width(cx: &mut gpui_test::VisualTestContext) -> f32 {
+        frame(cx);
+        f32::from(cx.debug_bounds("chat-row-0").expect("the note is drawn").size.width)
+    }
+
+    #[test]
+    fn a_dragged_column_shows_at_once_is_saved_when_let_go_and_opens_every_pane_at_that_width() {
+        let mut app = TestAppContext::single();
+        let saved = sd_protocol::Settings { chat_column_width: Some(900.0), ..Default::default() };
+        let (sent, state, _chat, cx) = wide_chat(&mut app, saved);
+        let mods = gpui_kit::Modifiers::default();
+        assert_eq!(row_width(cx), 900.0, "the pane opens at the saved width");
+
+        let grip = cx.debug_bounds("chat-grip-left").expect("the grip is drawn").center();
+        let to = point(grip.x - px(50.), grip.y);
+        cx.simulate_mouse_down(grip, MouseButton::Left, mods);
+        cx.simulate_mouse_move(to, Some(MouseButton::Left), mods);
+        assert_eq!(row_width(cx), 1000.0, "the centred column grows by both edges as the grip moves");
+        assert_eq!(state.read_with(cx, |s, _| s.chat_column_width), Some(1000.0));
+        assert!(sent.lock().unwrap().is_empty(), "nothing is saved mid-drag");
+        cx.simulate_mouse_up(to, MouseButton::Left, mods);
+        assert_eq!(*sent.lock().unwrap(), vec![AppCommand::SetChatColumnWidth(Some(1000.0))], "letting go saves it");
+
+        let another = cx.update(|window, cx| {
+            let sink: AppActionSink = Arc::new(|_| {});
+            cx.new(|cx| ChatView::new(state.clone(), sink, window, cx))
+        });
+        another.read_with(cx, |c, _| assert_eq!(c.column(), 1000.0, "a pane opened later takes the width"));
+
+        sent.lock().unwrap().clear();
+        frame(cx);
+        let grip = cx.debug_bounds("chat-grip-left").unwrap().center();
+        cx.simulate_event(MouseDownEvent { button: MouseButton::Left, position: grip, modifiers: mods, click_count: 2, first_mouse: false });
+        cx.simulate_mouse_up(grip, MouseButton::Left, mods);
+        assert_eq!(*sent.lock().unwrap(), vec![AppCommand::SetChatColumnWidth(None)], "a double click resets it");
+        assert_eq!(row_width(cx), DEFAULT_COLUMN_WIDTH);
+    }
+
+    #[test]
+    fn a_grip_let_go_outside_the_transcript_still_saves_on_the_next_move() {
+        let mut app = TestAppContext::single();
+        let (sent, state, _chat, cx) = wide_chat(&mut app, sd_protocol::Settings::default());
+        let mods = gpui_kit::Modifiers::default();
+        let grip = cx.debug_bounds("chat-grip-left").expect("the grip is drawn").center();
+        let to = point(grip.x - px(30.), grip.y);
+        cx.simulate_mouse_down(grip, MouseButton::Left, mods);
+        cx.simulate_mouse_move(to, Some(MouseButton::Left), mods);
+        frame(cx);
+        assert!(sent.lock().unwrap().is_empty());
+        cx.simulate_mouse_move(point(to.x, grip.y + px(10.)), None, mods);
+        let width = DEFAULT_COLUMN_WIDTH + 60.0;
+        assert_eq!(*sent.lock().unwrap(), vec![AppCommand::SetChatColumnWidth(Some(width))], "a move with no button held ends the drag");
+        assert_eq!(state.read_with(cx, |s, _| s.chat_column_width), Some(width));
     }
 
     fn frame(cx: &mut gpui_test::VisualTestContext) {

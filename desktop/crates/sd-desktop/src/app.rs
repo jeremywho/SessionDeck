@@ -2,15 +2,16 @@ use std::borrow::Cow;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::Duration;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::resizable::{ResizableState, h_resizable, resizable_panel};
-use gpui_kit::component::{Selectable as _, Sizable as _};
+use gpui_kit::component::{Selectable as _, Sizable as _, TitleBar};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    App, AssetSource, Bounds, Context, Entity, FontWeight, Modifiers, SharedString, Subscription, Task, TitlebarOptions,
-    Window, WindowBounds, WindowOptions, div, px, size,
+    App, AssetSource, Bounds, Context, Entity, FontWeight, Modifiers, MouseButton, SharedString, Subscription, Task,
+    TitlebarOptions, Window, WindowBounds, WindowOptions, div, px, size,
 };
 use sd_protocol::{Settings, SettingsPatch};
 
@@ -58,7 +59,7 @@ const FONTS: [&[u8]; 5] = [
 
 const MIN_WIDTH: f32 = 460.0;
 const MIN_HEIGHT: f32 = 360.0;
-const SIDEBAR_RANGE: std::ops::Range<f32> = 260.0..900.0;
+const GEOMETRY_SETTLE: Duration = Duration::from_millis(500);
 
 /// `daemon_pid` is set by the link once it knows the daemon, for `AllowSetForegroundWindow`.
 pub struct DaemonLink {
@@ -99,9 +100,10 @@ pub fn run_with(connect: Option<DaemonConnector>, live: Option<LiveBridgeHandle>
         let (w, h) = initial_size(&settings);
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(Bounds::centered(None, size(px(w), px(h)), cx))),
-            titlebar: Some(TitlebarOptions { title: Some(WINDOW_TITLE.into()), ..Default::default() }),
+            // The native title names the window for Alt+Tab, the taskbar and every `FindWindowW` in `platform`.
+            titlebar: Some(TitlebarOptions { title: Some(WINDOW_TITLE.into()), ..TitleBar::title_bar_options() }),
             window_min_size: Some(size(px(MIN_WIDTH), px(MIN_HEIGHT))),
-            ..Default::default()
+            ..TitleBar::window_options()
         };
         let init = AppInit { settings, cutover, shell_status, shell_rx, shell_guard, instance, connect, live };
         let opened = gpui_kit::open_window(options, cx, move |window, cx| {
@@ -156,6 +158,96 @@ pub fn is_plain_paste(keystroke: &gpui_kit::Keystroke) -> bool {
     keystroke.key == "v" && m.control && !m.alt && !m.shift && !m.platform
 }
 
+/// `None` when the settings already hold this placement, to within the pixel a round trip through DPI scaling can move it.
+pub fn geometry_patch(s: &Settings, (left, top, width, height, maximized): (f64, f64, f64, f64, bool)) -> Option<SettingsPatch> {
+    let near = |a: f64, b: f64| (a - b).abs() < 1.0;
+    let same = s.window_left.is_some_and(|l| near(l, left))
+        && s.window_top.is_some_and(|t| near(t, top))
+        && near(s.window_width, width)
+        && near(s.window_height, height)
+        && s.window_maximized == maximized;
+    (!same).then(|| SettingsPatch {
+        window_left: Some(Some(left)),
+        window_top: Some(Some(top)),
+        window_width: Some(width),
+        window_height: Some(height),
+        window_maximized: Some(maximized),
+        ..SettingsPatch::default()
+    })
+}
+
+pub fn title_status(state: &AppState) -> String {
+    match (&state.status_message, state.daemon_connected) {
+        (Some(message), _) => message.clone(),
+        (None, true) => format!("{} live · {} unread", state.live_count(), state.unread_count()),
+        (None, false) => "Connecting…".to_string(),
+    }
+}
+
+/// On Windows a press anywhere in the bar's drag area is a caption press (`HTCAPTION`) that starts the system move
+/// loop and never reaches the button, unless a hitbox that blocks the mouse sits above the area: hence `occlude`.
+pub fn title_bar(status: String, on_top: bool, sink: &AppActionSink, p: &DeckPalette) -> TitleBar {
+    let (update, top, settings) = (sink.clone(), sink.clone(), sink.clone());
+    TitleBar::new()
+        .bg(p.titlebar_bg)
+        .border_color(p.border)
+        .child(
+            // `TitleBar`'s own row has no `min-width: 0`: a status whose text counted towards it would push the actions out.
+            div()
+                .flex_1()
+                .w_0()
+                .min_w_0()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(div().flex_none().text_sm().font_weight(FontWeight::SEMIBOLD).child(WINDOW_TITLE))
+                .child(div().debug_selector(|| "sd-title-status".into()).min_w_0().truncate().text_xs().text_color(p.fg2).child(status)),
+        )
+        .child(
+            div()
+                .id("sd-title-actions")
+                .debug_selector(|| "sd-title-actions".into())
+                .flex_none()
+                .flex()
+                .items_center()
+                .gap_1()
+                .pr_1()
+                .occlude()
+                .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                    window.prevent_default();
+                    cx.stop_propagation();
+                })
+                .child(
+                    Button::new("sd-update")
+                        .debug_selector(|| "sd-update".into())
+                        .ghost()
+                        .small()
+                        .icon(IconName::CircleArrowUp)
+                        .tooltip("Check for updates")
+                        .on_click(move |_, _, _| update(AppCommand::CheckUpdates)),
+                )
+                .child(
+                    Button::new("sd-always-on-top")
+                        .debug_selector(|| "sd-always-on-top".into())
+                        .ghost()
+                        .small()
+                        .icon(if on_top { IconName::PinOff } else { IconName::Pin })
+                        .selected(on_top)
+                        .tooltip(if on_top { "Stop keeping on top" } else { "Keep on top" })
+                        .on_click(move |_, _, _| top(AppCommand::ToggleAlwaysOnTop)),
+                )
+                .child(
+                    Button::new("sd-settings")
+                        .debug_selector(|| "sd-settings".into())
+                        .ghost()
+                        .small()
+                        .icon(IconName::Settings)
+                        .tooltip("Settings")
+                        .on_click(move |_, _, _| settings(AppCommand::OpenSettings)),
+                ),
+        )
+}
+
 struct AppInit {
     settings: Settings,
     cutover: bool,
@@ -176,6 +268,8 @@ pub struct SessionDeckApp {
     cutover: bool,
     quitting: bool,
     split: Entity<ResizableState>,
+    sidebar_width_seen: f32,
+    geometry_save: Option<Task<()>>,
     sidebar: Entity<SidebarView>,
     deck: Entity<DeckView>,
     pane_host: Option<Entity<PaneHost>>,
@@ -207,8 +301,10 @@ impl SessionDeckApp {
         let mut subscriptions = vec![
             cx.observe_in(&state, window, |this, _, window, cx| {
                 this.follow_active_tab(window, cx);
+                this.follow_sidebar_width(window, cx);
                 cx.notify();
             }),
+            cx.observe_window_bounds(window, |this, _, cx| this.save_geometry_when_settled(cx)),
             cx.intercept_keystrokes(move |event, window, cx| {
                 if window.window_handle() != main_window {
                     return;
@@ -249,6 +345,7 @@ impl SessionDeckApp {
         let modals = cx.new(|cx| ModalsView::new(state.clone(), sink.clone(), window, cx));
 
         cx.defer_in(window, move |_, _, _| apply_startup_window(&settings));
+        let sidebar_width_seen = state.read(cx).sidebar_width;
 
         Self {
             state,
@@ -259,6 +356,8 @@ impl SessionDeckApp {
             cutover,
             quitting: false,
             split: cx.new(|_| ResizableState::default()),
+            sidebar_width_seen,
+            geometry_save: None,
             sidebar,
             deck,
             pane_host,
@@ -319,6 +418,27 @@ impl SessionDeckApp {
         if active != self.reported_active {
             self.report_visibility(window, cx);
         }
+    }
+
+    /// `.size()` on the panel counts only before its first layout, so a width the settings bring later is applied here.
+    fn follow_sidebar_width(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let width = self.state.read(cx).sidebar_width;
+        if width == self.sidebar_width_seen {
+            return;
+        }
+        self.sidebar_width_seen = width;
+        let shown = self.split.read(cx).sizes().first().copied().map(f32::from);
+        if shown.is_some_and(|shown| (shown - width).abs() > 0.5) {
+            self.split.update(cx, |split, cx| split.resize_panel(0, px(width), window, cx));
+        }
+    }
+
+    fn save_geometry_when_settled(&mut self, cx: &mut Context<Self>) {
+        let settle = cx.background_executor().timer(GEOMETRY_SETTLE);
+        self.geometry_save = Some(cx.spawn(async move |this, cx| {
+            settle.await;
+            let _ = this.update(cx, |this, cx| this.remember_geometry(cx));
+        }));
     }
 
     fn take_shell(&mut self, cmd: NativeShellCommand, window: &mut Window, cx: &mut Context<Self>) {
@@ -425,21 +545,12 @@ impl SessionDeckApp {
         false
     }
 
-    /// Geometry lives in the settings the WPF deck shares, so it is saved only after cutover.
     fn remember_geometry(&mut self, cx: &mut Context<Self>) {
-        if !self.cutover {
-            return;
-        }
-        let Some((left, top, width, height, maximized)) = platform::get_window_placement_rect(WINDOW_TITLE) else {
+        let Some(placement) = platform::get_window_placement_rect(WINDOW_TITLE) else {
             return;
         };
-        let patch = SettingsPatch {
-            window_left: Some(Some(left)),
-            window_top: Some(Some(top)),
-            window_width: Some(width),
-            window_height: Some(height),
-            window_maximized: Some(maximized),
-            ..SettingsPatch::default()
+        let Some(patch) = geometry_patch(&self.state.read(cx).settings, placement) else {
+            return;
         };
         let effects = self.state.update(cx, |s, _| s.handle(AppCommand::PatchSettings(Box::new(patch))));
         for effect in effects {
@@ -447,53 +558,6 @@ impl SessionDeckApp {
                 self.send(request);
             }
         }
-    }
-
-    fn render_header(&self, p: &DeckPalette, cx: &Context<Self>) -> impl IntoElement {
-        let state = self.state.read(cx);
-        let on_top = state.settings.always_on_top;
-        let status = match (&state.status_message, state.daemon_connected) {
-            (Some(message), _) => message.clone(),
-            (None, true) => format!("{} live · {} unread", state.live_count(), state.unread_count()),
-            (None, false) => "Connecting…".to_string(),
-        };
-        let (update, top, settings) = (self.sink.clone(), self.sink.clone(), self.sink.clone());
-        div()
-            .flex()
-            .items_center()
-            .gap_2()
-            .h(px(40.))
-            .px_3()
-            .bg(p.titlebar_bg)
-            .border_b_1()
-            .border_color(p.border)
-            .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(WINDOW_TITLE))
-            .child(div().flex_1().min_w_0().truncate().text_xs().text_color(p.fg2).child(status))
-            .child(
-                Button::new("sd-update")
-                    .ghost()
-                    .small()
-                    .icon(IconName::CircleArrowUp)
-                    .tooltip("Check for updates")
-                    .on_click(move |_, _, _| update(AppCommand::CheckUpdates)),
-            )
-            .child(
-                Button::new("sd-always-on-top")
-                    .ghost()
-                    .small()
-                    .icon(if on_top { IconName::PinOff } else { IconName::Pin })
-                    .selected(on_top)
-                    .tooltip(if on_top { "Stop keeping on top" } else { "Keep on top" })
-                    .on_click(move |_, _, _| top(AppCommand::ToggleAlwaysOnTop)),
-            )
-            .child(
-                Button::new("sd-settings")
-                    .ghost()
-                    .small()
-                    .icon(IconName::Settings)
-                    .tooltip("Settings")
-                    .on_click(move |_, _, _| settings(AppCommand::OpenSettings)),
-            )
     }
 }
 
@@ -527,18 +591,18 @@ impl Render for SessionDeckApp {
             let s = self.state.read(cx);
             (s.sidebar_width, s.overlay.clone())
         };
-        let state = self.state.clone();
+        let sink = self.sink.clone();
         let body = h_resizable("sd-split")
             .with_state(&self.split)
             .on_resize(move |split, _, cx| {
                 if let Some(width) = split.read(cx).sizes().first().copied() {
-                    state.update(cx, |s, _| s.sidebar_width = f32::from(width));
+                    sink(AppCommand::SetSidebarWidth(f32::from(width)));
                 }
             })
             .child(
                 resizable_panel()
                     .size(px(sidebar_width))
-                    .size_range(px(SIDEBAR_RANGE.start)..px(SIDEBAR_RANGE.end))
+                    .size_range(px(state::SIDEBAR_RANGE.start)..px(state::SIDEBAR_RANGE.end))
                     .child(self.sidebar.clone()),
             )
             .child(resizable_panel().child(self.render_deck(cx)));
@@ -556,7 +620,7 @@ impl Render for SessionDeckApp {
             .bg(p.window_bg)
             .text_color(p.fg)
             .font_family(theme::ui_font())
-            .child(self.render_header(&p, cx))
+            .child(title_bar(title_status(self.state.read(cx)), self.state.read(cx).settings.always_on_top, &self.sink, &p))
             .child(div().flex_1().min_h_0().child(body))
             .when_some(overlay, |root, card| {
                 root.child(
@@ -578,6 +642,11 @@ impl Render for SessionDeckApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gpui_kit::{Pixels, Point, ScrollDelta, ScrollEvent, point};
+    use gpui_test::{TestAppContext, VisualTestContext};
+    use std::cell::Cell;
+    use std::rc::Rc;
+    use std::sync::Mutex;
 
     fn mods(control: bool, shift: bool, alt: bool) -> Modifiers {
         Modifiers { control, shift, alt, ..Default::default() }
@@ -623,6 +692,114 @@ mod tests {
         assert_eq!(initial_size(&s), (MIN_WIDTH, 900.0));
         s.window_width = f64::NAN;
         assert_eq!(initial_size(&s).0, 1280.0);
+    }
+
+    #[test]
+    fn the_window_placement_is_saved_without_cutover_and_only_when_it_moved() {
+        let placed = (100.0, 50.0, 1280.0, 820.0, false);
+        let fresh = Settings::default();
+        let patch = geometry_patch(&fresh, placed).expect("a deck with no saved place saves where it is");
+        assert_eq!(
+            patch,
+            SettingsPatch {
+                window_left: Some(Some(100.0)),
+                window_top: Some(Some(50.0)),
+                window_width: Some(1280.0),
+                window_height: Some(820.0),
+                window_maximized: Some(false),
+                ..SettingsPatch::default()
+            }
+        );
+
+        let mut saved = fresh.clone();
+        crate::state::apply_settings_patch(&mut saved, &patch);
+        assert_eq!(geometry_patch(&saved, placed), None, "the same place is not written again");
+        assert_eq!(geometry_patch(&saved, (100.4, 49.6, 1280.3, 820.0, false)), None, "nor the same place read back through DPI rounding");
+        assert!(geometry_patch(&saved, (101.0, 50.0, 1280.0, 820.0, false)).is_some(), "a pixel's move is");
+        assert!(geometry_patch(&saved, (100.0, 50.0, 1281.5, 820.0, false)).is_some());
+        assert!(geometry_patch(&saved, (100.0, 50.0, 1280.0, 820.0, true)).is_some(), "maximizing is");
+    }
+
+    type Sent = Arc<Mutex<Vec<AppCommand>>>;
+
+    struct Bar {
+        status: String,
+        width: Pixels,
+        sink: AppActionSink,
+        probe: Rc<Cell<bool>>,
+    }
+
+    impl Render for Bar {
+        fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let p = DeckPalette::get(cx);
+            let probe = self.probe.clone();
+            // The bar's drag area is a hitbox under everything in it: a wheel that reaches this wrapper reached it too.
+            div()
+                .id("bar-probe")
+                .w(self.width)
+                .on_scroll(move |_, _, _| probe.set(true))
+                .child(title_bar(self.status.clone(), false, &self.sink, &p))
+        }
+    }
+
+    fn bar_window<'a>(app: &'a mut TestAppContext, status: &str, width: f32) -> (Sent, Rc<Cell<bool>>, &'a mut VisualTestContext) {
+        app.update(gpui_kit::init);
+        let sent: Sent = Arc::default();
+        let into = sent.clone();
+        let sink: AppActionSink = Arc::new(move |cmd| into.lock().unwrap().push(cmd));
+        let probe = Rc::new(Cell::new(false));
+        let (status, reached) = (status.to_string(), probe.clone());
+        let (_, cx) = app.add_window_view(move |_, _| Bar { status, width: px(width), sink, probe: reached });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        (sent, probe, cx)
+    }
+
+    fn reaches_the_drag_area(cx: &mut VisualTestContext, probe: &Cell<bool>, at: Point<Pixels>) -> bool {
+        probe.set(false);
+        cx.simulate_event(ScrollEvent { position: at, delta: ScrollDelta::Lines(point(0., 1.)), ..Default::default() });
+        probe.get()
+    }
+
+    #[test]
+    fn the_title_bar_holds_the_name_status_and_three_actions_and_each_click_lands() {
+        let mut app = TestAppContext::single();
+        let (sent, probe, cx) = bar_window(&mut app, "86 live · 3 unread", 900.);
+        let status = cx.debug_bounds("sd-title-status").expect("the status is in the bar");
+        let actions = cx.debug_bounds("sd-title-actions").expect("the actions are in the bar");
+        assert!(status.size.height <= px(34.) && actions.size.height <= px(34.), "one 34px bar");
+        assert!(actions.left() > status.right(), "the actions sit after the status");
+
+        assert!(reaches_the_drag_area(cx, &probe, status.center()), "control: the status is in the drag area");
+        for (id, expected) in [
+            ("sd-update", AppCommand::CheckUpdates),
+            ("sd-always-on-top", AppCommand::ToggleAlwaysOnTop),
+            ("sd-settings", AppCommand::OpenSettings),
+        ] {
+            let at = cx.debug_bounds(id).unwrap_or_else(|| panic!("{id} is drawn")).center();
+            assert!(!reaches_the_drag_area(cx, &probe, at), "{id} is above the drag area, so Windows hit-tests it as client");
+            sent.lock().unwrap().clear();
+            let drift = point(at.x + px(1.), at.y);
+            cx.simulate_mouse_down(at, MouseButton::Left, Modifiers::default());
+            cx.simulate_mouse_move(drift, Some(MouseButton::Left), Modifiers::default());
+            cx.simulate_mouse_up(drift, MouseButton::Left, Modifiers::default());
+            assert_eq!(*sent.lock().unwrap(), vec![expected], "{id}: a press that drifts a pixel is still its click, not a window move");
+        }
+        let gap = point(cx.debug_bounds("sd-always-on-top").unwrap().left() - px(1.), actions.center().y);
+        assert!(!reaches_the_drag_area(cx, &probe, gap), "nor does a press between two buttons move the window");
+    }
+
+    #[test]
+    fn a_long_status_truncates_before_the_actions_at_the_minimum_width() {
+        let mut app = TestAppContext::single();
+        let long = "Not connected to the Session Deck service, and here is a great deal more said about why";
+        let (_, _, cx) = bar_window(&mut app, long, MIN_WIDTH);
+        let status = cx.debug_bounds("sd-title-status").unwrap();
+        let actions = cx.debug_bounds("sd-title-actions").unwrap();
+        assert!(status.right() <= actions.left(), "status ends at {:?}, actions start at {:?}", status.right(), actions.left());
+        assert!(actions.right() + px(34.) <= px(MIN_WIDTH), "the caption buttons keep their room: actions end at {:?}", actions.right());
     }
 
     #[test]
