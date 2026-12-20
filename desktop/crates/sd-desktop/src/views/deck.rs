@@ -3,6 +3,8 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
+use gpui_kit::assets::IconName;
+use gpui_kit::component::Icon;
 use gpui_kit::component::menu::{ContextMenuExt, PopupMenu, PopupMenuItem};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::*;
@@ -940,14 +942,13 @@ impl DeckView {
             .flex()
             .items_center()
             .justify_center()
-            .rounded(px(6.))
-            .text_size(px(17.))
+            .rounded(px(4.))
             .text_color(p.fg2)
             .cursor_pointer()
-            .hover(|s| s.bg(p.row_hover))
+            .hover(|s| s.bg(p.chat_tint).text_color(p.fg))
             .tooltip(tip("New AGY chat here — right-click for another agent or a terminal"))
             .on_click(move |_, _, _| send(&sink, &default))
-            .child("+")
+            .child(Icon::new(IconName::Plus).size(px(18.)))
             .context_menu(menu_of(menu, self.sink.clone()))
     }
 
@@ -970,13 +971,12 @@ impl DeckView {
         let close_button = div()
             .id(SharedString::from(format!("sd-tab-close-{}", tab.host_id)))
             .flex_none()
-            .w(px(18.))
-            .h(px(18.))
+            .w(px(20.))
+            .h(px(20.))
             .flex()
             .items_center()
             .justify_center()
             .rounded(px(4.))
-            .text_xs()
             .text_color(if is_active { p.fg2 } else { p.fg3 })
             .group_hover(group.clone(), |s| s.text_color(p.fg2))
             .hover(|s| s.bg(p.chat_tint_strong).text_color(p.fg))
@@ -985,7 +985,7 @@ impl DeckView {
                 cx.stop_propagation();
                 close(AppCommand::CloseTab(h3.clone()));
             })
-            .child("×");
+            .child(Icon::new(IconName::X).size(px(12.)));
         let selector = format!("sd-tab-{}", tab.host_id);
         div()
             .id(SharedString::from(selector.clone()))
@@ -1119,6 +1119,25 @@ impl DeckView {
             .child(label)
     }
 
+    fn header_icon_button(&self, id: String, icon: IconName, hint: &'static str, command: AppCommand, p: &DeckPalette) -> impl IntoElement {
+        let sink = self.sink.clone();
+        div()
+            .id(SharedString::from(id))
+            .flex_none()
+            .w(px(24.))
+            .h(px(24.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(4.))
+            .text_color(p.fg2)
+            .cursor_pointer()
+            .hover(|s| s.bg(p.chat_tint).text_color(p.fg))
+            .tooltip(tip(hint))
+            .on_click(move |_, _, _| sink(command.clone()))
+            .child(Icon::new(icon).size(px(13.)))
+    }
+
     /// `DeckPane.PrStrip_Drop`: a tab dropped on the strip opens a column on that side of the PR column.
     fn render_pr_strip(&self, col: &ColumnView, snap: &DeckSnapshot, p: &DeckPalette, cx: &mut Context<Self>) -> AnyElement {
         let gi = col.gi;
@@ -1154,9 +1173,9 @@ impl DeckView {
                     .child(snap.pr_total.max(0).to_string()),
             )
             .child(div().flex_1())
-            .child(self.header_button(format!("sd-pr-refresh-{gi}"), "↻", "Refresh now", AppCommand::RefreshPrs, p))
+            .child(self.header_icon_button(format!("sd-pr-refresh-{gi}"), IconName::RefreshCw, "Refresh now", AppCommand::RefreshPrs, p))
             .child(self.header_button(format!("sd-pr-unpin-{gi}"), "Unpin", "Unpin column", AppCommand::UnpinGroup(gi), p))
-            .child(self.header_button(format!("sd-pr-close-{gi}"), "×", "Remove pull requests column", AppCommand::RemovePrPane, p))
+            .child(self.header_icon_button(format!("sd-pr-close-{gi}"), IconName::X, "Remove pull requests column", AppCommand::RemovePrPane, p))
             .on_drag(dragged, |drag, _, _, cx| cx.new(|_| drag.clone()))
             .context_menu(menu_of(pr_menu(gi, col.pinned, snap.pinned.len()), self.sink.clone()))
             .into_any_element()
@@ -1494,12 +1513,17 @@ impl DeckView {
                 div()
                     .id("sd-fly-close")
                     .flex_none()
-                    .px(px(4.))
+                    .w(px(22.))
+                    .h(px(22.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(4.))
                     .cursor_pointer()
-                    .hover(|s| s.text_color(p.fg))
+                    .hover(|s| s.bg(p.chat_tint).text_color(p.fg))
                     .tooltip(tip("Close flyout"))
                     .on_click(cx.listener(|this, _, _, cx| this.close_flyout(cx)))
-                    .child("×"),
+                    .child(Icon::new(IconName::X).size(px(13.))),
             );
         let pane = self.render_pane(col, &p, window, cx);
         div()

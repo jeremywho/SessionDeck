@@ -28,7 +28,7 @@ use crate::views::sidebar::SidebarView;
 
 gpui_kit::assets::icon_assets!(
     DeckIcons,
-    [CircleArrowUp, Download, GitPullRequest, MessageSquare, PanelLeft, Pin, PinOff, RefreshCw, Settings, SquareTerminal, X]
+    [CircleArrowUp, Download, GitPullRequest, MessageSquare, PanelLeft, Pin, PinOff, Plus, RefreshCw, Settings, SquareTerminal, X]
 );
 
 pub struct SessionDeckAssets;
