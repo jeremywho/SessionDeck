@@ -16,7 +16,7 @@ use sd_chat_core::model::{ARMED_REWIND_MS, ItemKey, Note, NoteKind, SwarmPost, S
 use sd_chat_core::slash::is_open_board_hint;
 
 use super::transcript::{CHAT_LINE_HEIGHT, CODE_LINE_HEIGHT, full_time};
-use super::{ChatView, copy_text, now_ms, was_copied};
+use super::{ChatView, OwnsPress as _, copy_text, now_ms, was_copied};
 use crate::state::AppCommand;
 use crate::theme::{DeckPalette, chat_mono_font, with_alpha};
 
@@ -204,6 +204,7 @@ pub(super) fn small_button(id: impl Into<SharedString>, label: impl Into<SharedS
         .text_color(p.chat_fg2)
         .whitespace_nowrap()
         .cursor_pointer()
+        .owns_press()
         .hover(|s| s.bg(p.chat_over).text_color(p.chat_fg))
         .child(label.into())
 }
@@ -219,6 +220,7 @@ pub(super) fn primary_button(id: impl Into<SharedString>, label: impl Into<Share
         .text_color(p.chat_onaccent)
         .font_weight(FontWeight::MEDIUM)
         .cursor_pointer()
+        .owns_press()
         .hover(|s| s.opacity(0.9))
         .child(label.into())
 }
@@ -234,6 +236,7 @@ pub(super) fn plain_button(id: impl Into<SharedString>, label: impl Into<SharedS
         .text_sm()
         .text_color(p.chat_fg)
         .cursor_pointer()
+        .owns_press()
         .hover(|s| s.bg(p.chat_over))
         .child(label.into())
 }
@@ -255,6 +258,7 @@ fn code_copy_button(id: impl Into<SharedString>, key: String, text: String, p: &
         .text_xs()
         .text_color(p.chat_fg3)
         .cursor_pointer()
+        .owns_press()
         .hover(move |s| s.bg(tint).text_color(fg))
         .child(label)
         .on_click(move |_, _, cx| copy_text(key.clone(), text.clone(), cx))
@@ -562,6 +566,7 @@ impl ChatView {
                     .child(chevron(open))
                     .child(div().child("Thinking"))
                     .when(!open && !gist.is_empty(), |d| d.child(div().min_w_0().flex_1().truncate().text_color(p.chat_fg2).child(gist.to_string())))
+                    .owns_press()
                     .on_click(cx.listener(move |this, _, _, cx| this.toggle_open(open_key.clone(), false, row, cx))),
             )
             .when(open, |d| {
@@ -598,6 +603,7 @@ impl ChatView {
                         .hover(|s| s.text_color(p.chat_fg2))
                         .child(chevron(open))
                         .child(if open { "Hide summary" } else { "Show summary" })
+                        .owns_press()
                         .on_click(cx.listener(move |this, _, _, cx| this.toggle_open(open_key.clone(), false, row, cx))),
                 )
                 .when(open, |d| d.child(div().pl_4().text_color(p.chat_fg2).child(detail)))
@@ -667,6 +673,7 @@ impl ChatView {
                             .child(summary),
                     )
                     .children(word)
+                    .owns_press()
                     .on_click(cx.listener(move |this, _, _, cx| this.toggle_open(open_key.clone(), overview_asking(&this.model, key), row, cx))),
             )
             .when(open, |d| d.child(body))
@@ -692,6 +699,10 @@ impl ChatView {
         let tool_id = tool.id.clone();
         let header = div()
             .id(SharedString::from(format!("tool-{}-{depth}", tool.id)))
+            .debug_selector({
+                let id = tool.id.clone();
+                move || format!("chat-tool-{id}")
+            })
             .flex()
             .items_center()
             .gap_2()
@@ -726,7 +737,7 @@ impl ChatView {
             })
             .when_some(word, |d, w| d.child(div().flex_none().text_color(color).child(w)))
             .when(has_body, |d| {
-                d.on_click(cx.listener(move |this, _, _, cx| {
+                d.owns_press().on_click(cx.listener(move |this, _, _, cx| {
                     let auto = this.model.tool_index(&tool_id).is_some_and(|i| this.model.asks(i));
                     this.toggle_open(format!("tool:{tool_id}"), auto, row, cx);
                 }))
@@ -942,6 +953,7 @@ impl ChatView {
                         .child(div().text_color(p.chat_fg3).child(chevron(open)))
                         .when(!open, |d| d.child(div().min_w_0().truncate().text_color(p.chat_fg2).child(gist.to_string())))
                         .child(div().flex_none().text_size(rems(0.875)).text_color(p.chat_fg3).hover(|s| s.text_color(p.chat_fg2)).child(if open { "show less" } else { "show all" }))
+                        .owns_press()
                         .on_click(cx.listener(move |this, _, _, cx| this.toggle_open(fold_key.clone(), false, row, cx))),
                 )
             })
@@ -960,6 +972,7 @@ impl ChatView {
                         .cursor_pointer()
                         .hover(|s| s.bg(p.chat_tint_strong).text_color(p.chat_fg))
                         .child(format!("#{ch}"))
+                        .owns_press()
                         .on_click(move |_, _, _| open_board(Some(target.clone())))
                 })))
             })

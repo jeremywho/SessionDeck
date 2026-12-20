@@ -27,7 +27,7 @@ use serde_json::{Map, Value, json};
 
 use super::blocks::{diff_box, small_button};
 use super::transcript::{CHAT_SIDE_PADDING, COMPOSER_BOTTOM_PAD, COMPOSER_TOP_PAD, ago, chat_body};
-use super::{ChatView, keep_draft, now_ms};
+use super::{ChatView, OwnsPress as _, keep_draft, now_ms};
 use crate::theme::{DeckPalette, chat_mono_font, with_alpha};
 
 pub const MAX_FILE_BYTES: u64 = 20 * 1024 * 1024;
@@ -472,6 +472,7 @@ fn bar_close(id: &'static str, p: &DeckPalette) -> gpui_kit::Stateful<gpui_kit::
         .rounded(rems(0.375))
         .text_color(p.chat_fg3)
         .cursor_pointer()
+        .owns_press()
         .hover(|s| s.bg(p.chat_tint).text_color(p.chat_fg))
         .child("×")
 }
@@ -1180,6 +1181,7 @@ impl ChatView {
                                 .child(div().text_xs().text_color(p.chat_fg3).child(if open { "▾" } else { "▸" }))
                                 .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(tone_color(summary.tone, p)).child(summary.badge.clone()))
                                 .child(div().min_w_0().flex_1().truncate().text_xs().text_color(p.chat_fg2).child(summary.headline.clone()))
+                                .owns_press()
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.composer.steps_open = !this.composer.steps_open;
                                     cx.notify();
@@ -1219,6 +1221,7 @@ impl ChatView {
                     .cursor_pointer()
                     .when(!open, |d| d.truncate())
                     .child(goal.objective.clone())
+                    .owns_press()
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.composer.goal_open = !this.composer.goal_open;
                         cx.notify();

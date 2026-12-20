@@ -12,7 +12,7 @@ use sd_chat_core::display::{DisplayBlock, Interaction, SubView, ToolDetail, Tool
 use sd_chat_core::model::{ChatState, ItemBody, ItemKey, QUIET_MS};
 use sd_chat_core::wire::HOST_REPLAYS;
 
-use super::{ChatView, GripDrag, now_ms};
+use super::{ChatView, GripDrag, OwnsPress as _, now_ms};
 use crate::state::AppCommand;
 use crate::theme::DeckPalette;
 
@@ -41,8 +41,8 @@ pub fn chat_body<E: Styled>(el: E, zoom: f32) -> E {
 
 const CLICK_SLOP: f32 = 4.0;
 
-/// A plain click on the conversation hands the keyboard to the message box, as `chat.js` does; a drag or a double
-/// click is a selection and leaves it alone.
+/// A plain click hands the keyboard to the message box, as `chat.js` does; a drag or a double click is a selection
+/// and leaves it alone.
 pub fn click_focuses_composer(event: &ClickEvent) -> bool {
     match event {
         ClickEvent::Mouse(click) => {
@@ -418,16 +418,17 @@ impl ChatView {
         cx.notify();
     }
 
-    /// Not while the find bar is open, and not when the click put the keyboard in a box of its own (an answer
-    /// field on a question card): that box keeps it.
-    fn clicked_transcript(&mut self, event: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
+    /// A click anywhere in the chat that a control did not take: not while the find bar is open, not when the press
+    /// put the keyboard in a text box (an answer field on a question card keeps it), and not at the end of selecting
+    /// text, which a shift-click extends without moving.
+    pub(super) fn clicked_pane(&mut self, event: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
         if self.find.open || !self.can_type() || !click_focuses_composer(event) {
             return;
         }
-        let inner_box = self.focus.contains_focused(window, cx) && !self.focus.is_focused(window) && !self.composer_focused(window, cx);
-        if !inner_box {
-            self.focus_composer(window, cx);
+        if crate::app::has_input_context(&window.context_stack()) || gpui_kit::base::TextSelection::has_selection(window, cx) {
+            return;
         }
+        self.focus_composer(window, cx);
     }
 
     fn current_match_row(&self) -> Option<usize> {
@@ -520,7 +521,7 @@ impl ChatView {
                         .text_size(rems(0.875))
                         .text_color(if usable { p.chat_fg } else { p.chat_fg2 })
                         .when(usable, |d| {
-                            d.cursor_pointer().hover(|s| s.bg(p.chat_over)).on_click(cx.listener(|this, _, _, cx| {
+                            d.cursor_pointer().hover(|s| s.bg(p.chat_over)).owns_press().on_click(cx.listener(|this, _, _, cx| {
                                 if this.connected
                                     && !this.model.loading_earlier()
                                     && let Some(ask) = this.model.ask_earlier()
@@ -610,13 +611,13 @@ impl ChatView {
             .child(
                 div()
                     .id("chat-rows")
+                    .debug_selector(|| "chat-rows".into())
                     .flex_1()
                     .min_h_0()
                     .relative()
                     .child(self.pane_width_recorder())
                     .child(rows)
-                    .child(self.render_grips(width, p, cx))
-                    .on_click(cx.listener(|this, event: &ClickEvent, window, cx| this.clicked_transcript(event, window, cx))),
+                    .child(self.render_grips(width, p, cx)),
             )
             .when(self.find.open, |d| d.child(self.render_find_bar(p, cx)))
             .when(show_jump, |d| d.child(self.render_jump(p, cx)))
@@ -747,7 +748,7 @@ impl ChatView {
             .bg(p.chat_raised)
             .shadow_md()
             .occlude()
-            .child(div().w(px(200.)).child(Input::new(&self.find.input).small()))
+            .child(div().debug_selector(|| "chat-find-box".into()).w(px(200.)).child(Input::new(&self.find.input).small()))
             .child(div().min_w(px(64.)).text_xs().text_color(p.chat_fg3).child(counter))
             .child(button("chat-find-prev", "Prev").on_click(cx.listener(|this, _, window, cx| this.step_match(-1, window, cx))))
             .child(button("chat-find-next", "Next").on_click(cx.listener(|this, _, window, cx| this.step_match(1, window, cx))))

@@ -9,7 +9,7 @@ use sd_chat_core::model::{ChatModel, Decision, Guardian, ItemBody, ReqIdx, ToolI
 use sd_chat_core::wire::{Wire, claude_modes};
 use serde_json::{Map, Value, json};
 
-use super::ChatView;
+use super::{ChatView, OwnsPress as _};
 use super::blocks::{plain_button, primary_button, small_button};
 use crate::theme::DeckPalette;
 
@@ -370,7 +370,7 @@ impl ChatView {
                             .when_some(detail, |d, t| d.child(div().text_size(rems(0.9)).text_color(p.chat_fg2).child(t))),
                     );
                 let option = if live {
-                    option.cursor_pointer().hover(|s| s.bg(p.chat_over)).on_click(cx.listener(move |this, _, window, cx| {
+                    option.cursor_pointer().hover(|s| s.bg(p.chat_over)).owns_press().on_click(cx.listener(move |this, _, window, cx| {
                         let picks = this.asks.picks.entry(tool_id.clone()).or_default();
                         pick_option(picks, qi, oi, multi);
                         if !multi {
@@ -390,7 +390,8 @@ impl ChatView {
             }
             block = block.child(options);
             if let Some(input) = self.asks.others.get(&(tool.id.clone(), qi)) {
-                block = block.child(Input::new(input).small().disabled(spent));
+                let selector = format!("chat-ask-other-{}-{qi}", tool.id);
+                block = block.child(div().debug_selector(move || selector).child(Input::new(input).small().disabled(spent)));
             }
             card = card.child(block);
         }

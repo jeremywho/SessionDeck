@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    App, ClipboardItem, Entity, ExternalPaths, FocusHandle, Focusable, FollowMode, Image, ImageFormat, KeyDownEvent, ListAlignment,
+    App, ClickEvent, ClipboardItem, Entity, ExternalPaths, FocusHandle, Focusable, FollowMode, Image, ImageFormat, KeyDownEvent, ListAlignment,
     ListScrollEvent, ListState, MouseButton, MouseMoveEvent, Subscription, Task, Window, div, px,
 };
 use sd_chat_core::model::{ChatModel, ChatState, FrameOutcome, ItemKey, Tone};
@@ -30,6 +30,16 @@ pub use blocks::RewindArm;
 pub use composer::{AttachKind, RouteCaps, SubmitRoute, route_submit, validate_attachment};
 pub use transcript::{DEFAULT_COLUMN_WIDTH, MIN_COLUMN_WIDTH, clamp_column_width, column_width, find_matches};
 pub use zoom::chat_wheel_zoom;
+
+/// A press on a control is the control's, as `chat.js` leaves `a, button, summary, …` alone: the pane neither takes the
+/// keyboard for it nor turns its click into "type here", so the caret stays where it was.
+pub(super) trait OwnsPress: InteractiveElement + Sized {
+    fn owns_press(self) -> Self {
+        self.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+    }
+}
+
+impl<E: InteractiveElement> OwnsPress for E {}
 
 /// Writes any chat draft still waiting on its quiet timer; called as the deck closes or hides.
 pub fn flush_drafts() {
@@ -790,6 +800,7 @@ impl Render for ChatView {
             .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, window, cx| this.drag_grip(event, window, cx)))
             .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| this.end_grip(cx)))
             .on_mouse_up_out(MouseButton::Left, cx.listener(|this, _, _, cx| this.end_grip(cx)))
+            .on_click(cx.listener(|this, event: &ClickEvent, window, cx| this.clicked_pane(event, window, cx)))
             .size_full()
             .relative()
             .flex()
@@ -806,7 +817,7 @@ impl Render for ChatView {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui_kit::{MouseButton, MouseDownEvent, ScrollDelta, ScrollEvent, list, point, size};
+    use gpui_kit::{MouseButton, MouseDownEvent, Pixels, Point, ScrollDelta, ScrollEvent, list, point, size};
     use gpui_test::TestAppContext;
 
     struct ListOnly(Entity<ChatView>);
@@ -1746,6 +1757,21 @@ mod tests {
         (chat, cx)
     }
 
+    /// As the deck opens its window: under gpui-kit's `Root`, which draws the layer text is selected on.
+    fn rooted_chat_window(app: &mut TestAppContext) -> (Entity<ChatView>, &mut gpui_test::VisualTestContext) {
+        app.update(gpui_kit::init);
+        let mut chat = None;
+        let (_root, cx) = app.add_window_view(|window, cx| {
+            let state = cx.new(|_| AppState::default());
+            let sink: AppActionSink = Arc::new(|_| {});
+            let view = cx.new(|cx| ChatView::for_host("rooted-test".into(), state, sink, ChatCallbacks::default(), window, cx));
+            chat = Some(view.clone());
+            gpui_kit::base::Root::new(view, window, cx)
+        });
+        frame(cx);
+        (chat.expect("the chat was built"), cx)
+    }
+
     fn copy(cx: &mut gpui_test::VisualTestContext, item: ClipboardItem) {
         cx.update(|_, cx| cx.write_to_clipboard(item));
     }
@@ -1901,6 +1927,173 @@ mod tests {
         let (chat, cx) = chat_window(&mut app);
         cx.update(|window, cx| chat.update(cx, |chat, cx| chat.jump_to_latest(window, cx)));
         assert!(composer_focused(&chat, cx));
+    }
+
+    fn focus_pane(chat: &Entity<ChatView>, cx: &mut gpui_test::VisualTestContext) {
+        cx.update(|window, cx| {
+            let pane = chat.read(cx).focus.clone();
+            window.focus(&pane, cx);
+        });
+        frame(cx);
+        assert!(!composer_focused(chat, cx), "control: the pane has the keyboard, not the box");
+    }
+
+    fn has_selection(cx: &mut gpui_test::VisualTestContext) -> bool {
+        cx.update(gpui_kit::base::TextSelection::has_selection)
+    }
+
+    /// A little way into the first line of the first row's words, inside the column's side padding.
+    fn on_words(cx: &mut gpui_test::VisualTestContext) -> Point<Pixels> {
+        let row = cx.debug_bounds("chat-row-0").expect("the message is drawn");
+        row.origin + point(px(transcript::CHAT_SIDE_PADDING + 20.), px(10.))
+    }
+
+    #[test]
+    fn a_plain_click_on_prose_gives_the_box_the_keyboard_and_a_drag_or_shift_click_does_not() {
+        let mut app = TestAppContext::single();
+        let (chat, cx) = rooted_chat_window(&mut app);
+        let said = serde_json::json!({ "type": "assistant", "uuid": "a-prose", "message": { "role": "assistant", "content": [{ "type": "text", "text": "The wombat walked the whole length of the garden and back again before it slept under the shed." }] }, "parent_tool_use_id": null });
+        chat.update(cx, |chat, cx| {
+            chat.model.ingest_durable_line(&said);
+            chat.after_model_change(cx);
+        });
+        frame(cx);
+        frame(cx);
+        let at = on_words(cx);
+        let mods = gpui_kit::Modifiers::default();
+
+        focus_pane(&chat, cx);
+        cx.simulate_click(at, mods);
+        frame(cx);
+        assert!(composer_focused(&chat, cx), "a click on the words puts the caret in the box");
+
+        cx.simulate_mouse_down(at, MouseButton::Left, mods);
+        cx.simulate_mouse_move(at + point(px(80.), px(0.)), Some(MouseButton::Left), mods);
+        cx.simulate_mouse_up(at + point(px(80.), px(0.)), MouseButton::Left, mods);
+        frame(cx);
+        assert!(has_selection(cx), "control: the drag selected words");
+        assert!(!composer_focused(&chat, cx), "a drag is a selection, not a click");
+
+        cx.simulate_click(at + point(px(120.), px(0.)), gpui_kit::Modifiers { shift: true, ..Default::default() });
+        frame(cx);
+        assert!(has_selection(cx), "control: a shift-click extends the selection");
+        assert!(!composer_focused(&chat, cx), "the end of selecting text leaves the box alone");
+
+        cx.simulate_click(at, mods);
+        frame(cx);
+        assert!(!has_selection(cx), "control: a plain click lets the selection go");
+        assert!(composer_focused(&chat, cx), "and gives the box the caret");
+    }
+
+    #[test]
+    fn a_click_on_the_pane_outside_the_conversation_gives_the_box_the_keyboard_until_the_session_ends() {
+        let mut app = TestAppContext::single();
+        let (chat, cx) = chat_window(&mut app);
+        let edge = cx.debug_bounds("chat-composer-box").expect("the box is drawn");
+        let rows = cx.debug_bounds("chat-rows").expect("the conversation is drawn");
+        let at = point(edge.center().x, edge.bottom() + px(4.));
+        assert!(!edge.contains(&at) && !rows.contains(&at), "control: the click lands under the box, outside the conversation");
+        let mods = gpui_kit::Modifiers::default();
+
+        focus_pane(&chat, cx);
+        cx.simulate_click(at, mods);
+        frame(cx);
+        assert!(composer_focused(&chat, cx));
+
+        chat.update(cx, |chat, cx| {
+            chat.model.exited(None);
+            cx.notify();
+        });
+        frame(cx);
+        focus_pane(&chat, cx);
+        cx.simulate_click(at, mods);
+        frame(cx);
+        assert!(!composer_focused(&chat, cx), "an ended session takes no message");
+    }
+
+    #[test]
+    fn a_click_into_the_find_box_or_a_question_cards_box_keeps_the_caret_there() {
+        let mut app = TestAppContext::single();
+        let (chat, cx) = chat_window(&mut app);
+        let find_focused = |cx: &mut gpui_test::VisualTestContext| cx.update(|window, cx| chat.read(cx).find.input.read(cx).focus_handle(cx).is_focused(window));
+
+        cx.update(|window, cx| chat.update(cx, |chat, cx| chat.open_find(window, cx)));
+        frame(cx);
+        cx.update(|window, cx| chat.update(cx, |chat, cx| chat.focus_composer(window, cx)));
+        frame(cx);
+        assert!(composer_focused(&chat, cx), "control: the box has the caret");
+        click(cx, "chat-find-box");
+        assert!(find_focused(cx), "a click into the find box puts the caret there");
+        assert!(!composer_focused(&chat, cx));
+        cx.update(|window, cx| chat.update(cx, |chat, cx| chat.close_find(window, cx)));
+        frame(cx);
+
+        chat.update(cx, |chat, cx| chat.ask_question("q-r1", "q-t1", cx));
+        frame(cx);
+        let other = chat.read_with(cx, |chat, _| chat.question_box("q-t1")).expect("the card has a box to type in");
+        assert!(composer_focused(&chat, cx), "control: the box has the caret");
+        click(cx, "chat-ask-other-q-t1-0");
+        assert!(cx.update(|window, cx| other.read(cx).focus_handle(cx).is_focused(window)), "a click into the card's box puts the caret there");
+        assert!(!composer_focused(&chat, cx));
+    }
+
+    #[test]
+    fn a_click_on_a_fold_leaves_the_caret_where_it_was() {
+        let mut app = TestAppContext::single();
+        let (chat, cx) = chat_window(&mut app);
+        let call = serde_json::json!({ "type": "assistant", "message": { "role": "assistant", "content": [{ "type": "tool_use", "id": "f1", "name": "Bash", "input": { "command": "ls" } }] }, "parent_tool_use_id": null });
+        let result = serde_json::json!({ "type": "user", "message": { "role": "user", "content": [{ "type": "tool_result", "tool_use_id": "f1", "content": "a.txt", "is_error": false }] }, "parent_tool_use_id": null });
+        chat.update(cx, |chat, cx| {
+            chat.model.ingest_durable_line(&call);
+            chat.model.ingest_durable_line(&result);
+            chat.after_model_change(cx);
+        });
+        frame(cx);
+        let folds = |cx: &mut gpui_test::VisualTestContext| chat.read_with(cx, |chat, _| (chat.expanded.clone(), chat.collapsed.clone()));
+
+        cx.update(|window, cx| chat.update(cx, |chat, cx| chat.focus_composer(window, cx)));
+        frame(cx);
+        let before = folds(cx);
+        click(cx, "chat-tool-f1");
+        assert_ne!(folds(cx), before, "control: the click opened the call");
+        assert!(composer_focused(&chat, cx), "the caret stays in the box");
+
+        focus_pane(&chat, cx);
+        let before = folds(cx);
+        click(cx, "chat-tool-f1");
+        assert_ne!(folds(cx), before, "control: the click closed it again");
+        assert!(!composer_focused(&chat, cx), "a click on a control is the control's, not \"type here\"");
+    }
+
+    #[test]
+    fn send_and_removing_an_attachment_give_the_box_the_keyboard() {
+        let mut app = TestAppContext::single();
+        let (chat, cx) = chat_window(&mut app);
+        settings_known(&chat, cx);
+        let png = {
+            let mut out = std::io::Cursor::new(Vec::new());
+            image::DynamicImage::new_rgba8(2, 2).write_to(&mut out, image::ImageFormat::Png).unwrap();
+            out.into_inner()
+        };
+        cx.update(|window, cx| chat.update(cx, |chat, cx| chat.focus_composer(window, cx)));
+        copy(cx, ClipboardItem { entries: vec![gpui_kit::ClipboardEntry::Image(Image::from_bytes(ImageFormat::Png, png))] });
+        cx.simulate_keystrokes("ctrl-v");
+        frame(cx);
+        let id = chat.read_with(cx, |chat, _| chat.composer.shelf.first().map(|s| s.id)).expect("control: the image is attached");
+
+        focus_pane(&chat, cx);
+        let at = cx.debug_bounds(selector(format!("chat-shot-x-{id}"))).expect("the attachment's remove button is drawn");
+        cx.simulate_click(at.center(), gpui_kit::Modifiers::default());
+        frame(cx);
+        assert!(chat.read_with(cx, |chat, _| chat.composer.shelf.is_empty()), "control: the attachment is gone");
+        assert!(composer_focused(&chat, cx), "removing it gives the box the caret");
+
+        let sent = host_lines(&chat, cx);
+        type_into_box(&chat, cx, "hello");
+        focus_pane(&chat, cx);
+        click(cx, "chat-send");
+        assert_eq!(sent.lock().unwrap().len(), 1, "control: the message went");
+        assert!(composer_focused(&chat, cx), "sending gives the box the caret");
     }
 
     #[test]

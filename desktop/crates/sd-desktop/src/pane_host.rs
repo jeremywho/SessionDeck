@@ -233,6 +233,7 @@ impl PaneHost {
             cx.observe_window_activation(window, |this, window, cx| {
                 if window.is_window_active() {
                     this.refresh_overlays(this.shown_hosts(cx), cx);
+                    this.ensure_active_pane_focused(window, cx);
                 }
             }),
         ];
@@ -1045,9 +1046,8 @@ mod tests {
     use std::time::Duration;
 
     use gpui_kit::component::input::{Input, InputState};
-    use gpui_kit::{FocusHandle, Focusable as _, Modifiers, MouseButton, Pixels, Point, ScrollDelta, ScrollEvent, point, px, size};
+    use gpui_kit::{FocusHandle, Focusable as _, Modifiers, Pixels, Point, ScrollDelta, ScrollEvent, point, px, size};
 
-    use crate::app::{HOVER_ACTIVATE_DELAY, PointerFocus};
     use gpui_test::{TestAppContext, VisualTestContext};
     use sd_protocol::{DesktopSessionEntry, DesktopSnapshot};
 
@@ -1063,8 +1063,6 @@ mod tests {
         host: Entity<PaneHost>,
         elsewhere: FocusHandle,
         other_box: Entity<InputState>,
-        pointer: Entity<PointerFocus>,
-        activations: Rc<Cell<usize>>,
         wheel_reached: Rc<Cell<bool>>,
         _redraw: Subscription,
         _pastes: Subscription,
@@ -1081,7 +1079,6 @@ mod tests {
                 .size_full()
                 .flex()
                 .flex_col()
-                .child(PointerFocus::layer(&self.pointer))
                 .child(div().id("elsewhere").track_focus(&self.elsewhere).h(px(20.)).w_full().on_scroll(move |_, _, _| reached.set(true)))
                 .child(Input::new(&self.other_box))
                 .child(div().flex_1().children(pane))
@@ -1151,18 +1148,8 @@ mod tests {
             let _redraw = cx.observe(&state, |_, _, cx| cx.notify());
             let _pastes = crate::app::intercept_pastes(host.downgrade(), window.window_handle(), cx);
             let other_box = cx.new(|cx| InputState::new(window, cx));
-            // Stands in for the platform: the test window comes forward the way Windows brings the deck forward.
-            let activations = Rc::new(Cell::new(0));
-            let counted = activations.clone();
-            let activate: crate::app::PointerActivator = Rc::new(move |window, _| {
-                counted.set(counted.get() + 1);
-                window.activate_window();
-                true
-            });
-            let panes = host.downgrade();
-            let pointer = cx.new(|cx| PointerFocus::new(panes, activate, window, cx));
             let (elsewhere, wheel_reached) = (cx.focus_handle(), Rc::new(Cell::new(false)));
-            Front { state, host, elsewhere, other_box, pointer, activations, wheel_reached, _redraw, _pastes }
+            Front { state, host, elsewhere, other_box, wheel_reached, _redraw, _pastes }
         });
         let (state, host) = front.read_with(cx, |f, _| (f.state.clone(), f.host.clone()));
         frame(cx);
@@ -1952,14 +1939,6 @@ mod tests {
         assert!(is_active(cx), "control: the deck is in front again");
     }
 
-    fn focused_is(handle: &FocusHandle, cx: &mut VisualTestContext) -> bool {
-        cx.update(|window, _| handle.is_focused(window))
-    }
-
-    fn activations(cx: &mut VisualTestContext) -> usize {
-        front(cx).read_with(cx, |f, _| f.activations.get())
-    }
-
     fn ensure_focused(host: &Entity<PaneHost>, cx: &mut VisualTestContext) -> bool {
         cx.update(|window, cx| host.update(cx, |h, cx| h.ensure_active_pane_focused(window, cx)))
     }
@@ -2051,89 +2030,57 @@ mod tests {
     }
 
     #[test]
-    fn a_wheel_over_the_deck_in_front_with_nothing_focused_gives_the_chat_the_caret_and_still_scrolls() {
-        let mut app = TestAppContext::single();
-        let (_runtime, state, host, cx) = front_window(&mut app, vec![chat_entry("aw-h1", 4101)]);
-        open(&state, "aw-h1", cx);
-        let chat = chat_of(&host, "aw-h1", cx);
-        let reached = front(cx).read_with(cx, |f, _| f.wheel_reached.clone());
-        let over_elsewhere = point(px(40.), px(10.));
-        bring_forward(cx);
-        let brought = activations(cx);
-
-        let elsewhere = front(cx).read_with(cx, |f, _| f.elsewhere.clone());
-        cx.update(|window, cx| window.focus(&elsewhere, cx));
-        frame(cx);
-        wheel_at(cx, over_elsewhere, Modifiers::default());
-        assert!(reached.get(), "control: the wheel reaches what is under the pointer");
-        assert!(focused_is(&elsewhere, cx), "a wheel leaves the keyboard where something has it");
-
-        reached.set(false);
-        cx.update(|window, cx| window.blur(cx));
-        frame(cx);
-        wheel_at(cx, over_elsewhere, Modifiers::default());
-        frame(cx);
-        assert!(box_focused(&chat, cx), "a wheel with nothing focused gives the box the caret");
-        assert!(reached.get(), "and the wheel still reaches what is under the pointer");
-
-        cx.update(|window, cx| window.blur(cx));
-        frame(cx);
-        wheel_at(cx, point(px(300.), px(200.)), Modifiers { control: true, ..Default::default() });
-        frame(cx);
-        assert!(box_focused(&chat, cx), "a Ctrl+wheel the chat zooms on is seen first");
-        assert_eq!(activations(cx), brought, "nothing was brought forward: the deck was in front");
-    }
-
-    #[test]
-    fn a_pointer_resting_on_the_deck_behind_brings_it_forward_after_the_dwell_and_a_wheel_at_once() {
+    fn the_pointer_and_the_wheel_over_a_deck_behind_never_bring_it_forward() {
         let mut app = TestAppContext::single();
         let (_runtime, state, host, cx) = front_window(&mut app, vec![chat_entry("ah-h1", 4101)]);
         open(&state, "ah-h1", cx);
         let chat = chat_of(&host, "ah-h1", cx);
+        let reached = front(cx).read_with(cx, |f, _| f.wheel_reached.clone());
         let none = Modifiers::default();
-        let settle = |cx: &mut VisualTestContext, ms: u64| {
-            cx.executor().advance_clock(Duration::from_millis(ms));
-            frame(cx);
-        };
 
         cx.update(|window, cx| window.blur(cx));
         send_behind(cx);
-        cx.simulate_mouse_move(point(px(100.), px(100.)), None, none);
-        settle(cx, 100);
-        assert_eq!(activations(cx), 0, "a pointer passing over is not a pointer resting on the deck");
-        cx.simulate_mouse_move(point(px(140.), px(100.)), None, none);
-        settle(cx, HOVER_ACTIVATE_DELAY.as_millis() as u64 - 100);
-        assert_eq!(activations(cx), 1, "the dwell runs from the first move, not the last");
-        assert!(is_active(cx) && box_focused(&chat, cx), "the deck is in front with the caret in the box");
-
-        send_behind(cx);
-        cx.simulate_mouse_move(point(px(140.), px(100.)), None, none);
-        settle(cx, 400);
-        assert_eq!(activations(cx), 1, "a move repeated where the pointer sat as the deck went behind is no move");
-        cx.simulate_mouse_move(point(px(150.), px(100.)), Some(MouseButton::Left), none);
-        settle(cx, 400);
-        cx.simulate_mouse_move(point(px(160.), px(100.)), None, Modifiers { alt: true, ..Default::default() });
-        settle(cx, 400);
-        cx.simulate_mouse_move(point(px(170.), px(100.)), None, Modifiers { platform: true, ..Default::default() });
-        settle(cx, 400);
-        assert_eq!(activations(cx), 1, "not while a button is held, nor with Alt or the Windows key down");
-
-        cx.simulate_mouse_move(point(px(180.), px(100.)), None, none);
-        cx.simulate_mouse_move(point(px(190.), px(100.)), Some(MouseButton::Left), none);
-        settle(cx, 400);
-        assert_eq!(activations(cx), 1, "a press during the dwell calls it off");
-
-        cx.simulate_mouse_move(point(px(200.), px(100.)), None, none);
-        settle(cx, 400);
-        assert_eq!(activations(cx), 2, "positive control: a plain move that rests brings it forward");
-
-        send_behind(cx);
-        wheel_at(cx, point(px(200.), px(100.)), Modifiers { alt: true, ..Default::default() });
+        for x in [100., 140., 200., 300.] {
+            cx.simulate_mouse_move(point(px(x), px(100.)), None, none);
+            cx.executor().advance_clock(Duration::from_millis(400));
+            frame(cx);
+        }
+        assert!(!is_active(cx), "a pointer resting on the deck leaves the window in front where it is");
+        wheel_at(cx, point(px(40.), px(10.)), none);
         frame(cx);
-        assert_eq!(activations(cx), 2, "not an Alt+wheel");
-        wheel_at(cx, point(px(200.), px(100.)), none);
+        assert!(reached.get(), "control: the wheel reached what is under the pointer while the deck was behind");
+        wheel_at(cx, point(px(300.), px(200.)), Modifiers { control: true, ..Default::default() });
+        cx.executor().advance_clock(Duration::from_secs(1));
         frame(cx);
-        assert_eq!(activations(cx), 3, "a wheel brings the deck forward with no dwell");
-        assert!(is_active(cx) && box_focused(&chat, cx));
+        assert!(!is_active(cx), "neither a wheel nor a Ctrl+wheel brings the deck forward");
+        assert!(!box_focused(&chat, cx), "and nothing behind took the keyboard");
+
+        bring_forward(cx);
+        assert!(box_focused(&chat, cx), "positive control: the deck brought forward the usual way gives the box the caret");
+    }
+
+    #[test]
+    fn a_click_on_a_board_over_the_chat_leaves_the_message_box_alone() {
+        let mut app = TestAppContext::single();
+        let (_runtime, state, host, cx) = front_window(&mut app, vec![chat_entry("ab-h1", 4101)]);
+        open(&state, "ab-h1", cx);
+        let chat = chat_of(&host, "ab-h1", cx);
+        open_overlay(&host, "ab-h1", PaneOverlay::Swarm, cx);
+        cx.update(|window, cx| window.blur(cx));
+        bring_forward(cx);
+        assert!(board_focused(&host, "ab-h1", cx), "control: the board has the keyboard");
+
+        let page = cx.debug_bounds("sd-pane-overlay-ab-h1").expect("the board is drawn over the chat");
+        cx.simulate_click(page.center(), Modifiers::default());
+        frame(cx);
+        let board = board_of(&host, "ab-h1", cx);
+        assert!(cx.update(|window, cx| board.read(cx).focus_handle().contains_focused(window, cx)), "the board keeps the keyboard");
+        assert!(!box_focused(&chat, cx), "a click on the board is not a click on the conversation under it");
+
+        close_overlay(&host, "ab-h1", cx);
+        let rows = cx.debug_bounds("chat-rows").expect("the conversation is drawn");
+        cx.simulate_click(rows.center(), Modifiers::default());
+        frame(cx);
+        assert!(box_focused(&chat, cx), "positive control: a click on the conversation itself gives the box the caret");
     }
 }
