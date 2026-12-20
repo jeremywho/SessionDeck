@@ -3,7 +3,7 @@ use std::collections::{HashMap, HashSet};
 use gpui_kit::component::Sizable;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::prelude::*;
-use gpui_kit::{AnyElement, Entity, FontWeight, SharedString, Subscription, Window, div, px};
+use gpui_kit::{AnyElement, App, Entity, Focusable as _, FontWeight, SharedString, Subscription, Window, div, px};
 use sd_chat_core::display::{AlwaysOffer, Interaction, ToolView};
 use sd_chat_core::model::{ChatModel, Decision, Guardian, ItemBody, ReqIdx, ToolIdx};
 use sd_chat_core::wire::{Wire, claude_modes};
@@ -160,6 +160,18 @@ impl ChatView {
             self.asks.others.insert((tool_id.clone(), qi), input);
             self.asks.subs.push(sub);
         }
+    }
+
+    /// Only a card still waiting for its answer counts: a spent card's box is no longer drawn.
+    pub(super) fn question_box_focused(&self, window: &Window, cx: &App) -> bool {
+        self.asks.others.iter().any(|((tool_id, _), input)| {
+            let waiting = self
+                .model
+                .tool_index(tool_id)
+                .and_then(|idx| self.model.request_of(idx))
+                .is_some_and(|r| r.open && !self.asks.sent.contains(&r.id));
+            waiting && input.read(cx).focus_handle(cx).is_focused(window)
+        })
     }
 
     fn send_answers(&mut self, tool_id: &str, cx: &mut Context<Self>) {

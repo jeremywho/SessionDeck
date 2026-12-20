@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 use std::path::Path;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
@@ -10,8 +11,9 @@ use gpui_kit::component::resizable::{ResizableState, h_resizable, resizable_pane
 use gpui_kit::component::{Selectable as _, Sizable as _, TitleBar};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyWindowHandle, App, AssetSource, Bounds, Context, Entity, FontWeight, KeyContext, Modifiers, MouseButton, SharedString,
-    Subscription, Task, TitlebarOptions, WeakEntity, Window, WindowBounds, WindowOptions, div, px, size,
+    AnyWindowHandle, App, AssetSource, Bounds, Context, DispatchPhase, Entity, FontWeight, KeyContext, Modifiers, MouseButton,
+    MouseMoveEvent, Pixels, Point, ScrollEvent, SharedString, Subscription, Task, TitlebarOptions, WeakEntity, Window,
+    WindowBounds, WindowOptions, canvas, div, px, size,
 };
 use sd_protocol::{Settings, SettingsPatch};
 
@@ -208,6 +210,134 @@ pub fn intercept_pastes(pastes: WeakEntity<PaneHost>, main_window: AnyWindowHand
     })
 }
 
+/// Long enough that a pointer sweeping across the deck on its way to the other monitor does not take the foreground.
+pub const HOVER_ACTIVATE_DELAY: Duration = Duration::from_millis(150);
+
+/// Alt is held through Alt+Tab and the Windows key through the shell's shortcuts: the window is being chosen by keyboard.
+pub fn should_hover_activate(window_active: bool, pressed_button: Option<MouseButton>, modifiers: &Modifiers) -> bool {
+    !window_active && pressed_button.is_none() && !modifiers.alt && !modifiers.platform
+}
+
+pub fn should_scroll_activate(window_active: bool, modifiers: &Modifiers) -> bool {
+    !window_active && !modifiers.alt && !modifiers.platform
+}
+
+/// Brings the deck to the foreground for the pointer; `true` when it did.
+pub type PointerActivator = Rc<dyn Fn(&mut Window, &mut App) -> bool>;
+
+/// On Windows the platform checks the pointer is over the deck itself, not over a window covering it.
+pub fn activate_for_pointer(window: &mut Window, _cx: &mut App) -> bool {
+    #[cfg(windows)]
+    {
+        let _ = window;
+        platform::activate_main_window_on_hover(WINDOW_TITLE)
+    }
+    #[cfg(not(windows))]
+    {
+        if !window.is_window_hovered() {
+            return false;
+        }
+        window.activate_window();
+        true
+    }
+}
+
+/// Focus follows the pointer: Windows scrolls a window under the pointer without bringing it forward, so a deck being
+/// read and scrolled on one monitor showed no caret while dictation's Ctrl+V went to the window in front on the other.
+/// The deck comes forward on a wheel at once, or once the pointer has rested on it, and the front pane takes the caret.
+pub struct PointerFocus {
+    panes: WeakEntity<PaneHost>,
+    activate: PointerActivator,
+    pending: Option<Task<()>>,
+    last_move: Option<Point<Pixels>>,
+    /// Where the pointer sat when the deck lost the foreground. Windows repeats a move there as windows rearrange
+    /// under a still pointer, which is not the person coming back.
+    left_at: Option<Point<Pixels>>,
+    _activation: Subscription,
+}
+
+impl PointerFocus {
+    pub fn new(panes: WeakEntity<PaneHost>, activate: PointerActivator, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let activation = cx.observe_window_activation(window, |this, window, cx| this.activation_changed(window, cx));
+        Self { panes, activate, pending: None, last_move: None, left_at: None, _activation: activation }
+    }
+
+    /// Capture phase, so it sees every move and wheel before anything that stops one (Ctrl+wheel zooms in capture),
+    /// as long as it is painted first. It never stops one itself: what is under the pointer still hovers and scrolls.
+    pub fn layer(this: &Entity<Self>) -> impl IntoElement {
+        let (moves, wheels) = (this.downgrade(), this.downgrade());
+        canvas(
+            |_, _, _| (),
+            move |_, _, window, _| {
+                window.on_mouse_event(move |e: &MouseMoveEvent, phase, window, cx| {
+                    if phase == DispatchPhase::Capture {
+                        moves.update(cx, |this, cx| this.pointer_moved(e, window, cx)).ok();
+                    }
+                });
+                window.on_mouse_event(move |e: &ScrollEvent, phase, window, cx| {
+                    if phase == DispatchPhase::Capture {
+                        wheels.update(cx, |this, cx| this.wheel_turned(e, window, cx)).ok();
+                    }
+                });
+            },
+        )
+        .absolute()
+        .inset_0()
+    }
+
+    fn activation_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.pending = None;
+        if window.is_window_active() {
+            self.left_at = None;
+            self.focus_front_pane(window, cx);
+        } else {
+            self.left_at = self.last_move;
+        }
+    }
+
+    fn focus_front_pane(&self, window: &mut Window, cx: &mut App) -> bool {
+        self.panes.update(cx, |host, cx| host.ensure_active_pane_focused(window, cx)).unwrap_or(false)
+    }
+
+    /// The dwell runs from the first move and is not pushed back by later ones, or a pointer that keeps moving over
+    /// the deck would never bring it forward.
+    fn pointer_moved(&mut self, event: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.last_move = Some(event.position);
+        if !should_hover_activate(window.is_window_active(), event.pressed_button, &event.modifiers) {
+            self.pending = None;
+            return;
+        }
+        if self.pending.is_some() || self.left_at == Some(event.position) {
+            return;
+        }
+        self.left_at = None;
+        let dwell = cx.background_executor().timer(HOVER_ACTIVATE_DELAY);
+        self.pending = Some(cx.spawn_in(window, async move |this, cx| {
+            dwell.await;
+            this.update_in(cx, |this, window, cx| this.activate_now(window, cx)).ok();
+        }));
+    }
+
+    /// Activated from a task, off the input callback: taking the foreground sends the window messages of its own.
+    fn wheel_turned(&mut self, event: &ScrollEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let active = window.is_window_active();
+        if should_scroll_activate(active, &event.modifiers) {
+            self.pending = Some(cx.spawn_in(window, async move |this, cx| {
+                this.update_in(cx, |this, window, cx| this.activate_now(window, cx)).ok();
+            }));
+        } else if active && window.focused(cx).is_none() {
+            self.focus_front_pane(window, cx);
+        }
+    }
+
+    fn activate_now(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.pending = None;
+        if !window.is_window_active() && (self.activate)(window, cx) {
+            self.focus_front_pane(window, cx);
+        }
+    }
+}
+
 /// The native title names the window for Alt+Tab, the taskbar and every `FindWindowW` in `platform`.
 pub fn titlebar_options() -> TitlebarOptions {
     TitlebarOptions { title: Some(WINDOW_TITLE.into()), ..TitleBar::title_bar_options() }
@@ -328,6 +458,7 @@ pub struct SessionDeckApp {
     sidebar: Entity<SidebarView>,
     deck: Entity<DeckView>,
     pane_host: Option<Entity<PaneHost>>,
+    pointer: Option<Entity<PointerFocus>>,
     reported_active: Option<String>,
     settings_view: Entity<SettingsView>,
     modals: Entity<ModalsView>,
@@ -388,6 +519,10 @@ impl SessionDeckApp {
             subscriptions.push(intercept_pastes(host.downgrade(), main_window, cx));
             host
         });
+        let pointer = pane_host.as_ref().map(|host| {
+            let panes = host.downgrade();
+            cx.new(|cx| PointerFocus::new(panes, Rc::new(activate_for_pointer), window, cx))
+        });
         let settings_view = cx.new(|cx| SettingsView::new(state.clone(), sink.clone(), window, cx));
         let modals = cx.new(|cx| ModalsView::new(state.clone(), sink.clone(), window, cx));
 
@@ -408,6 +543,7 @@ impl SessionDeckApp {
             sidebar,
             deck,
             pane_host,
+            pointer,
             reported_active: None,
             settings_view,
             modals,
@@ -667,6 +803,7 @@ impl Render for SessionDeckApp {
             .bg(p.window_bg)
             .text_color(p.fg)
             .font_family(theme::ui_font())
+            .children(self.pointer.as_ref().map(PointerFocus::layer))
             .child(title_bar(title_status(self.state.read(cx)), self.state.read(cx).settings.always_on_top, &self.sink, &p))
             .child(div().flex_1().min_h_0().child(body))
             .when_some(overlay, |root, card| {
@@ -730,6 +867,24 @@ mod tests {
         assert!(has_input_context(&[ctx("Root"), ctx("ChatView"), ctx("Input")]));
         assert!(has_input_context(&[ctx("Input multiline")]), "a textarea is an input too");
         assert!(has_input_context(&[ctx("Input"), ctx("PopupMenu")]), "wherever on the path it sits");
+    }
+
+    #[test]
+    fn only_a_deck_behind_with_no_button_alt_or_windows_key_down_is_brought_forward_by_the_pointer() {
+        let none = Modifiers::default();
+        assert!(should_hover_activate(false, None, &none));
+        assert!(!should_hover_activate(true, None, &none), "a deck already in front");
+        assert!(!should_hover_activate(false, Some(MouseButton::Left), &none), "a drag from another window");
+        assert!(!should_hover_activate(false, Some(MouseButton::Right), &none));
+        assert!(!should_hover_activate(false, None, &mods(false, false, true)), "Alt+Tab is choosing a window");
+        assert!(!should_hover_activate(false, None, &Modifiers { platform: true, ..none }), "so is the Windows key");
+        assert!(should_hover_activate(false, None, &mods(true, true, false)), "Ctrl and Shift do not choose windows");
+
+        assert!(should_scroll_activate(false, &none));
+        assert!(should_scroll_activate(false, &mods(true, false, false)), "a Ctrl+wheel zoom brings it forward too");
+        assert!(!should_scroll_activate(true, &none));
+        assert!(!should_scroll_activate(false, &mods(false, false, true)));
+        assert!(!should_scroll_activate(false, &Modifiers { platform: true, ..none }));
     }
 
     #[test]

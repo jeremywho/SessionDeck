@@ -485,6 +485,62 @@ pub fn show_and_focus_main_window(title: &str) {
     let _ = title;
 }
 
+/// Shell surfaces that hold the foreground while they are open: the pointer crossing the deck must not close them.
+pub(crate) fn is_protected_foreground_class(class: &str) -> bool {
+    matches!(
+        class,
+        "#32768" | "MultitaskingViewFrame" | "TaskSwitcherWnd" | "Windows.UI.Core.CoreWindow" | "XamlExplorerHostIslandWindow"
+    )
+}
+
+/// Brings the deck forward because the pointer is over it. Never shows a hidden or minimized deck, never takes the
+/// foreground mid-drag or from a shell popup, and never when another window covers the pointer.
+pub fn activate_main_window_on_hover(title: &str) -> bool {
+    #[cfg(windows)]
+    {
+        use windows::Win32::Foundation::POINT;
+        use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_MBUTTON, VK_RBUTTON};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GA_ROOT, GetAncestor, GetClassNameW, GetCursorPos, GetForegroundWindow, IsIconic, IsWindowVisible, WindowFromPoint,
+        };
+        let Some(hwnd) = win::find_main_hwnd(title) else { return false };
+        unsafe {
+            if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+                return false;
+            }
+            let fg = GetForegroundWindow();
+            if fg == hwnd {
+                return false;
+            }
+            if [VK_LBUTTON, VK_RBUTTON, VK_MBUTTON].into_iter().any(|vk| GetAsyncKeyState(i32::from(vk.0)) < 0) {
+                return false;
+            }
+            if !fg.0.is_null() {
+                let mut class = [0u16; 64];
+                let len = GetClassNameW(fg, &mut class);
+                if len > 0 && is_protected_foreground_class(&String::from_utf16_lossy(&class[..len as usize])) {
+                    return false;
+                }
+            }
+            let mut pt = POINT::default();
+            if GetCursorPos(&mut pt).is_err() {
+                return false;
+            }
+            let hit = WindowFromPoint(pt);
+            if hit.0.is_null() || GetAncestor(hit, GA_ROOT) != hwnd {
+                return false;
+            }
+        }
+        win::activate(hwnd);
+        true
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = title;
+        false
+    }
+}
+
 pub fn is_main_window_visible(title: &str) -> bool {
     #[cfg(windows)]
     {
@@ -742,6 +798,18 @@ mod tests {
         assert!(!placement_maximized(false, false, true), "a restored window shown normally is not maximized");
         assert!(placement_maximized(false, true, true), "minimized from maximized");
         assert!(!placement_maximized(false, true, false), "minimized from a normal window");
+    }
+
+    #[test]
+    fn hover_never_takes_the_foreground_from_a_shell_popup_but_does_from_an_app() {
+        for shell in ["#32768", "MultitaskingViewFrame", "TaskSwitcherWnd", "Windows.UI.Core.CoreWindow", "XamlExplorerHostIslandWindow"] {
+            assert!(is_protected_foreground_class(shell), "{shell} is a shell surface");
+        }
+        for app in ["MozillaWindowClass", "CASCADIA_HOSTING_WINDOW_CLASS", GPUI_WINDOW_CLASS, "Chrome_WidgetWin_1", ""] {
+            assert!(!is_protected_foreground_class(app), "{app:?} is an app window");
+        }
+        assert!(!is_protected_foreground_class("#32769"), "the desktop is not a popup menu");
+        assert!(!is_protected_foreground_class("windows.ui.core.corewindow"), "class names are matched exactly");
     }
 
     #[test]

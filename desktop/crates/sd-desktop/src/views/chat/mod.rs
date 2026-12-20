@@ -324,6 +324,13 @@ impl ChatView {
         self.composer.input.read(cx).focus_handle(cx).is_focused(window)
     }
 
+    /// The caret is already in one of this pane's text boxes: the message box, the find box, or an open question card.
+    pub fn has_text_input_focused(&self, window: &Window, cx: &App) -> bool {
+        self.composer_focused(window, cx)
+            || (self.find.open && self.find.input.read(cx).focus_handle(cx).is_focused(window))
+            || self.question_box_focused(window, cx)
+    }
+
     pub fn paste_from_outside(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         crate::panic_log::trace_paste(&format!("chat paste_from_outside can_type={} find_open={}", self.can_type(), self.find.open));
         if self.find.open || !self.can_type() {
@@ -1088,5 +1095,41 @@ mod tests {
         let (chat, cx) = chat_window(&mut app);
         cx.update(|window, cx| chat.update(cx, |chat, cx| chat.jump_to_latest(window, cx)));
         assert!(composer_focused(&chat, cx));
+    }
+
+    #[test]
+    fn a_question_card_waiting_for_its_answer_holds_the_caret_and_a_spent_one_does_not() {
+        let mut app = TestAppContext::single();
+        let (chat, cx) = chat_window(&mut app);
+        chat.update(cx, |chat, cx| {
+            chat.model.ingest_durable_line(&serde_json::json!({
+                "type": "control_request",
+                "request_id": "q-r1",
+                "request": {
+                    "subtype": "can_use_tool",
+                    "tool_name": "AskUserQuestion",
+                    "tool_use_id": "q-t1",
+                    "input": { "questions": [{ "question": "Which one?", "options": [{ "label": "This one" }] }] }
+                }
+            }));
+            chat.after_model_change(cx);
+        });
+        frame(cx);
+        let other = chat.read_with(cx, |chat, _| chat.asks.others.get(&("q-t1".to_string(), 0)).cloned()).expect("the card has a box to type in");
+        let typing = |cx: &mut gpui_test::VisualTestContext| cx.update(|window, cx| chat.read(cx).has_text_input_focused(window, cx));
+
+        cx.update(|window, cx| window.blur(cx));
+        assert!(!typing(cx), "control: nothing has the caret");
+        cx.update(|window, cx| other.update(cx, |b, cx| b.focus(window, cx)));
+        assert!(typing(cx), "the card's box has it");
+        assert!(!composer_focused(&chat, cx));
+
+        chat.update(cx, |chat, _| {
+            chat.asks.sent.insert("q-r1".into());
+        });
+        assert!(!typing(cx), "an answered card's box no longer counts");
+
+        cx.update(|window, cx| chat.update(cx, |chat, cx| chat.focus_composer(window, cx)));
+        assert!(typing(cx), "the message box does");
     }
 }
