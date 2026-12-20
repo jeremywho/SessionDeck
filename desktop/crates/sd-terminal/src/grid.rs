@@ -15,13 +15,16 @@ use gpui_kit::Hsla;
 pub use alacritty_terminal::index::Side;
 pub use alacritty_terminal::selection::SelectionType;
 
-use crate::links::{self, Osc8};
+use crate::links::{self, StitchedCell};
 use crate::palette::{TerminalPalette, TerminalScheme, hsla_rgb, resolve_cell, split};
 
 pub const SCROLLBACK_LINES: usize = 20_000;
 
 /// xterm.js's default `wordSeparator`, which decides what a double-click selects.
 pub const WORD_SEPARATORS: &str = " ()[]{}',\"`";
+
+/// How far a URL is followed across wrapped rows in each direction, as addon-web-links bounds its window.
+const WRAP_SCAN_CHARS: usize = 2048;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CursorShape {
@@ -127,6 +130,8 @@ pub struct RenderCursor {
     pub row: usize,
     pub shape: CursorShape,
     pub wide: bool,
+    /// The program asked for a blinking cursor (DECSCUSR 1, 3, 5 or `CSI ? 12 h`).
+    pub blinking: bool,
 }
 
 /// One visible row's part of the selection, `start_col..end_col`.
@@ -145,6 +150,13 @@ pub struct LinkSpan {
     pub end_col: usize,
 }
 
+/// A link under the pointer: the whole URI, and its cells on every visible row (a URL that wraps covers several).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LinkHit {
+    pub uri: String,
+    pub spans: Vec<LinkSpan>,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct RenderSnapshot {
     pub cols: usize,
@@ -156,7 +168,7 @@ pub struct RenderSnapshot {
     pub lines: Vec<RenderLine>,
     pub cursor: Option<RenderCursor>,
     pub selection: Vec<SelectionSpan>,
-    pub hovered_link: Option<LinkSpan>,
+    pub hovered_links: Vec<LinkSpan>,
     pub display_offset: usize,
     pub history_size: usize,
 }
@@ -480,6 +492,16 @@ impl TerminalEmulator {
         self.term.scroll_display(Scroll::Bottom);
     }
 
+    /// Shows the view `offset` lines back into history, clamped to `0..=history_size`.
+    pub fn set_display_offset(&mut self, offset: usize) {
+        let target = i64::try_from(offset.min(self.history_size())).unwrap_or(i64::MAX);
+        let now = i64::try_from(self.display_offset()).unwrap_or(i64::MAX);
+        let delta = i32::try_from(target - now).unwrap_or(0);
+        if delta != 0 {
+            self.term.scroll_display(Scroll::Delta(delta));
+        }
+    }
+
     pub fn display_offset(&self) -> usize {
         self.term.grid().display_offset()
     }
@@ -585,8 +607,17 @@ impl TerminalEmulator {
             .collect()
     }
 
-    /// The link under a visible cell as `(start_col, end_col, uri)`, `end_col` exclusive.
+    /// The link under a visible cell as `(start_col, end_col, uri)`, `end_col` exclusive: `uri` is the whole link
+    /// and the columns are its part on this row.
     pub fn link_at(&self, col: usize, row: usize) -> Option<(usize, usize, String)> {
+        let hit = self.link_hit_at(col, row)?;
+        let span = hit.spans.iter().find(|s| s.row == row)?;
+        Some((span.start_col, span.end_col, hit.uri))
+    }
+
+    /// The link under a visible cell. An OSC 8 hyperlink on the cell wins; otherwise a URL is looked for in the
+    /// cell's logical line, the rows that soft-wrap into each other, so a URL wrapped across rows is found whole.
+    pub fn link_hit_at(&self, col: usize, row: usize) -> Option<LinkHit> {
         let cells = self.row_cells(row)?;
         if col >= self.dims.cols {
             return None;
@@ -599,19 +630,90 @@ impl TerminalEmulator {
                 .as_ref()
                 .map(|link| (start, end, link.uri().to_string()))
         });
-        let text = self.line_text(row);
-        links::link_at_cell(
-            &text,
-            col,
-            osc8.as_ref().map(|(start, end, uri)| Osc8 {
+        if let Some((start, end, uri)) = osc8.filter(|(_, _, uri)| !uri.is_empty()) {
+            return Some(LinkHit {
                 uri,
-                start: *start,
-                end: *end,
-            }),
-        )
+                spans: vec![LinkSpan {
+                    row,
+                    start_col: start,
+                    end_col: end,
+                }],
+            });
+        }
+        self.url_hit_at(col, row)
+    }
+
+    fn wraps(&self, line: Line) -> bool {
+        let cols = self.term.grid().columns();
+        cols > 0 && self.term.grid()[line][Column(cols - 1)].flags.contains(Flags::WRAPLINE)
+    }
+
+    /// The first and last grid lines of the logical line holding `line`, history included, bounded each way.
+    fn logical_line(&self, line: i32) -> (i32, i32) {
+        let top = -i32::try_from(self.history_size()).unwrap_or(i32::MAX);
+        let bottom = self.dims.rows as i32 - 1;
+        let reach = i32::try_from((WRAP_SCAN_CHARS / self.dims.cols.max(1)).max(1)).unwrap_or(1);
+        let mut first = line;
+        while first > top && line - first < reach && self.wraps(Line(first - 1)) {
+            first -= 1;
+        }
+        let mut last = line;
+        while last < bottom && last - line < reach && self.wraps(Line(last)) {
+            last += 1;
+        }
+        (first, last)
+    }
+
+    fn url_hit_at(&self, col: usize, row: usize) -> Option<LinkHit> {
+        let display_offset = self.display_offset() as i32;
+        let line = row as i32 - display_offset;
+        let (first, last) = self.logical_line(line);
+        let cols = self.term.grid().columns();
+        let mut text = String::new();
+        let mut cells = Vec::new();
+        for l in first..=last {
+            let grid_row = &self.term.grid()[Line(l)];
+            for c in 0..cols {
+                let cell = &grid_row[Column(c)];
+                if cell
+                    .flags
+                    .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
+                {
+                    continue;
+                }
+                text.push(if cell.c == '\0' { ' ' } else { cell.c });
+                cells.push(StitchedCell {
+                    row: l,
+                    col: c,
+                    width: if cell.flags.contains(Flags::WIDE_CHAR) { 2 } else { 1 },
+                });
+            }
+        }
+        let found = links::stitched_url_at(&text, &cells, line, col)?;
+        let spans = found
+            .segments
+            .into_iter()
+            .filter_map(|(l, start_col, end_col)| {
+                let row = l + display_offset;
+                (0..self.dims.rows as i32).contains(&row).then_some(LinkSpan {
+                    row: row as usize,
+                    start_col,
+                    end_col,
+                })
+            })
+            .collect();
+        Some(LinkHit {
+            uri: found.url,
+            spans,
+        })
     }
 
     pub fn render_snapshot(&self, hovered_link: Option<LinkSpan>) -> RenderSnapshot {
+        self.render_snapshot_with_links(hovered_link.as_slice())
+    }
+
+    /// A snapshot that underlines every visible piece of the hovered link.
+    pub fn render_snapshot_with_links(&self, hovered_links: &[LinkSpan]) -> RenderSnapshot {
         let palette = self.palette.with_overrides(self.term.colors());
         let content = self.term.renderable_content();
         let display_offset = content.display_offset;
@@ -651,6 +753,7 @@ impl TerminalEmulator {
                         row: row as usize,
                         shape,
                         wide,
+                        blinking: self.term.cursor_style().blinking,
                     })
                 }
                 _ => None,
@@ -700,7 +803,11 @@ impl TerminalEmulator {
             lines,
             cursor,
             selection,
-            hovered_link: hovered_link.filter(|l| l.row < rows),
+            hovered_links: hovered_links
+                .iter()
+                .copied()
+                .filter(|l| l.row < rows)
+                .collect(),
             display_offset,
             history_size: self.term.grid().history_size(),
         }
@@ -1118,6 +1225,173 @@ mod tests {
             t.link_at(10, 0),
             Some((8, 29, "https://web.example/y".to_string()))
         );
+    }
+
+    fn span(row: usize, start_col: usize, end_col: usize) -> LinkSpan {
+        LinkSpan {
+            row,
+            start_col,
+            end_col,
+        }
+    }
+
+    #[test]
+    fn a_url_wrapped_onto_a_second_row_is_one_link_from_either_row() {
+        let mut t = TerminalEmulator::new(20, 5);
+        t.feed_bytes(b"see https://example.com/abc/def next");
+        let want = LinkHit {
+            uri: "https://example.com/abc/def".into(),
+            spans: vec![span(0, 4, 20), span(1, 0, 11)],
+        };
+        assert_eq!(t.link_hit_at(5, 0), Some(want.clone()));
+        assert_eq!(t.link_hit_at(19, 0), Some(want.clone()));
+        assert_eq!(t.link_hit_at(2, 1), Some(want.clone()));
+        assert_eq!(t.link_hit_at(1, 0), None);
+        assert_eq!(t.link_hit_at(13, 1), None);
+        assert_eq!(
+            t.link_at(3, 1),
+            Some((0, 11, "https://example.com/abc/def".to_string())),
+            "link_at gives the whole URI with this row's part of it"
+        );
+    }
+
+    #[test]
+    fn a_url_wrapped_across_three_rows_is_one_link_from_each_row() {
+        let mut t = TerminalEmulator::new(10, 5);
+        t.feed_bytes(b"https://a.io/0123456789abcdef");
+        let want = LinkHit {
+            uri: "https://a.io/0123456789abcdef".into(),
+            spans: vec![span(0, 0, 10), span(1, 0, 10), span(2, 0, 9)],
+        };
+        for (col, row) in [(0, 0), (9, 0), (4, 1), (8, 2)] {
+            assert_eq!(t.link_hit_at(col, row), Some(want.clone()), "({col}, {row})");
+        }
+        assert_eq!(t.link_hit_at(9, 2), None);
+    }
+
+    #[test]
+    fn a_hard_line_break_ends_the_url_even_when_the_row_is_full() {
+        let mut t = TerminalEmulator::new(20, 5);
+        t.feed_bytes(b"https://x.io/aaaaaaa\r\n/more\r\nhttps://y.io\r\nz");
+        assert_eq!(t.line_text(0), "https://x.io/aaaaaaa", "the URL fills the row exactly");
+        assert_eq!(
+            t.link_hit_at(3, 0),
+            Some(LinkHit {
+                uri: "https://x.io/aaaaaaa".into(),
+                spans: vec![span(0, 0, 20)],
+            })
+        );
+        assert_eq!(t.link_hit_at(1, 1), None);
+        assert_eq!(t.link_hit_at(0, 3), None);
+        assert_eq!(
+            t.link_hit_at(0, 2).map(|h| h.uri),
+            Some("https://y.io".to_string())
+        );
+    }
+
+    #[test]
+    fn wide_characters_before_and_inside_a_wrapped_url_keep_their_columns() {
+        let mut t = TerminalEmulator::new(12, 4);
+        t.feed_bytes("日本 https://w.io/xyz".as_bytes());
+        let want = LinkHit {
+            uri: "https://w.io/xyz".into(),
+            spans: vec![span(0, 5, 12), span(1, 0, 9)],
+        };
+        assert_eq!(t.link_hit_at(6, 0), Some(want.clone()));
+        assert_eq!(t.link_hit_at(8, 1), Some(want));
+        assert_eq!(t.link_hit_at(1, 0), None);
+
+        let mut t = TerminalEmulator::new(15, 4);
+        t.feed_bytes("https://x.io/a日c".as_bytes());
+        assert_eq!(
+            t.link_hit_at(2, 0),
+            Some(LinkHit {
+                uri: "https://x.io/a日c".into(),
+                spans: vec![span(0, 0, 14), span(1, 0, 3)],
+            }),
+            "a wide character pushed to the next row leaves a spacer that is not part of the text"
+        );
+    }
+
+    #[test]
+    fn a_wrapped_url_half_in_history_is_found_whole() {
+        let mut t = TerminalEmulator::new(20, 3);
+        t.feed_bytes(b"https://example.com/abc/def\r\none\r\ntwo");
+        assert_eq!(t.line_text(0).trim_end(), "abc/def", "the URL's first row went into history");
+        assert_eq!(
+            t.link_hit_at(2, 0),
+            Some(LinkHit {
+                uri: "https://example.com/abc/def".into(),
+                spans: vec![span(0, 0, 7)],
+            }),
+            "only the visible part is underlined, but the URI is whole"
+        );
+        t.scroll_lines(-1);
+        assert_eq!(
+            t.link_hit_at(2, 0),
+            Some(LinkHit {
+                uri: "https://example.com/abc/def".into(),
+                spans: vec![span(0, 0, 20), span(1, 0, 7)],
+            })
+        );
+    }
+
+    #[test]
+    fn an_osc8_link_wins_over_a_url_in_its_text_even_when_wrapped() {
+        let mut t = TerminalEmulator::new(20, 4);
+        t.feed_bytes(b"\x1b]8;;https://osc.example/t\x07https://shown.example/wrap\x1b]8;;\x07");
+        assert_eq!(
+            t.link_hit_at(3, 0),
+            Some(LinkHit {
+                uri: "https://osc.example/t".into(),
+                spans: vec![span(0, 0, 20)],
+            })
+        );
+        assert_eq!(
+            t.link_hit_at(2, 1).map(|h| h.uri),
+            Some("https://osc.example/t".to_string())
+        );
+    }
+
+    #[test]
+    fn hovered_link_spans_reach_the_snapshot_on_visible_rows_only() {
+        let t = TerminalEmulator::new(20, 3);
+        let snap = t.render_snapshot_with_links(&[span(0, 4, 20), span(1, 0, 3), span(7, 0, 3)]);
+        assert_eq!(snap.hovered_links, vec![span(0, 4, 20), span(1, 0, 3)]);
+        assert_eq!(t.render_snapshot(Some(span(2, 1, 2))).hovered_links, vec![span(2, 1, 2)]);
+        assert!(t.render_snapshot(None).hovered_links.is_empty());
+    }
+
+    #[test]
+    fn the_view_can_be_put_at_an_exact_place_in_history() {
+        let mut t = TerminalEmulator::new(10, 5);
+        t.feed_bytes(&(0..50).map(|i| format!("{i}\r\n")).collect::<String>().into_bytes());
+        let history = t.history_size();
+        t.set_display_offset(7);
+        assert_eq!(t.display_offset(), 7);
+        t.set_display_offset(3);
+        assert_eq!(t.display_offset(), 3);
+        t.set_display_offset(usize::MAX);
+        assert_eq!(t.display_offset(), history);
+        t.set_display_offset(0);
+        assert_eq!(t.display_offset(), 0);
+    }
+
+    #[test]
+    fn the_cursor_blinks_only_when_the_program_asks() {
+        let mut t = TerminalEmulator::new(20, 5);
+        let blinking = |t: &TerminalEmulator| t.render_snapshot(None).cursor.map(|c| c.blinking);
+        assert_eq!(blinking(&t), Some(false), "the default bar is steady, as deck.html sets it");
+        t.feed_bytes(b"\x1b[5 q");
+        assert_eq!(blinking(&t), Some(true));
+        t.feed_bytes(b"\x1b[6 q");
+        assert_eq!(blinking(&t), Some(false));
+        t.feed_bytes(b"\x1b[1 q");
+        assert_eq!(blinking(&t), Some(true));
+        t.feed_bytes(b"\x1b[0 q");
+        assert_eq!(blinking(&t), Some(false), "DECSCUSR 0 goes back to the steady default");
+        t.feed_bytes(b"\x1b[?12h");
+        assert_eq!(blinking(&t), Some(true));
     }
 
     #[test]

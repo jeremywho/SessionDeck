@@ -1,6 +1,6 @@
 use std::ops::Range;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use gpui_kit::{
     App, BorderStyle, Bounds, Context, Corners, CursorStyle, DispatchPhase, Edges, Element,
@@ -14,9 +14,10 @@ use gpui_kit::{
 };
 
 use crate::grid::{
-    CursorShape, LinkSpan, MouseButtonKind, MouseMods, MouseReportKind, RenderSnapshot,
+    CursorShape, LinkHit, MouseButtonKind, MouseMods, MouseReportKind, RenderSnapshot,
     SelectionType, Side, TerminalEmulator, UnderlineKind, WheelAction, mouse_report, wheel_action,
 };
+use crate::scrollbar::{ALPHA_DRAG, ALPHA_HOVER, ALPHA_IDLE, Scrollbar};
 use crate::keys::{
     self, KeyInput, KeyModes, PASTE_FALLBACK, TerminalKeyAction, encode_key, encode_paste,
 };
@@ -29,7 +30,59 @@ const PAD_LEFT: f32 = 8.0;
 const PAD_TOP: f32 = 6.0;
 const SCROLLBAR_GUTTER: f32 = 14.0;
 const CURSOR_BAR_WIDTH: f32 = 2.0;
-const FALLBACK_FONTS: [&str; 3] = ["Cascadia Code", "Cascadia Mono", "Consolas"];
+/// deck.html's chain after the chosen family, ending in the font the app bundles and always loads.
+const FALLBACK_FONTS: [&str; 4] = ["Cascadia Code", "Cascadia Mono", "Consolas", "JetBrains Mono"];
+/// GPUI's name for the platform UI font, for a text system that lists none of the chain.
+const LAST_RESORT_FONT: &str = ".SystemUIFont";
+/// xterm.js's blink period.
+const BLINK_INTERVAL: Duration = Duration::from_millis(530);
+
+/// The families a terminal draws with, taken only from those the text system lists: GPUI panics laying out a
+/// family it cannot find, and the setting is whatever the person typed.
+#[derive(Clone, Debug, PartialEq)]
+struct TerminalFonts {
+    requested: String,
+    primary: SharedString,
+    fallbacks: Vec<String>,
+}
+
+impl TerminalFonts {
+    fn resolve(requested: &str, installed: &[String]) -> Self {
+        let mut picked: Vec<String> = Vec::new();
+        for want in std::iter::once(requested.trim()).chain(FALLBACK_FONTS) {
+            if let Some(name) = installed.iter().find(|n| n.eq_ignore_ascii_case(want))
+                && !want.is_empty()
+                && !picked.contains(name)
+            {
+                picked.push(name.clone());
+            }
+        }
+        let primary = if picked.is_empty() {
+            SharedString::from(LAST_RESORT_FONT)
+        } else {
+            SharedString::from(picked.remove(0))
+        };
+        Self {
+            requested: requested.to_string(),
+            primary,
+            fallbacks: picked,
+        }
+    }
+
+    fn font(&self, bold: bool, italic: bool) -> Font {
+        let mut f = font(self.primary.clone());
+        if !self.fallbacks.is_empty() {
+            f.fallbacks = Some(FontFallbacks::from_fonts(self.fallbacks.clone()));
+        }
+        if bold {
+            f.weight = FontWeight::BOLD;
+        }
+        if italic {
+            f.style = FontStyle::Italic;
+        }
+        f
+    }
+}
 
 pub enum PasteContent {
     Text(String),
@@ -86,20 +139,6 @@ impl TerminalLook {
     /// deck.html's `Math.round(size * 96 / 72)`.
     pub fn font_size_px(&self) -> f32 {
         (self.font_size_pt * 96.0 / 72.0).round()
-    }
-
-    fn font(&self, bold: bool, italic: bool) -> Font {
-        let mut f = font(SharedString::from(self.font_family.clone()));
-        f.fallbacks = Some(FontFallbacks::from_fonts(
-            FALLBACK_FONTS.iter().map(|s| s.to_string()).collect(),
-        ));
-        if bold {
-            f.weight = FontWeight::BOLD;
-        }
-        if italic {
-            f.style = FontStyle::Italic;
-        }
-        f
     }
 }
 
@@ -180,10 +219,23 @@ pub struct TerminalView {
     drag: Option<Drag>,
     reporting_mouse: Option<MouseButtonKind>,
     last_motion_cell: Option<(usize, usize)>,
-    hovered_link: Option<(LinkSpan, String)>,
+    hovered_link: Option<LinkHit>,
     wheel_remainder: f32,
     marked_text: Option<String>,
     sync_task: Option<Task<()>>,
+    fonts: Option<TerminalFonts>,
+    /// The overlay scrollbar as last laid out; `None` with no history.
+    scrollbar: Option<Scrollbar>,
+    /// While the thumb is held: where it is held, from its top.
+    thumb_grab: Option<f32>,
+    pointer_in: bool,
+    pointer_on_scrollbar: bool,
+    /// Runs only while a focused terminal's program asked for a blinking cursor.
+    blink_task: Option<Task<()>>,
+    blink_on: bool,
+    blink_cursor: Option<(usize, usize)>,
+    #[cfg(test)]
+    font_lookups: usize,
 }
 
 impl TerminalView {
@@ -206,7 +258,86 @@ impl TerminalView {
             wheel_remainder: 0.0,
             marked_text: None,
             sync_task: None,
+            fonts: None,
+            scrollbar: None,
+            thumb_grab: None,
+            pointer_in: false,
+            pointer_on_scrollbar: false,
+            blink_task: None,
+            blink_on: true,
+            blink_cursor: None,
+            #[cfg(test)]
+            font_lookups: 0,
         }
+    }
+
+    /// The families for the current look, asked of the text system only when the chosen family changes.
+    fn resolved_fonts(&mut self, window: &Window) -> TerminalFonts {
+        if let Some(fonts) = self
+            .fonts
+            .as_ref()
+            .filter(|f| f.requested == self.look.font_family)
+        {
+            return fonts.clone();
+        }
+        #[cfg(test)]
+        {
+            self.font_lookups += 1;
+        }
+        let installed = window.text_system().all_font_names();
+        let fonts = TerminalFonts::resolve(&self.look.font_family, &installed);
+        self.fonts = Some(fonts.clone());
+        fonts
+    }
+
+    /// Starts, keeps or stops the blink timer for this frame. Moving the cursor shows it at once.
+    fn sync_blink(
+        &mut self,
+        wanted: bool,
+        cursor_at: Option<(usize, usize)>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !wanted {
+            self.blink_task = None;
+            self.blink_on = true;
+            self.blink_cursor = cursor_at;
+            return;
+        }
+        if self.blink_task.is_none() || self.blink_cursor != cursor_at {
+            self.blink_cursor = cursor_at;
+            self.restart_blink(window, cx);
+        }
+    }
+
+    fn restart_blink(&mut self, window: &Window, cx: &mut Context<Self>) {
+        self.blink_on = true;
+        self.blink_task = Some(cx.spawn_in(window, async move |this, cx| {
+            loop {
+                cx.background_executor().timer(BLINK_INTERVAL).await;
+                let going = this.update_in(cx, |view, window, cx| {
+                    let shown = view.focus_handle.is_focused(window) && window.is_window_active();
+                    if !shown {
+                        view.blink_task = None;
+                        view.blink_on = true;
+                        cx.notify();
+                        return false;
+                    }
+                    view.blink_on = !view.blink_on;
+                    cx.notify();
+                    true
+                });
+                if !matches!(going, Ok(true)) {
+                    break;
+                }
+            }
+        }));
+    }
+
+    /// Typing shows a blinking cursor at once; the next frame starts its period over, as xterm.js does.
+    fn wake_cursor(&mut self) {
+        self.blink_on = true;
+        self.blink_cursor = None;
     }
 
     pub fn emulator(&self) -> &TerminalEmulator {
@@ -281,6 +412,7 @@ impl TerminalView {
             self.emulator.reset();
             self.exited = None;
             self.drag = None;
+            self.thumb_grab = None;
             self.hovered_link = None;
             self.emulator.take_title_change();
         }
@@ -330,6 +462,7 @@ impl TerminalView {
         if bytes.is_empty() || self.exited.is_some() {
             return;
         }
+        self.wake_cursor();
         self.emulator.scroll_to_bottom();
         (self.callbacks.on_input)(bytes);
     }
@@ -382,6 +515,7 @@ impl TerminalView {
             TerminalKeyAction::ScrollPages(pages) => {
                 let lines = (self.emulator.rows() as i32 - 1).max(1);
                 self.emulator.scroll_lines(pages * lines);
+                self.hovered_link = None;
             }
             TerminalKeyAction::Ignored => return,
         }
@@ -427,6 +561,10 @@ impl TerminalView {
             return;
         };
         window.focus(&self.focus_handle, cx);
+        if event.button == MouseButton::Left && self.press_scrollbar(event.position) {
+            cx.notify();
+            return;
+        }
         let (col, row, side) = geometry.cell_at(event.position);
 
         if event.button == MouseButton::Right {
@@ -459,7 +597,7 @@ impl TerminalView {
             return;
         }
 
-        let link = self.emulator.link_at(col, row).map(|(_, _, uri)| uri);
+        let link = self.emulator.link_hit_at(col, row).map(|hit| hit.uri);
         if event.modifiers.control
             && let Some(uri) = link
         {
@@ -516,15 +654,70 @@ impl TerminalView {
         cx.notify();
     }
 
-    fn mouse_move(&mut self, event: &MouseMoveEvent, hovered: bool, cx: &mut Context<Self>) {
+    /// How strongly the scrollbar shows, or `None` when it is hidden: it shows with history to scroll through
+    /// while the view is scrolled back, the pointer is over the pane, or the thumb is held.
+    fn scrollbar_alpha(&self) -> Option<f32> {
+        self.scrollbar?;
+        if self.thumb_grab.is_some() {
+            Some(ALPHA_DRAG)
+        } else if self.pointer_on_scrollbar {
+            Some(ALPHA_HOVER)
+        } else if self.pointer_in || self.emulator.display_offset() > 0 {
+            Some(ALPHA_IDLE)
+        } else {
+            None
+        }
+    }
+
+    /// A left press on the scrollbar: on the thumb it takes hold where it was hit; on the track it brings the
+    /// thumb's middle to the pointer and takes hold there, so the press can go on as a drag.
+    fn press_scrollbar(&mut self, position: Point<Pixels>) -> bool {
+        let Some(bar) = self.scrollbar.filter(|bar| bar.contains(position)) else {
+            return false;
+        };
+        let grab = bar.grab_at(position.y);
+        self.thumb_grab = Some(grab);
+        self.drag = None;
+        self.hovered_link = None;
+        self.emulator
+            .set_display_offset(bar.offset_for_pointer(position.y, grab));
+        true
+    }
+
+    /// Returns whether the move was the scrollbar's, which nothing else should see.
+    fn mouse_move(&mut self, event: &MouseMoveEvent, hovered: bool, cx: &mut Context<Self>) -> bool {
+        if let Some(grab) = self.thumb_grab {
+            if event.pressed_button == Some(MouseButton::Left) {
+                if let Some(bar) = self.scrollbar {
+                    let target = bar.offset_for_pointer(event.position.y, grab);
+                    if target != self.emulator.display_offset() {
+                        self.emulator.set_display_offset(target);
+                        cx.notify();
+                    }
+                }
+                return true;
+            }
+            // A release another element swallowed still ends the drag.
+            self.thumb_grab = None;
+            cx.notify();
+        }
+
+        let on_scrollbar =
+            hovered && self.scrollbar.is_some_and(|bar| bar.contains(event.position));
+        if (hovered, on_scrollbar) != (self.pointer_in, self.pointer_on_scrollbar) {
+            self.pointer_in = hovered;
+            self.pointer_on_scrollbar = on_scrollbar;
+            cx.notify();
+        }
+
         let Some(geometry) = self.geometry else {
-            return;
+            return false;
         };
         let (col, row, side) = geometry.cell_at(event.position);
 
         if let Some(kind) = self.reporting_mouse {
             if self.last_motion_cell.replace((col, row)) == Some((col, row)) {
-                return;
+                return false;
             }
             let mode = self.emulator.mode();
             if let Some(bytes) = mouse_report(
@@ -536,7 +729,7 @@ impl TerminalView {
             ) {
                 (self.callbacks.on_input)(bytes);
             }
-            return;
+            return false;
         }
 
         if event.pressed_button == Some(MouseButton::Left)
@@ -544,7 +737,7 @@ impl TerminalView {
         {
             if !drag.moved {
                 if (drag.col, drag.row, drag.side) == (col, row, side) {
-                    return;
+                    return false;
                 }
                 drag.moved = true;
                 drag.link = None;
@@ -554,7 +747,7 @@ impl TerminalView {
             }
             self.emulator.update_selection_side(col, row, side);
             cx.notify();
-            return;
+            return false;
         }
 
         if hovered && event.pressed_button.is_none() && self.reports_mouse(event.modifiers.shift) {
@@ -573,27 +766,23 @@ impl TerminalView {
             }
         }
 
-        let hover = if hovered {
-            self.emulator.link_at(col, row).map(|(start, end, uri)| {
-                (
-                    LinkSpan {
-                        row,
-                        start_col: start,
-                        end_col: end,
-                    },
-                    uri,
-                )
-            })
+        let hover = if hovered && !on_scrollbar {
+            self.emulator.link_hit_at(col, row)
         } else {
             None
         };
-        if hover.as_ref().map(|h| h.0) != self.hovered_link.as_ref().map(|h| h.0) {
+        if hover != self.hovered_link {
             self.hovered_link = hover;
             cx.notify();
         }
+        false
     }
 
     fn mouse_up(&mut self, event: &MouseUpEvent, cx: &mut Context<Self>) {
+        if event.button == MouseButton::Left && self.thumb_grab.take().is_some() {
+            cx.notify();
+            return;
+        }
         if let Some(kind) = self.reporting_mouse.take() {
             if let Some(geometry) = self.geometry {
                 let (col, row, _) = geometry.cell_at(event.position);
@@ -658,7 +847,10 @@ impl TerminalView {
             row,
             Self::mouse_mods(&event.modifiers),
         ) {
-            WheelAction::Scroll(n) => self.emulator.scroll_lines(n),
+            WheelAction::Scroll(n) => {
+                self.emulator.scroll_lines(n);
+                self.hovered_link = None;
+            }
             WheelAction::Write(bytes) => (self.callbacks.on_input)(bytes),
         }
         cx.notify();
@@ -815,6 +1007,11 @@ struct CursorPaint {
     glyph: Option<ShapedRun>,
 }
 
+struct ScrollbarPaint {
+    bar: Scrollbar,
+    alpha: f32,
+}
+
 struct CanvasPrepaint {
     hitbox: Hitbox,
     geometry: Geometry,
@@ -823,11 +1020,13 @@ struct CanvasPrepaint {
     cursor: Option<CursorPaint>,
     marked: Option<ShapedRun>,
     dark: bool,
+    scrollbar: Option<ScrollbarPaint>,
+    scrollbar_hitbox: Option<Hitbox>,
 }
 
-fn measure_cell(look: &TerminalLook, window: &mut Window) -> (Pixels, Pixels) {
+fn measure_cell(look: &TerminalLook, fonts: &TerminalFonts, window: &mut Window) -> (Pixels, Pixels) {
     let font_size = px(look.font_size_px());
-    let font = look.font(false, false);
+    let font = fonts.font(false, false);
     let run = TextRun {
         len: 1,
         font: font.clone(),
@@ -882,6 +1081,7 @@ impl GlyphStyle {
 fn shape_run(
     window: &mut Window,
     look: &TerminalLook,
+    fonts: &TerminalFonts,
     text: &str,
     style: GlyphStyle,
     cell_width: Pixels,
@@ -889,7 +1089,7 @@ fn shape_run(
     let color = style.color;
     let run = TextRun {
         len: text.len(),
-        font: look.font(style.bold, style.italic),
+        font: fonts.font(style.bold, style.italic),
         color,
         background_color: None,
         underline: style.underline.map(|(kind, color)| UnderlineStyle {
@@ -948,8 +1148,10 @@ impl Element for TerminalCanvas {
         window: &mut Window,
         cx: &mut App,
     ) -> Self::PrepaintState {
-        let look = self.view.read(cx).look.clone();
-        let (cell_width, line_height) = measure_cell(&look, window);
+        let (look, fonts) = self
+            .view
+            .update(cx, |view, _| (view.look.clone(), view.resolved_fonts(window)));
+        let (cell_width, line_height) = measure_cell(&look, &fonts, window);
         let (cols, rows) = fit_grid(
             f32::from(bounds.size.width),
             f32::from(bounds.size.height),
@@ -978,9 +1180,29 @@ impl Element for TerminalCanvas {
         let cursor_shown = view.focus_handle.is_focused(window) && window.is_window_active();
         let snapshot = view
             .emulator
-            .render_snapshot(view.hovered_link.as_ref().map(|h| h.0));
+            .render_snapshot_with_links(view.hovered_link.as_ref().map_or(&[][..], |h| h.spans.as_slice()));
         let marked_text = view.marked_text.clone();
         let dark = view.emulator.palette().is_dark();
+
+        let blink_wanted = cursor_shown && snapshot.cursor.is_some_and(|c| c.blinking);
+        let cursor_at = snapshot.cursor.map(|c| (c.col, c.row));
+        let bar = Scrollbar::layout(
+            bounds,
+            snapshot.rows,
+            snapshot.history_size,
+            snapshot.display_offset,
+        );
+        let (cursor_lit, scrollbar) = self.view.update(cx, |view, cx| {
+            view.sync_blink(blink_wanted, cursor_at, window, cx);
+            view.scrollbar = bar;
+            if bar.is_none() {
+                view.thumb_grab = None;
+            }
+            let paint = bar
+                .zip(view.scrollbar_alpha())
+                .map(|(bar, alpha)| ScrollbarPaint { bar, alpha });
+            (!blink_wanted || view.blink_on, paint)
+        });
 
         let mut runs = Vec::new();
         for (row, line) in snapshot.lines.iter().enumerate() {
@@ -991,7 +1213,7 @@ impl Element for TerminalCanvas {
                 } else {
                     cell_width
                 };
-                let shaped = shape_run(window, &look, &run.text, GlyphStyle::of(run), width);
+                let shaped = shape_run(window, &look, &fonts, &run.text, GlyphStyle::of(run), width);
                 runs.push(ShapedRun {
                     origin,
                     line: shaped,
@@ -999,7 +1221,7 @@ impl Element for TerminalCanvas {
             }
         }
 
-        let cursor = snapshot.cursor.filter(|_| cursor_shown).map(|c| {
+        let cursor = snapshot.cursor.filter(|_| cursor_shown && cursor_lit).map(|c| {
             let cells = if c.wide { 2 } else { 1 };
             let cell = geometry.cell_bounds(c.col, c.row, cells);
             let glyph = (c.shape == CursorShape::Block)
@@ -1027,7 +1249,7 @@ impl Element for TerminalCanvas {
                 .flatten()
                 .map(|(text, style)| ShapedRun {
                     origin: cell.origin,
-                    line: shape_run(window, &look, &text, style, cell.size.width),
+                    line: shape_run(window, &look, &fonts, &text, style, cell.size.width),
                 });
             CursorPaint {
                 bounds: cell,
@@ -1046,11 +1268,12 @@ impl Element for TerminalCanvas {
                 };
                 ShapedRun {
                     origin: geometry.cell_bounds(col, row, 1).origin,
-                    line: shape_run(window, &look, &text, style, cell_width),
+                    line: shape_run(window, &look, &fonts, &text, style, cell_width),
                 }
             });
 
         let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
+        let scrollbar_hitbox = bar.map(|bar| window.insert_hitbox(bar.strip(), HitboxBehavior::Normal));
         CanvasPrepaint {
             hitbox,
             geometry,
@@ -1059,6 +1282,8 @@ impl Element for TerminalCanvas {
             cursor,
             marked,
             dark,
+            scrollbar,
+            scrollbar_hitbox,
         }
     }
 
@@ -1110,7 +1335,7 @@ impl Element for TerminalCanvas {
                 );
             }
 
-            if let Some(link) = snapshot.hovered_link {
+            for link in &snapshot.hovered_links {
                 let cells = link.end_col.saturating_sub(link.start_col);
                 let cell = geometry.cell_bounds(link.start_col, link.row, cells);
                 let underline = Bounds::new(
@@ -1144,12 +1369,12 @@ impl Element for TerminalCanvas {
                 );
             }
 
-            if snapshot.display_offset > 0 {
-                paint_scroll_thumb(window, bounds, snapshot, prepaint.dark);
+            if let Some(scrollbar) = prepaint.scrollbar.as_ref() {
+                paint_scroll_thumb(window, scrollbar, prepaint.dark);
             }
         });
 
-        let hovering_link = snapshot.hovered_link.is_some();
+        let hovering_link = !snapshot.hovered_links.is_empty();
         window.set_cursor_style(
             if hovering_link {
                 CursorStyle::PointingHand
@@ -1158,6 +1383,9 @@ impl Element for TerminalCanvas {
             },
             &prepaint.hitbox,
         );
+        if let Some(strip) = prepaint.scrollbar_hitbox.as_ref() {
+            window.set_cursor_style(CursorStyle::Arrow, strip);
+        }
 
         window.handle_input(
             &focus_handle,
@@ -1179,7 +1407,9 @@ impl Element for TerminalCanvas {
         window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
             if phase == DispatchPhase::Bubble {
                 let hovered = hitbox.is_hovered(window);
-                view.update(cx, |view, cx| view.mouse_move(event, hovered, cx));
+                if view.update(cx, |view, cx| view.mouse_move(event, hovered, cx)) {
+                    cx.stop_propagation();
+                }
             }
         });
 
@@ -1252,31 +1482,11 @@ fn paint_cursor_over(
 }
 
 /// Windows Terminal's overlay thumb as deck.html styles it: 6 px, rounded, translucent ink.
-fn paint_scroll_thumb(
-    window: &mut Window,
-    bounds: Bounds<Pixels>,
-    snapshot: &RenderSnapshot,
-    dark: bool,
-) {
-    let total = (snapshot.history_size + snapshot.rows) as f32;
-    let height = f32::from(bounds.size.height);
-    let thumb_h = (snapshot.rows as f32 / total * height)
-        .max(20.0)
-        .min(height);
-    let lines_above =
-        (snapshot.history_size - snapshot.display_offset.min(snapshot.history_size)) as f32;
-    let scrollable = (total - snapshot.rows as f32).max(1.0);
-    let top =
-        (lines_above / scrollable * (height - thumb_h)).clamp(0.0, (height - thumb_h).max(0.0));
-    let thumb = Bounds::new(
-        point(
-            bounds.origin.x + bounds.size.width - px(8.0),
-            bounds.origin.y + px(top),
-        ),
-        size(px(6.0), px(thumb_h)),
+fn paint_scroll_thumb(window: &mut Window, scrollbar: &ScrollbarPaint, dark: bool) {
+    let ink = hsla_rgba(if dark { 0xffffffff } else { 0x000000ff });
+    window.paint_quad(
+        fill(scrollbar.bar.thumb(), Hsla { a: scrollbar.alpha, ..ink }).corner_radii(px(3.0)),
     );
-    let ink = if dark { 0xffffff38 } else { 0x00000038 };
-    window.paint_quad(fill(thumb, hsla_rgba(ink)).corner_radii(px(3.0)));
 }
 
 #[cfg(test)]
@@ -1378,5 +1588,346 @@ mod tests {
         assert!(!paste(cx), "an exited process takes no paste");
         assert!(!focused(cx), "nor the keyboard");
         assert_eq!(typed.lock().unwrap().len(), 1);
+    }
+
+    fn names(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn a_font_is_taken_only_when_the_text_system_lists_it() {
+        let windows = names(&["Segoe UI", "Cascadia Mono", "Consolas", "JetBrains Mono"]);
+        let fonts = TerminalFonts::resolve("No Such Font 3000", &windows);
+        assert_eq!(fonts.primary.as_ref(), "Cascadia Mono");
+        assert_eq!(fonts.fallbacks, names(&["Consolas", "JetBrains Mono"]));
+        assert_eq!(fonts.requested, "No Such Font 3000");
+
+        let fonts = TerminalFonts::resolve("consolas", &windows);
+        assert_eq!(fonts.primary.as_ref(), "Consolas", "the listed name, matched without case");
+        assert_eq!(fonts.fallbacks, names(&["Cascadia Mono", "JetBrains Mono"]), "and not repeated");
+
+        let fonts = TerminalFonts::resolve("CaskaydiaCove NF", &names(&["Arial", "JetBrains Mono"]));
+        assert_eq!(fonts.primary.as_ref(), "JetBrains Mono", "the bundled font when no Windows default is there");
+        assert!(fonts.fallbacks.is_empty());
+
+        let fonts = TerminalFonts::resolve("  ", &windows);
+        assert_eq!(fonts.primary.as_ref(), "Cascadia Mono");
+
+        let fonts = TerminalFonts::resolve("CaskaydiaCove NF", &[]);
+        assert_eq!(fonts.primary.as_ref(), LAST_RESORT_FONT, "a text system that lists nothing");
+        assert!(fonts.fallbacks.is_empty());
+        assert_eq!(fonts.font(true, false).fallbacks, None);
+        assert_eq!(fonts.font(true, false).weight, FontWeight::BOLD);
+    }
+
+    fn frame(cx: &mut gpui_test::VisualTestContext) {
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+    }
+
+    fn terminal(
+        callbacks: TerminalCallbacks,
+        app: &mut gpui_test::TestAppContext,
+    ) -> (Entity<TerminalView>, &mut gpui_test::VisualTestContext) {
+        app.update(gpui_kit::init);
+        let (term, cx) = app.add_window_view(|_, cx| TerminalView::new(callbacks, TerminalLook::default(), cx));
+        cx.update(|window, _| window.activate_window());
+        frame(cx);
+        (term, cx)
+    }
+
+    fn no_mods() -> gpui_kit::Modifiers {
+        gpui_kit::Modifiers::default()
+    }
+
+    #[test]
+    fn an_unknown_font_family_draws_and_is_looked_up_once_per_family() {
+        let mut app = gpui_test::TestAppContext::single();
+        let (term, cx) = terminal(TerminalCallbacks::default(), &mut app);
+        term.update(cx, |t, cx| {
+            let look = TerminalLook {
+                font_family: "Bogus Font That Is Not Installed".into(),
+                ..TerminalLook::default()
+            };
+            t.set_look(look, cx);
+            t.feed_bytes(b"\x1b[1;3mbold italic\x1b[0m plain", cx);
+        });
+        frame(cx);
+        frame(cx);
+        frame(cx);
+        assert_eq!(term.read_with(cx, |t, _| t.font_lookups), 2, "once at start, once for the new family");
+        assert_eq!(
+            term.read_with(cx, |t, _| t.fonts.as_ref().map(|f| f.primary.to_string())),
+            Some(LAST_RESORT_FONT.to_string()),
+            "the test text system lists no fonts at all"
+        );
+        term.update(cx, |t, cx| {
+            let look = TerminalLook {
+                font_size_pt: 14.0,
+                ..t.look().clone()
+            };
+            t.set_look(look, cx);
+        });
+        frame(cx);
+        assert_eq!(term.read_with(cx, |t, _| t.font_lookups), 2, "a size change keeps the families");
+    }
+
+    fn fill_history(term: &Entity<TerminalView>, cx: &mut gpui_test::VisualTestContext) -> usize {
+        let rows = term.read_with(cx, |t, _| t.emulator().rows());
+        let text: String = (0..rows * 4).map(|i| format!("line {i}\r\n")).collect();
+        term.update(cx, |t, cx| t.feed_bytes(text.as_bytes(), cx));
+        frame(cx);
+        term.read_with(cx, |t, _| t.emulator().history_size())
+    }
+
+    fn bar_of(term: &Entity<TerminalView>, cx: &mut gpui_test::VisualTestContext) -> Scrollbar {
+        term.read_with(cx, |t, _| t.scrollbar).expect("a scrollbar with history")
+    }
+
+    #[test]
+    fn the_scrollbar_shows_with_history_when_hovered_scrolled_or_held() {
+        let mut app = gpui_test::TestAppContext::single();
+        let (term, cx) = terminal(TerminalCallbacks::default(), &mut app);
+        let alpha = |cx: &mut gpui_test::VisualTestContext| term.read_with(cx, |t, _| t.scrollbar_alpha());
+        assert_eq!(term.read_with(cx, |t, _| t.scrollbar), None, "nothing to scroll yet");
+
+        assert!(fill_history(&term, cx) > 0);
+        let bar = bar_of(&term, cx);
+        assert_eq!(alpha(cx), None, "at the bottom with the pointer elsewhere");
+
+        let inside = term.read_with(cx, |t, _| t.geometry.unwrap().cell_bounds(2, 2, 1).center());
+        cx.simulate_mouse_move(inside, None, no_mods());
+        frame(cx);
+        assert_eq!(alpha(cx), Some(ALPHA_IDLE), "the pointer over the pane shows it");
+
+        cx.simulate_mouse_move(bar.strip().center(), None, no_mods());
+        frame(cx);
+        assert_eq!(alpha(cx), Some(ALPHA_HOVER), "over the strip it brightens");
+        assert!(term.read_with(cx, |t, _| t.hovered_link.is_none()));
+
+        let away = point(bar.strip().origin.x - px(2000.0), px(-500.0));
+        cx.simulate_mouse_move(away, None, no_mods());
+        frame(cx);
+        assert_eq!(alpha(cx), None, "the pointer gone, at the bottom");
+
+        term.update(cx, |t, _| t.emulator.scroll_lines(-3));
+        frame(cx);
+        assert_eq!(alpha(cx), Some(ALPHA_IDLE), "scrolled back it stays");
+
+        term.update(cx, |t, cx| t.feed_bytes(b"\x1b[?1049h", cx));
+        frame(cx);
+        assert_eq!(term.read_with(cx, |t, _| t.scrollbar), None, "the alternate screen has no history");
+        assert_eq!(alpha(cx), None);
+    }
+
+    #[test]
+    fn dragging_the_thumb_scrolls_without_selecting_and_ends_wherever_it_is_released() {
+        let mut app = gpui_test::TestAppContext::single();
+        let (term, cx) = terminal(TerminalCallbacks::default(), &mut app);
+        let history = fill_history(&term, cx);
+        let offset = |cx: &mut gpui_test::VisualTestContext| term.read_with(cx, |t, _| t.emulator().display_offset());
+        let bar = bar_of(&term, cx);
+        let thumb = bar.thumb();
+        let on_thumb = point(bar.strip().center().x, thumb.origin.y + px(4.0));
+
+        cx.simulate_mouse_move(on_thumb, None, no_mods());
+        cx.simulate_mouse_down(on_thumb, MouseButton::Left, no_mods());
+        frame(cx);
+        let grab = term.read_with(cx, |t, _| t.thumb_grab).expect("the thumb is held");
+        assert!((grab - 4.0).abs() < 0.01, "held where it was hit: {grab}");
+        assert_eq!(offset(cx), 0, "taking hold of the thumb does not move it");
+        assert_eq!(term.read_with(cx, |t, _| t.scrollbar_alpha()), Some(ALPHA_DRAG));
+
+        let travel = f32::from(bar.strip().size.height - thumb.size.height);
+        let halfway = point(on_thumb.x - px(300.0), on_thumb.y - px(travel / 2.0));
+        cx.simulate_mouse_move(halfway, Some(MouseButton::Left), no_mods());
+        frame(cx);
+        let mid = offset(cx);
+        assert!(mid.abs_diff(history / 2) <= 1, "halfway up is halfway back: {mid} of {history}");
+
+        let above = point(on_thumb.x, px(-5000.0));
+        cx.simulate_mouse_move(above, Some(MouseButton::Left), no_mods());
+        frame(cx);
+        assert_eq!(offset(cx), history, "past the top is the top");
+        assert!(!term.read_with(cx, |t, _| t.emulator().has_selection()), "the drag selected nothing");
+        assert!(term.read_with(cx, |t, _| t.drag.is_none()));
+
+        cx.simulate_mouse_up(above, MouseButton::Left, no_mods());
+        frame(cx);
+        assert_eq!(term.read_with(cx, |t, _| t.thumb_grab), None, "released outside the pane");
+        let below = point(on_thumb.x, px(5000.0));
+        cx.simulate_mouse_move(below, None, no_mods());
+        frame(cx);
+        assert_eq!(offset(cx), history, "a move after the release scrolls nothing");
+    }
+
+    #[test]
+    fn a_press_on_the_track_jumps_there_and_can_be_dragged_on() {
+        let mut app = gpui_test::TestAppContext::single();
+        let (term, cx) = terminal(TerminalCallbacks::default(), &mut app);
+        let history = fill_history(&term, cx);
+        let offset = |cx: &mut gpui_test::VisualTestContext| term.read_with(cx, |t, _| t.emulator().display_offset());
+        let bar = bar_of(&term, cx);
+        let top = point(bar.strip().center().x, bar.strip().origin.y + px(1.0));
+
+        cx.simulate_mouse_move(top, None, no_mods());
+        cx.simulate_mouse_down(top, MouseButton::Left, no_mods());
+        frame(cx);
+        assert_eq!(offset(cx), history, "a press at the top of the track goes to the top");
+        assert!(!term.read_with(cx, |t, _| t.emulator().has_selection()));
+
+        let bottom = point(top.x, bar.strip().origin.y + bar.strip().size.height - px(1.0));
+        cx.simulate_mouse_move(bottom, Some(MouseButton::Left), no_mods());
+        frame(cx);
+        assert_eq!(offset(cx), 0, "and the same press drags on to the bottom");
+
+        cx.simulate_mouse_up(bottom, MouseButton::Left, no_mods());
+        cx.simulate_mouse_move(top, Some(MouseButton::Left), no_mods());
+        frame(cx);
+        assert_eq!(offset(cx), 0, "a drag outside the thumb after the release is not the scrollbar's");
+
+        cx.simulate_mouse_down(top, MouseButton::Left, no_mods());
+        cx.simulate_mouse_move(point(top.x, px(-10.0)), None, no_mods());
+        frame(cx);
+        assert_eq!(term.read_with(cx, |t, _| t.thumb_grab), None, "a move with no button held ends a drag whose release went elsewhere");
+    }
+
+    #[test]
+    fn hovering_any_row_of_a_wrapped_url_underlines_every_row_and_a_click_opens_it_whole() {
+        let mut app = gpui_test::TestAppContext::single();
+        let opened = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let callbacks = TerminalCallbacks {
+            on_open_link: Arc::new({
+                let opened = opened.clone();
+                move |uri| opened.lock().unwrap().push(uri)
+            }),
+            ..TerminalCallbacks::default()
+        };
+        let (term, cx) = terminal(callbacks, &mut app);
+        let cols = term.read_with(cx, |t, _| t.emulator().cols());
+        let url = format!("https://example.com/{}", "a".repeat(cols));
+        term.update(cx, |t, cx| t.feed_bytes(format!("see {url} end").as_bytes(), cx));
+        frame(cx);
+        let cell = |col: usize, row: usize, cx: &mut gpui_test::VisualTestContext| {
+            term.read_with(cx, |t, _| t.geometry.unwrap().cell_bounds(col, row, 1).center())
+        };
+        let spans = |cx: &mut gpui_test::VisualTestContext| {
+            term.read_with(cx, |t, _| t.hovered_link.as_ref().map(|h| (h.uri.clone(), h.spans.len())))
+        };
+
+        let second_row = cell(3, 1, cx);
+        cx.simulate_mouse_move(second_row, None, no_mods());
+        frame(cx);
+        assert_eq!(spans(cx), Some((url.clone(), 2)), "both rows underline from the second");
+        let first_row = cell(6, 0, cx);
+        cx.simulate_mouse_move(first_row, None, no_mods());
+        frame(cx);
+        assert_eq!(spans(cx), Some((url.clone(), 2)), "and from the first");
+
+        cx.simulate_click(second_row, no_mods());
+        frame(cx);
+        assert_eq!(*opened.lock().unwrap(), vec![url.clone()], "a click on the second row opens the whole URL");
+        cx.simulate_click(first_row, gpui_kit::Modifiers { control: true, ..no_mods() });
+        assert_eq!(opened.lock().unwrap().len(), 2);
+        assert_eq!(opened.lock().unwrap()[1], url);
+    }
+
+    #[test]
+    fn a_steady_cursor_runs_no_timer() {
+        let mut app = gpui_test::TestAppContext::single();
+        let (term, cx) = terminal(TerminalCallbacks::default(), &mut app);
+        cx.update(|window, cx| window.focus(&term.read(cx).focus_handle(), cx));
+        frame(cx);
+        assert!(term.read_with(cx, |t, _| t.blink_task.is_none()));
+        cx.executor().advance_clock(BLINK_INTERVAL * 3);
+        frame(cx);
+        assert!(term.read_with(cx, |t, _| t.blink_task.is_none() && t.blink_on));
+    }
+
+    #[test]
+    fn a_blinking_cursor_blinks_while_focused_and_shows_again_on_input() {
+        let mut app = gpui_test::TestAppContext::single();
+        let (term, cx) = terminal(TerminalCallbacks::default(), &mut app);
+        let state = |cx: &mut gpui_test::VisualTestContext| term.read_with(cx, |t, _| (t.blink_task.is_some(), t.blink_on));
+        let tick = |cx: &mut gpui_test::VisualTestContext| {
+            cx.executor().advance_clock(BLINK_INTERVAL);
+            frame(cx);
+        };
+        term.update(cx, |t, cx| t.feed_bytes(b"\x1b[5 q", cx));
+        frame(cx);
+        assert_eq!(state(cx), (false, true), "an unfocused terminal does not blink");
+
+        cx.update(|window, cx| window.focus(&term.read(cx).focus_handle(), cx));
+        frame(cx);
+        assert_eq!(state(cx), (true, true));
+        tick(cx);
+        assert_eq!(state(cx), (true, false));
+        tick(cx);
+        assert_eq!(state(cx), (true, true));
+        tick(cx);
+        assert_eq!(state(cx), (true, false));
+
+        term.update(cx, |t, _| t.paste_text("x"));
+        assert!(state(cx).1, "input shows the cursor at once");
+        frame(cx);
+        assert_eq!(state(cx), (true, true));
+        cx.executor().advance_clock(BLINK_INTERVAL / 2);
+        frame(cx);
+        assert_eq!(state(cx), (true, true), "and starts the period over");
+        cx.executor().advance_clock(BLINK_INTERVAL / 2);
+        frame(cx);
+        assert_eq!(state(cx), (true, false));
+
+        term.update(cx, |t, cx| t.feed_bytes(b"\r\n", cx));
+        frame(cx);
+        assert_eq!(state(cx), (true, true), "a cursor that moved shows at once");
+        cx.executor().advance_clock(BLINK_INTERVAL / 2);
+        frame(cx);
+        assert_eq!(state(cx), (true, true), "with its period started over");
+
+        term.update(cx, |t, cx| t.feed_bytes(b"\x1b[6 q", cx));
+        frame(cx);
+        assert_eq!(state(cx), (false, true), "a steady cursor again stops the timer");
+
+        term.update(cx, |t, cx| t.feed_bytes(b"\x1b[5 q", cx));
+        frame(cx);
+        assert_eq!(state(cx), (true, true));
+        cx.update(|window, cx| window.blur(cx));
+        frame(cx);
+        assert_eq!(state(cx), (false, true), "losing the keyboard stops it");
+
+        cx.update(|window, cx| window.focus(&term.read(cx).focus_handle(), cx));
+        frame(cx);
+        assert_eq!(state(cx), (true, true));
+        cx.deactivate_window();
+        cx.executor().advance_clock(BLINK_INTERVAL);
+        cx.run_until_parked();
+        assert_eq!(state(cx), (false, true), "an inactive window stops it even with no frame drawn");
+    }
+
+    #[test]
+    fn a_dropped_terminal_leaves_no_blink_timer() {
+        let mut app = gpui_test::TestAppContext::single();
+        let (_root, cx) = terminal(TerminalCallbacks::default(), &mut app);
+        let term = cx.update(|_, cx| {
+            gpui_kit::AppContext::new(cx,|cx| TerminalView::new(TerminalCallbacks::default(), TerminalLook::default(), cx))
+        });
+        cx.update(|window, cx| {
+            window.focus(&term.read(cx).focus_handle(), cx);
+            term.update(cx, |t, cx| t.sync_blink(true, Some((0, 0)), window, cx));
+        });
+        assert!(term.read_with(cx, |t, _| t.blink_task.is_some()));
+        cx.executor().advance_clock(BLINK_INTERVAL);
+        cx.run_until_parked();
+        assert!(term.read_with(cx, |t, _| t.blink_task.is_some() && !t.blink_on), "control: it blinks");
+
+        let weak = term.downgrade();
+        drop(term);
+        cx.run_until_parked();
+        assert!(weak.upgrade().is_none(), "the timer holds no strong handle, so the view goes and the timer with it");
+        cx.executor().advance_clock(BLINK_INTERVAL * 4);
+        cx.run_until_parked();
     }
 }

@@ -76,6 +76,43 @@ pub fn link_at_cell(
         .find(|(start, end, _)| (*start..*end).contains(&col))
 }
 
+/// Where one character of a logical line sits: rows that soft-wrap into each other are one line of text, and each
+/// character keeps its row (any key that orders rows), first column, and the cells it covers (2 for a wide one).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StitchedCell {
+    pub row: i32,
+    pub col: usize,
+    pub width: usize,
+}
+
+/// A URL in a logical line, whole, with its cells on each row it covers as `(row, start_col, end_col)`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StitchedUrl {
+    pub url: String,
+    pub segments: Vec<(i32, usize, usize)>,
+}
+
+/// The URL under the cell `(row, col)` of a logical line stitched from wrapped rows, as addon-web-links finds a
+/// URL across `isWrapped` rows. `text` holds one `char` per entry of `cells`.
+pub fn stitched_url_at(text: &str, cells: &[StitchedCell], row: i32, col: usize) -> Option<StitchedUrl> {
+    let at = cells
+        .iter()
+        .position(|c| c.row == row && (c.col..c.col + c.width.max(1)).contains(&col))?;
+    let (start, end, url) = link_at_cell(text, at, None)?;
+    let mut segments: Vec<(i32, usize, usize)> = Vec::new();
+    for cell in cells.get(start..end)? {
+        let cell_end = cell.col + cell.width.max(1);
+        match segments.last_mut() {
+            Some(last) if last.0 == cell.row => {
+                last.1 = last.1.min(cell.col);
+                last.2 = last.2.max(cell_end);
+            }
+            _ => segments.push((cell.row, cell.col, cell_end)),
+        }
+    }
+    Some(StitchedUrl { url, segments })
+}
+
 /// The run of columns around `col` that carries the same value (an OSC 8 link id), as `start..end`.
 pub fn run_extent<T: PartialEq>(cells: &[Option<T>], col: usize) -> Option<(usize, usize)> {
     let target = cells.get(col)?.as_ref()?;
@@ -186,6 +223,49 @@ mod tests {
             link_at_cell("click", 2, Some(label)).unwrap().2,
             "file:///C:/notes.md"
         );
+    }
+
+    fn stitch(rows: &[&str]) -> (String, Vec<StitchedCell>) {
+        let mut text = String::new();
+        let mut cells = Vec::new();
+        for (row, line) in rows.iter().enumerate() {
+            let mut col = 0;
+            for ch in line.chars() {
+                let width = if ch == '日' { 2 } else { 1 };
+                text.push(ch);
+                cells.push(StitchedCell {
+                    row: row as i32,
+                    col,
+                    width,
+                });
+                col += width;
+            }
+        }
+        (text, cells)
+    }
+
+    #[test]
+    fn a_url_across_rows_is_found_whole_from_any_of_its_cells() {
+        let (text, cells) = stitch(&["see https://ex", "ample.com/a/b", "/c done"]);
+        let want = StitchedUrl {
+            url: "https://example.com/a/b/c".into(),
+            segments: vec![(0, 4, 14), (1, 0, 13), (2, 0, 2)],
+        };
+        assert_eq!(stitched_url_at(&text, &cells, 0, 4), Some(want.clone()));
+        assert_eq!(stitched_url_at(&text, &cells, 1, 7), Some(want.clone()));
+        assert_eq!(stitched_url_at(&text, &cells, 2, 1), Some(want));
+        assert_eq!(stitched_url_at(&text, &cells, 0, 2), None);
+        assert_eq!(stitched_url_at(&text, &cells, 2, 3), None);
+    }
+
+    #[test]
+    fn a_wide_character_covers_two_columns_in_a_stitched_line() {
+        let (text, cells) = stitch(&["日日 https:/", "/w.io/x"]);
+        let hit = stitched_url_at(&text, &cells, 0, 6).unwrap();
+        assert_eq!(hit.url, "https://w.io/x");
+        assert_eq!(hit.segments, vec![(0, 5, 12), (1, 0, 7)]);
+        assert_eq!(stitched_url_at(&text, &cells, 0, 1), None, "the spacer half of a wide character");
+        assert_eq!(stitched_url_at(&text, &cells, 9, 0), None, "a cell outside the line");
     }
 
     #[test]

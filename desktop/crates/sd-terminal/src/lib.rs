@@ -4,9 +4,10 @@ pub mod grid;
 pub mod keys;
 pub mod links;
 pub mod palette;
+mod scrollbar;
 pub mod view;
 
-pub use grid::{CursorShape, RenderSnapshot, SelectionType, Side, TerminalEmulator};
+pub use grid::{CursorShape, LinkHit, LinkSpan, RenderSnapshot, SelectionType, Side, TerminalEmulator};
 pub use keys::{KeyInput, KeyModes, TerminalKeyAction, encode_key, encode_paste};
 pub use links::link_at_cell;
 pub use palette::{TerminalPalette, TerminalScheme, resolve_cell, resolve_color};
