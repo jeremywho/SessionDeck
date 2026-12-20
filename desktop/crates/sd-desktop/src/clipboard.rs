@@ -401,12 +401,32 @@ fn encode_png(width: u32, height: u32, rgba: &[u8], use_alpha: bool) -> Result<V
 }
 
 /// What a chat paste puts in the box: text when there is any (a copy from a document carries an image too), else
-/// an image as PNG.
+/// files copied in Explorer that a chat can attach, else an image as PNG.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ClipboardPaste {
     Text(String),
+    Files(Vec<std::path::PathBuf>),
     ImagePng(Vec<u8>),
     Empty,
+}
+
+/// Explorer can copy thousands of files; a chat takes a handful.
+pub const MOST_PASTED_FILES: usize = 32;
+
+/// The copied files a chat attaches: pictures and PDFs, each once, in the order copied. A folder or any other
+/// kind of file is left out.
+pub fn attachable_paths(paths: impl IntoIterator<Item = std::path::PathBuf>) -> Vec<std::path::PathBuf> {
+    let mut kept: Vec<std::path::PathBuf> = Vec::new();
+    for path in paths {
+        let ext = path.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase);
+        if matches!(ext.as_deref(), Some("png" | "jpg" | "jpeg" | "gif" | "webp" | "pdf")) && !kept.contains(&path) {
+            kept.push(path);
+        }
+        if kept.len() == MOST_PASTED_FILES {
+            break;
+        }
+    }
+    kept
 }
 
 /// The whole paste from one `OpenClipboard`, retried while another process holds the clipboard. Reading it in
@@ -433,10 +453,26 @@ pub fn read_terminal_paste() -> sd_terminal::PasteContent {
     }
 }
 
+/// gpui's own `text()` reads a list of files as their paths run together, so text is taken from text entries only.
 pub fn paste_from_item(item: Option<&gpui_kit::ClipboardItem>) -> ClipboardPaste {
     let Some(item) = item else { return ClipboardPaste::Empty };
-    if let Some(text) = item.text().filter(|t| !t.is_empty()) {
+    let text: String = item
+        .entries()
+        .iter()
+        .filter_map(|entry| match entry {
+            gpui_kit::ClipboardEntry::String(s) => Some(s.text().as_str()),
+            _ => None,
+        })
+        .collect();
+    if !text.is_empty() {
         return ClipboardPaste::Text(text);
+    }
+    let files = attachable_paths(item.entries().iter().flat_map(|entry| match entry {
+        gpui_kit::ClipboardEntry::ExternalPaths(paths) => paths.paths().to_vec(),
+        _ => Vec::new(),
+    }));
+    if !files.is_empty() {
+        return ClipboardPaste::Files(files);
     }
     item.entries()
         .iter()
@@ -507,12 +543,13 @@ mod win {
         OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
     };
     use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock};
-    use windows::Win32::System::Ole::{CF_BITMAP, CF_DIB, CF_DIBV5, CF_OEMTEXT, CF_TEXT, CF_UNICODETEXT};
+    use windows::Win32::System::Ole::{CF_BITMAP, CF_DIB, CF_DIBV5, CF_HDROP, CF_OEMTEXT, CF_TEXT, CF_UNICODETEXT};
+    use windows::Win32::UI::Shell::{DragQueryFileW, HDROP};
     use windows::core::PCWSTR;
 
     use sd_terminal::PasteContent;
 
-    use super::{ClipboardImage, ClipboardPaste, detect_image_media_type, dib_to_png, encoded_image_to_png};
+    use super::{ClipboardImage, ClipboardPaste, attachable_paths, detect_image_media_type, dib_to_png, encoded_image_to_png};
     use crate::panic_log::trace_paste;
 
     struct ClipboardGuard;
@@ -648,6 +685,27 @@ mod win {
         (!text.is_empty()).then_some(text)
     }
 
+    /// Needs the clipboard open. The files Explorer put there, read through the shell so the list's layout is its own.
+    fn files_in_open_clipboard() -> Vec<std::path::PathBuf> {
+        use std::os::windows::ffi::OsStringExt;
+        if !available(CF_HDROP.0 as u32) {
+            return Vec::new();
+        }
+        let Ok(handle) = (unsafe { GetClipboardData(CF_HDROP.0 as u32) }) else { return Vec::new() };
+        let drop = HDROP(handle.0);
+        let count = unsafe { DragQueryFileW(drop, u32::MAX, None) };
+        let names = (0..count).filter_map(|i| {
+            let len = unsafe { DragQueryFileW(drop, i, None) } as usize;
+            if len == 0 {
+                return None;
+            }
+            let mut buf = vec![0u16; len + 1];
+            let got = (unsafe { DragQueryFileW(drop, i, Some(&mut buf)) } as usize).min(len);
+            (got > 0).then(|| std::path::PathBuf::from(std::ffi::OsString::from_wide(&buf[..got])))
+        });
+        attachable_paths(names)
+    }
+
     pub fn read_text() -> Option<String> {
         let (_guard, _) = ClipboardGuard::open()?;
         text_in_open_clipboard()
@@ -655,6 +713,7 @@ mod win {
 
     enum Found {
         Text(String),
+        Files(Vec<std::path::PathBuf>),
         Image(RawImage),
         Nothing { has_text: bool, has_image: bool },
     }
@@ -665,6 +724,12 @@ mod win {
         let (_guard, attempts) = ClipboardGuard::open()?;
         if let Some(text) = text_in_open_clipboard() {
             return Some((Found::Text(text), attempts));
+        }
+        if want_image {
+            let files = files_in_open_clipboard();
+            if !files.is_empty() {
+                return Some((Found::Files(files), attempts));
+            }
         }
         let (has_text, has_image) = (has_text(), has_image());
         if want_image
@@ -687,6 +752,10 @@ mod win {
                 trace_paste(&format!("clipboard read_paste ok attempts={attempts} kind=text chars={}", text.chars().count()));
                 ClipboardPaste::Text(text)
             }
+            Found::Files(files) => {
+                trace_paste(&format!("clipboard read_paste ok attempts={attempts} kind=files count={}", files.len()));
+                ClipboardPaste::Files(files)
+            }
             Found::Image(raw) => match raw.finish().and_then(|image| encoded_image_to_png(&image.bytes).ok()) {
                 Some(png) => {
                     trace_paste(&format!("clipboard read_paste ok attempts={attempts} kind=image bytes={}", png.len()));
@@ -705,7 +774,7 @@ mod win {
                 trace_paste(&format!("clipboard read_terminal_paste ok attempts={attempts} kind=text chars={}", text.chars().count()));
                 PasteContent::Text(text)
             }
-            Found::Image(_) | Found::Nothing { has_text: false, has_image: true } => {
+            Found::Image(_) | Found::Files(_) | Found::Nothing { has_text: false, has_image: true } => {
                 trace_paste(&format!("clipboard read_terminal_paste ok attempts={attempts} kind=image"));
                 PasteContent::NonTextImage
             }
@@ -760,6 +829,36 @@ mod win {
 mod tests {
     use super::*;
     use image::{ImageBuffer, Rgba, RgbaImage};
+    use std::path::PathBuf;
+
+    #[test]
+    fn pasted_files_keep_pictures_and_pdfs_once_each_in_order() {
+        let paths = ["C:\\a\\shot.PNG", "C:\\a\\notes.txt", "C:\\a\\folder", "C:\\a\\doc.pdf", "C:\\a\\shot.PNG", "C:\\a\\x.JpEg", "C:\\a\\y.gif", "C:\\a\\z.webp", "C:\\a\\old.bmp", "C:\\a\\song.mp3"];
+        let kept = attachable_paths(paths.iter().map(PathBuf::from));
+        let names: Vec<_> = kept.iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect();
+        assert_eq!(names, ["shot.PNG", "doc.pdf", "x.JpEg", "y.gif", "z.webp"]);
+        assert!(attachable_paths(Vec::<PathBuf>::new()).is_empty());
+        assert!(attachable_paths([PathBuf::from("C:\\a\\pdf")]).is_empty(), "a name is not an extension");
+    }
+
+    #[test]
+    fn a_paste_of_thousands_of_files_attaches_a_handful() {
+        let many = (0..1000).map(|i| PathBuf::from(format!("C:\\a\\{i}.png")));
+        let kept = attachable_paths(many);
+        assert_eq!(kept.len(), MOST_PASTED_FILES);
+        assert_eq!(kept[0], PathBuf::from("C:\\a\\0.png"));
+    }
+
+    #[test]
+    fn a_gpui_paste_of_files_is_files_and_text_still_wins() {
+        let files = gpui_kit::ClipboardEntry::ExternalPaths(gpui_kit::ExternalPaths(vec![PathBuf::from("a.pdf"), PathBuf::from("b.exe")].into()));
+        let item = gpui_kit::ClipboardItem { entries: vec![files.clone()] };
+        assert_eq!(paste_from_item(Some(&item)), ClipboardPaste::Files(vec![PathBuf::from("a.pdf")]));
+        let with_text = gpui_kit::ClipboardItem { entries: vec![gpui_kit::ClipboardEntry::String(gpui_kit::ClipboardString::new("words".into())), files] };
+        assert_eq!(paste_from_item(Some(&with_text)), ClipboardPaste::Text("words".into()));
+        let nothing_usable = gpui_kit::ClipboardItem { entries: vec![gpui_kit::ClipboardEntry::ExternalPaths(gpui_kit::ExternalPaths(vec![PathBuf::from("b.exe")].into()))] };
+        assert_eq!(paste_from_item(Some(&nothing_usable)), ClipboardPaste::Empty);
+    }
 
     fn decode_png_rgba(png_bytes: &[u8]) -> (u32, u32, Vec<u8>) {
         let img = image::load_from_memory_with_format(png_bytes, ImageFormat::Png).expect("valid PNG");

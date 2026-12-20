@@ -368,6 +368,7 @@ impl ChatView {
     fn paste_into_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match read_paste(cx) {
             ClipboardPaste::Text(text) => self.composer.input.update(cx, |input, cx| input.replace(text, window, cx)),
+            ClipboardPaste::Files(paths) => self.attach_paths(paths, cx),
             ClipboardPaste::ImagePng(png) => self.prepare_image_bytes(String::new(), png, cx),
             ClipboardPaste::Empty => {}
         }
@@ -1471,6 +1472,33 @@ mod tests {
         assert!(edge(cx, end, false), "it is on the last");
         assert!(edge(cx, 0, true), "control: the start is on the first row");
         assert!(!edge(cx, 0, false));
+    }
+
+    #[test]
+    fn files_copied_in_explorer_are_attached_by_ctrl_v() {
+        let mut app = TestAppContext::single();
+        let (chat, cx) = chat_window(&mut app);
+        let dir = tempfile::tempdir().unwrap();
+        let pdf = dir.path().join("brief.pdf");
+        std::fs::write(&pdf, b"%PDF-1.4 tiny").unwrap();
+        let other = dir.path().join("notes.txt");
+        std::fs::write(&other, b"words").unwrap();
+        let files = ClipboardItem {
+            entries: vec![gpui_kit::ClipboardEntry::ExternalPaths(gpui_kit::ExternalPaths(vec![pdf.clone(), other].into()))],
+        };
+        cx.update(|window, cx| chat.update(cx, |chat, cx| chat.focus_composer(window, cx)));
+        copy(cx, files.clone());
+        cx.simulate_keystrokes("ctrl-v");
+        frame(cx);
+        assert!(chat.read_with(cx, |chat, _| chat.composer.shelf.is_empty()), "control: nothing before the host takes attachments");
+
+        settings_known(&chat, cx);
+        copy(cx, files);
+        cx.simulate_keystrokes("ctrl-v");
+        frame(cx);
+        assert_eq!(composer_text(&chat, cx), "", "file names are not typed into the box");
+        let shelf = chat.read_with(cx, |chat, _| chat.composer.shelf.iter().map(|s| (s.name.clone(), s.kind)).collect::<Vec<_>>());
+        assert_eq!(shelf, vec![("brief.pdf".to_string(), composer::AttachKind::Pdf)], "the PDF is attached and the text file is not");
     }
 
     fn frame(cx: &mut gpui_test::VisualTestContext) {
