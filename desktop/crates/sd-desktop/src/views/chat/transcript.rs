@@ -352,6 +352,7 @@ impl ChatView {
         let zoom = self.zoom;
         let content = self.render_block(ix, &block, &p, window, cx);
         div()
+            .debug_selector(|| format!("chat-slot-{ix}"))
             .w_full()
             .flex()
             .justify_center()

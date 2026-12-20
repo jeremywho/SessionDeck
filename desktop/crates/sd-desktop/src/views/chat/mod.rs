@@ -959,6 +959,24 @@ mod tests {
     }
 
     #[test]
+    fn grips_sit_on_the_column_edges_and_the_composer_lines_up_with_the_text() {
+        let mut app = TestAppContext::single();
+        let saved = sd_protocol::Settings { chat_column_width: Some(900.0), ..Default::default() };
+        let (_sent, _state, _chat, cx) = wide_chat(&mut app, saved);
+        frame(cx);
+        let row = cx.debug_bounds("chat-row-0").expect("the note is drawn");
+        let left = cx.debug_bounds("chat-grip-left").expect("the left grip is drawn");
+        let right = cx.debug_bounds("chat-grip-right").expect("the right grip is drawn");
+        let composer = cx.debug_bounds("chat-composer-box").expect("the box is drawn");
+        assert_eq!(f32::from(row.size.width), 900.0, "the padding is inside the chosen width");
+        assert_eq!(left.center().x, row.left(), "the left grip is on the column's outer edge");
+        assert_eq!(right.center().x, row.right());
+        let side = transcript::CHAT_SIDE_PADDING;
+        assert_eq!(f32::from(composer.left() - row.left()), side, "the composer starts where the text does");
+        assert_eq!(f32::from(row.right() - composer.right()), side);
+    }
+
+    #[test]
     fn grips_stay_inside_a_pane_narrower_than_the_saved_width_and_answer_the_first_move() {
         let mut app = TestAppContext::single();
         let saved = sd_protocol::Settings { chat_column_width: Some(1322.0), ..Default::default() };
@@ -999,6 +1017,13 @@ mod tests {
     fn the_last_row_alone_keeps_the_column_bottom_padding() {
         let mut app = TestAppContext::single();
         const ROWS: [&str; 2] = ["chat-row-0", "chat-row-1"];
+        const SLOTS: [&str; 2] = ["chat-slot-0", "chat-slot-1"];
+        let below_box = |cx: &mut gpui_test::VisualTestContext, ix: usize| {
+            frame(cx);
+            let slot = cx.debug_bounds(SLOTS[ix]).expect("the slot is drawn");
+            let row = cx.debug_bounds(ROWS[ix]).unwrap();
+            f32::from(slot.bottom() - row.bottom())
+        };
         let (_sent, _state, chat, cx) = wide_chat(&mut app, sd_protocol::Settings::default());
         let height = |cx: &mut gpui_test::VisualTestContext, ix: usize| {
             frame(cx);
@@ -1011,8 +1036,11 @@ mod tests {
             f32::from(below.top() - this.bottom())
         };
         let alone = height(cx, 0);
+        assert_eq!(below_box(cx, 0), transcript::TRANSCRIPT_BOTTOM_PAD, "the last row carries the column's bottom padding");
         chat.update(cx, |chat, cx| with_notes(chat, 1, cx));
         assert_eq!(height(cx, 0), alone, "the note's own box is unchanged");
+        assert_eq!(below_box(cx, 0), 0.0);
+        assert_eq!(below_box(cx, 1), transcript::TRANSCRIPT_BOTTOM_PAD);
         assert_eq!(
             outer(cx, 0, 1),
             transcript::BLOCK_GAP,
