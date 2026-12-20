@@ -29,6 +29,11 @@ pub use composer::{AttachKind, RouteCaps, SubmitRoute, route_submit, validate_at
 pub use transcript::{DEFAULT_COLUMN_WIDTH, MIN_COLUMN_WIDTH, clamp_column_width, column_width, find_matches};
 pub use zoom::chat_wheel_zoom;
 
+/// Writes any chat draft still waiting on its quiet timer; called as the deck closes or hides.
+pub fn flush_drafts() {
+    drafts::flush();
+}
+
 use composer::Composer;
 use interactive::AskState;
 use transcript::FindState;
@@ -43,6 +48,10 @@ pub struct ChatCallbacks {
     pub open_mcp_panel: Arc<dyn Fn() + Send + Sync>,
     /// Every `mcp` frame the host sends this pane, for an open MCP panel to read.
     pub mcp_frame: Arc<dyn Fn(Value) + Send + Sync>,
+    /// Each name the host gives the conversation (snapshot, `title`, a rename), for the tab and the row.
+    pub on_title: Arc<dyn Fn(String) + Send + Sync>,
+    /// The host's CLI has ended, with its exit code when the host knows it.
+    pub on_exit: Arc<dyn Fn(Option<i64>) + Send + Sync>,
 }
 
 impl Default for ChatCallbacks {
@@ -52,6 +61,8 @@ impl Default for ChatCallbacks {
             open_swarm_board: Arc::new(|_| {}),
             open_mcp_panel: Arc::new(|| {}),
             mcp_frame: Arc::new(|_| {}),
+            on_title: Arc::new(|_| {}),
+            on_exit: Arc::new(|_| {}),
         }
     }
 }
@@ -308,11 +319,13 @@ impl ChatView {
         if Self::goal_answered_by(&frame) {
             self.composer.goal_busy = None;
         }
+        // The model takes the exit frame in, so it is read on the way past.
+        let exit = if let HostFrame::Exit(code) = &frame { Some(*code) } else { None };
         match self.model.apply_frame(frame) {
             FrameOutcome::Consumed => {}
             FrameOutcome::Snapshot(outcome) => {
                 if !outcome.title.is_empty() {
-                    self.title = outcome.title;
+                    self.set_title(outcome.title);
                 }
                 if outcome.started_over {
                     self.started_over();
@@ -321,7 +334,31 @@ impl ChatView {
             }
             FrameOutcome::Passthrough(frame) => self.passthrough(frame, cx),
         }
+        if let Some(code) = exit {
+            (self.callbacks.on_exit)(code);
+        }
         self.after_model_change(cx);
+    }
+
+    /// A chat whose host had ended before this pane was made: there is nothing to attach to, so the pane says the
+    /// session ended and gives back what was typed in its box.
+    pub fn show_ended(&mut self, session_id: &str, title: &str, cx: &mut Context<Self>) {
+        if self.model.stream.session.is_empty() {
+            self.model.stream.session = session_id.to_string();
+        }
+        if self.title.is_empty() {
+            self.title = title.to_string();
+        }
+        self.model.exited(None);
+        self.restore_draft(cx);
+        self.after_model_change(cx);
+    }
+
+    fn set_title(&mut self, title: String) {
+        if title != self.title {
+            (self.callbacks.on_title)(title.clone());
+        }
+        self.title = title;
     }
 
     /// One binary frame: scrollback bytes.
@@ -446,7 +483,7 @@ impl ChatView {
             HostFrame::Renamed { ok, name, error, .. } => {
                 if ok {
                     if !name.is_empty() {
-                        self.title = name.clone();
+                        self.set_title(name.clone());
                     }
                     self.model.add_note(Tone::Plain, format!("Renamed to {name}"));
                 } else {
@@ -482,9 +519,7 @@ impl ChatView {
                 }
                 (self.callbacks.mcp_frame)(frame);
             }
-            HostFrame::Title(title) if !title.is_empty() => {
-                self.title = title;
-            }
+            HostFrame::Title(title) if !title.is_empty() => self.set_title(title),
             _ => {}
         }
         cx.notify();

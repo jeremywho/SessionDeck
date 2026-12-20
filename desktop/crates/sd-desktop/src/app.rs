@@ -8,7 +8,7 @@ use std::time::Duration;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::resizable::{ResizableState, h_resizable, resizable_panel};
-use gpui_kit::component::{Selectable as _, Sizable as _, TitleBar};
+use gpui_kit::component::{Sizable as _, TitleBar};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyWindowHandle, App, AssetSource, Bounds, Context, DispatchPhase, Entity, FontWeight, KeyContext, Modifiers, MouseButton,
@@ -371,8 +371,11 @@ pub fn title_status(state: &AppState) -> String {
 
 /// On Windows a press anywhere in the bar's drag area is a caption press (`HTCAPTION`) that starts the system move
 /// loop and never reaches the button, unless a hitbox that blocks the mouse sits above the area: hence `occlude`.
-pub fn title_bar(status: String, on_top: bool, sink: &AppActionSink, p: &DeckPalette) -> TitleBar {
+/// The actions in `SessionsWindow`'s order: an update waiting to be applied (shown only then), Settings, and
+/// Always on top, which is filled while it is on.
+pub fn title_bar(status: String, update_tag: Option<&str>, on_top: bool, sink: &AppActionSink, p: &DeckPalette) -> TitleBar {
     let (update, top, settings) = (sink.clone(), sink.clone(), sink.clone());
+    let update_tip = update_tag.map(|tag| format!("Update to {tag} ready \u{2014} click to restart"));
     TitleBar::new()
         .bg(p.titlebar_bg)
         .border_color(p.border)
@@ -402,25 +405,17 @@ pub fn title_bar(status: String, on_top: bool, sink: &AppActionSink, p: &DeckPal
                     window.prevent_default();
                     cx.stop_propagation();
                 })
-                .child(
-                    Button::new("sd-update")
-                        .debug_selector(|| "sd-update".into())
-                        .ghost()
-                        .small()
-                        .icon(IconName::CircleArrowUp)
-                        .tooltip("Check for updates")
-                        .on_click(move |_, _, _| update(AppCommand::CheckUpdates)),
-                )
-                .child(
-                    Button::new("sd-always-on-top")
-                        .debug_selector(|| "sd-always-on-top".into())
-                        .ghost()
-                        .small()
-                        .icon(if on_top { IconName::PinOff } else { IconName::Pin })
-                        .selected(on_top)
-                        .tooltip(if on_top { "Stop keeping on top" } else { "Keep on top" })
-                        .on_click(move |_, _, _| top(AppCommand::ToggleAlwaysOnTop)),
-                )
+                .when_some(update_tip, |d, tip| {
+                    d.child(
+                        Button::new("sd-update")
+                            .debug_selector(|| "sd-update".into())
+                            .primary()
+                            .small()
+                            .icon(IconName::CircleArrowUp)
+                            .tooltip(tip)
+                            .on_click(move |_, _, _| update(AppCommand::CheckUpdates)),
+                    )
+                })
                 .child(
                     Button::new("sd-settings")
                         .debug_selector(|| "sd-settings".into())
@@ -429,7 +424,15 @@ pub fn title_bar(status: String, on_top: bool, sink: &AppActionSink, p: &DeckPal
                         .icon(IconName::Settings)
                         .tooltip("Settings")
                         .on_click(move |_, _, _| settings(AppCommand::OpenSettings)),
-                ),
+                )
+                .child({
+                    let button = Button::new("sd-always-on-top").debug_selector(|| "sd-always-on-top".into());
+                    if on_top { button.primary() } else { button.ghost() }
+                        .small()
+                        .icon(IconName::Pin)
+                        .tooltip(if on_top { "Always on top: ON (click to turn off)" } else { "Keep window always on top" })
+                        .on_click(move |_, _, _| top(AppCommand::ToggleAlwaysOnTop))
+                }),
         )
 }
 
@@ -460,6 +463,9 @@ pub struct SessionDeckApp {
     pane_host: Option<Entity<PaneHost>>,
     pointer: Option<Entity<PointerFocus>>,
     reported_active: Option<String>,
+    window_visible_seen: Option<bool>,
+    status_seen: u64,
+    status_clear: Option<Task<()>>,
     settings_view: Entity<SettingsView>,
     modals: Entity<ModalsView>,
     _subscriptions: Vec<Subscription>,
@@ -488,6 +494,7 @@ impl SessionDeckApp {
             cx.observe_in(&state, window, |this, _, window, cx| {
                 this.follow_active_tab(window, cx);
                 this.follow_sidebar_width(window, cx);
+                this.clear_status_later(cx);
                 cx.notify();
             }),
             cx.observe_window_bounds(window, |this, _, cx| this.save_geometry_when_settled(cx)),
@@ -528,6 +535,7 @@ impl SessionDeckApp {
 
         cx.defer_in(window, move |_, _, _| apply_startup_window(&settings));
         let sidebar_width_seen = state.read(cx).sidebar_width;
+        let status_seen = state.read(cx).status_generation;
 
         Self {
             state,
@@ -545,6 +553,9 @@ impl SessionDeckApp {
             pane_host,
             pointer,
             reported_active: None,
+            window_visible_seen: None,
+            status_seen,
+            status_clear: None,
             settings_view,
             modals,
             _subscriptions: subscriptions,
@@ -614,6 +625,20 @@ impl SessionDeckApp {
         if shown.is_some_and(|shown| (shown - width).abs() > 0.5) {
             self.split.update(cx, |split, cx| split.resize_panel(0, px(width), window, cx));
         }
+    }
+
+    /// A status said through `set_status` goes after `STATUS_SHOWN_FOR`, unless another has replaced it by then.
+    fn clear_status_later(&mut self, cx: &mut Context<Self>) {
+        let generation = self.state.read(cx).status_generation;
+        if generation == self.status_seen {
+            return;
+        }
+        self.status_seen = generation;
+        let (sink, wait) = (self.sink.clone(), cx.background_executor().timer(state::STATUS_SHOWN_FOR));
+        self.status_clear = Some(cx.spawn(async move |_, _| {
+            wait.await;
+            sink(AppCommand::ClearStatus(generation));
+        }));
     }
 
     fn save_geometry_when_settled(&mut self, cx: &mut Context<Self>) {
@@ -697,13 +722,17 @@ impl SessionDeckApp {
 
     fn set_status(&self, message: String, cx: &mut Context<Self>) {
         self.state.update(cx, |s, cx| {
-            s.status_message = Some(message);
+            s.set_status(message);
             cx.notify();
         });
     }
 
     fn report_visibility(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let visible = platform::is_main_window_visible(WINDOW_TITLE);
+        if self.window_visible_seen != Some(visible) {
+            self.window_visible_seen = Some(visible);
+            (self.sink)(AppCommand::SetWindowVisible(visible));
+        }
         let request = self.state.read(cx).visibility(visible, visible && window.is_window_active());
         self.reported_active = Some(request.active_host_id.clone()).filter(|id| !id.is_empty());
         self.send(DaemonRequest::Visibility(request));
@@ -712,10 +741,12 @@ impl SessionDeckApp {
     fn quit(&mut self, cx: &mut Context<Self>) {
         self.quitting = true;
         self.remember_geometry(cx);
+        crate::views::chat::flush_drafts();
         cx.quit();
     }
 
     fn should_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        crate::views::chat::flush_drafts();
         if self.quitting || !self.shell_status.tray_active {
             self.quitting = true;
             self.remember_geometry(cx);
@@ -804,7 +835,10 @@ impl Render for SessionDeckApp {
             .text_color(p.fg)
             .font_family(theme::ui_font())
             .children(self.pointer.as_ref().map(PointerFocus::layer))
-            .child(title_bar(title_status(self.state.read(cx)), self.state.read(cx).settings.always_on_top, &self.sink, &p))
+            .child({
+                let s = self.state.read(cx);
+                title_bar(title_status(s), s.update_ready_tag.as_deref(), s.settings.always_on_top, &self.sink, &p)
+            })
             .child(div().flex_1().min_h_0().child(body))
             .when_some(overlay, |root, card| {
                 root.child(
@@ -945,6 +979,7 @@ mod tests {
 
     struct Bar {
         status: String,
+        update: Option<String>,
         width: Pixels,
         sink: AppActionSink,
         probe: Rc<Cell<bool>>,
@@ -959,18 +994,27 @@ mod tests {
                 .id("bar-probe")
                 .w(self.width)
                 .on_scroll(move |_, _, _| probe.set(true))
-                .child(title_bar(self.status.clone(), false, &self.sink, &p))
+                .child(title_bar(self.status.clone(), self.update.as_deref(), false, &self.sink, &p))
         }
     }
 
     fn bar_window<'a>(app: &'a mut TestAppContext, status: &str, width: f32) -> (Sent, Rc<Cell<bool>>, &'a mut VisualTestContext) {
+        bar_window_with(app, status, None, width)
+    }
+
+    fn bar_window_with<'a>(
+        app: &'a mut TestAppContext,
+        status: &str,
+        update: Option<&str>,
+        width: f32,
+    ) -> (Sent, Rc<Cell<bool>>, &'a mut VisualTestContext) {
         app.update(gpui_kit::init);
         let sent: Sent = Arc::default();
         let into = sent.clone();
         let sink: AppActionSink = Arc::new(move |cmd| into.lock().unwrap().push(cmd));
         let probe = Rc::new(Cell::new(false));
-        let (status, reached) = (status.to_string(), probe.clone());
-        let (_, cx) = app.add_window_view(move |_, _| Bar { status, width: px(width), sink, probe: reached });
+        let (status, reached, update) = (status.to_string(), probe.clone(), update.map(str::to_string));
+        let (_, cx) = app.add_window_view(move |_, _| Bar { status, update, width: px(width), sink, probe: reached });
         cx.run_until_parked();
         cx.update(|window, cx| {
             let _ = window.draw(cx);
@@ -987,7 +1031,7 @@ mod tests {
     #[test]
     fn the_title_bar_holds_the_name_status_and_three_actions_and_each_click_lands() {
         let mut app = TestAppContext::single();
-        let (sent, probe, cx) = bar_window(&mut app, "86 live · 3 unread", 900.);
+        let (sent, probe, cx) = bar_window_with(&mut app, "86 live · 3 unread", Some("v0.6.0"), 900.);
         let status = cx.debug_bounds("sd-title-status").expect("the status is in the bar");
         let actions = cx.debug_bounds("sd-title-actions").expect("the actions are in the bar");
         assert!(status.size.height <= px(34.) && actions.size.height <= px(34.), "one 34px bar");
@@ -1010,6 +1054,16 @@ mod tests {
         }
         let gap = point(cx.debug_bounds("sd-always-on-top").unwrap().left() - px(1.), actions.center().y);
         assert!(!reaches_the_drag_area(cx, &probe, gap), "nor does a press between two buttons move the window");
+        let [update, settings, on_top] = ["sd-update", "sd-settings", "sd-always-on-top"].map(|id| cx.debug_bounds(id).unwrap().left());
+        assert!(update < settings && settings < on_top, "update, settings, then on top");
+    }
+
+    #[test]
+    fn the_update_button_shows_only_while_an_update_is_ready() {
+        let mut app = TestAppContext::single();
+        let (_, _, cx) = bar_window(&mut app, "86 live · 3 unread", 900.);
+        assert!(cx.debug_bounds("sd-update").is_none(), "nothing to apply, no button");
+        assert!(cx.debug_bounds("sd-settings").is_some() && cx.debug_bounds("sd-always-on-top").is_some());
     }
 
     #[test]

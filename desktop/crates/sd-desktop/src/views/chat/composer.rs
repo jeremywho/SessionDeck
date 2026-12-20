@@ -28,7 +28,7 @@ use serde_json::{Map, Value, json};
 use super::blocks::{diff_box, small_button};
 use super::transcript::{CHAT_SIDE_PADDING, COMPOSER_BOTTOM_PAD, COMPOSER_TOP_PAD, ago, chat_body};
 use super::{ChatView, keep_draft, now_ms};
-use crate::theme::{DeckPalette, mono_font, with_alpha};
+use crate::theme::{DeckPalette, chat_mono_font, with_alpha};
 
 pub const MAX_FILE_BYTES: u64 = 20 * 1024 * 1024;
 /// The chat host revision that first took PDF documents.
@@ -1525,8 +1525,8 @@ impl ChatView {
                     .rounded(rems(0.375))
                     .when(selected, |d| d.bg(p.chat_tint_strong))
                     .hover(|s| s.bg(p.chat_tint))
-                    .child(div().text_sm().font_family(mono_font()).text_color(p.chat_fg).child(format!("/{}", c.name)))
-                    .when(!c.hint.is_empty(), |d| d.child(div().text_xs().font_family(mono_font()).text_color(p.chat_fg3).child(c.hint.clone())))
+                    .child(div().text_sm().font_family(chat_mono_font()).text_color(p.chat_fg).child(format!("/{}", c.name)))
+                    .when(!c.hint.is_empty(), |d| d.child(div().text_xs().font_family(chat_mono_font()).text_color(p.chat_fg3).child(c.hint.clone())))
                     .child(div().min_w_0().flex_1().truncate().text_xs().text_color(p.chat_fg2).child(c.description.clone()))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.composer.slash.selected = i;

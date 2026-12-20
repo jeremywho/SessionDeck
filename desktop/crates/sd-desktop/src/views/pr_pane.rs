@@ -1,20 +1,31 @@
+use std::cell::Cell;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use gpui_kit::prelude::*;
+use gpui_kit::component::scroll::Scrollbar;
 use gpui_kit::{
-    AnyElement, Context, Div, Entity, FontFeatures, FontWeight, Hsla, SharedString, Subscription, Task, Window, div,
-    px,
+    AnyElement, Context, Div, Entity, FontFeatures, FontWeight, Hsla, ScrollHandle, SharedString, Subscription, Task,
+    Window, canvas, div, px,
 };
 use sd_protocol::{Board, BoardAgent, BoardRow, BoardSection};
 
-use super::modals::{Tone, button, dot, pill, tip};
+use super::modals::{Tone, button, dot, tip};
 use crate::state::{AppActionSink, AppCommand, AppState};
 use crate::theme::DeckPalette;
 
 const TICK: Duration = Duration::from_secs(10);
 const GH_INSTALL_URL: &str = "https://cli.github.com";
+/// Where prs.css's `@container (max-width: 420px)` takes over.
+pub const NARROW_AT: f32 = 420.0;
+
+/// Whether a pane this wide drops the repo label and lets the second line wrap; a pane not yet
+/// laid out (width 0) is not narrow.
+pub fn is_narrow(width: f32) -> bool {
+    width > 0.0 && width <= NARROW_AT
+}
 
 pub fn parse_time(iso: &str) -> Option<DateTime<Utc>> {
     DateTime::parse_from_rfc3339(iso.trim()).ok().map(|t| t.with_timezone(&Utc))
@@ -108,26 +119,26 @@ pub fn repo_label(repo: &str) -> &str {
 
 fn ci_color(ci: &str, p: &DeckPalette) -> Hsla {
     match ci {
-        "success" => p.green,
-        "pending" => p.amber,
-        "failure" => p.red,
+        "success" => p.pr_green,
+        "pending" => p.pr_amber,
+        "failure" => p.pr_red,
         _ => p.fg3,
     }
 }
 
 fn band_color(band: i32, p: &DeckPalette) -> Hsla {
     match band {
-        1 => p.red,
-        2 => p.amber,
-        4 => p.green,
+        1 => p.pr_red,
+        2 => p.pr_amber,
+        4 => p.pr_green,
         _ => p.fg2,
     }
 }
 
 fn agent_state_color(state: &str, p: &DeckPalette) -> Hsla {
     match state.to_ascii_lowercase().as_str() {
-        "awaiting" => p.amber,
-        "error" => p.red,
+        "awaiting" => p.pr_amber,
+        "error" => p.pr_red,
         _ => p.fg3,
     }
 }
@@ -139,6 +150,8 @@ fn tabular() -> FontFeatures {
 pub struct PrPaneView {
     state: Entity<AppState>,
     sink: AppActionSink,
+    scroll: ScrollHandle,
+    width: Rc<Cell<f32>>,
     _state_changed: Subscription,
     _tick: Task<()>,
 }
@@ -154,7 +167,7 @@ impl PrPaneView {
                 }
             }
         });
-        Self { state, sink, _state_changed, _tick }
+        Self { state, sink, scroll: ScrollHandle::new(), width: Rc::new(Cell::new(0.0)), _state_changed, _tick }
     }
 
     pub fn state(&self) -> &Entity<AppState> {
@@ -170,29 +183,46 @@ impl PrPaneView {
         move |_, _| sink(cmd.clone())
     }
 
-    fn header(&self, board: &Board, now: DateTime<Utc>, p: &DeckPalette) -> Div {
-        let ok = board.status == "ok";
+    /// Records the pane's width as it is laid out, and draws again when that crosses `NARROW_AT`.
+    fn width_recorder(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let width = self.width.clone();
+        let entity = cx.entity_id();
+        canvas(
+            move |bounds, _, cx| {
+                let now = f32::from(bounds.size.width);
+                if is_narrow(width.replace(now)) != is_narrow(now) {
+                    cx.notify(entity);
+                }
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .inset_0()
+    }
+
+    fn header(&self, board: &Board, now: DateTime<Utc>, p: &DeckPalette) -> Option<Div> {
+        if board.status != "ok" {
+            return None;
+        }
         let stale = is_stale(board, now);
         let mut updated = div()
             .id("sd-prs-updated")
             .text_xs()
-            .text_color(if stale { p.amber } else { p.fg3 })
+            .text_color(if stale { p.pr_amber } else { p.fg3 })
             .child(format!("Updated {}", ago(board.fetched_at.as_deref(), now)));
         if !board.error.is_empty() {
             updated = updated.tooltip(tip(board.error.clone()));
         }
-        div()
-            .flex()
-            .items_center()
-            .gap_2()
-            .pb_2()
-            .when(ok, |d| {
-                d.child(div().font_weight(FontWeight::SEMIBOLD).child(format!("{} open", board.total)))
-                    .child(div().flex_1())
-                    .child(updated)
-            })
-            .when(!ok, |d| d.child(div().flex_1()))
-            .child(button("sd-prs-refresh", "Refresh", Tone::Ghost, true, self.send(AppCommand::RefreshPrs)))
+        Some(
+            div()
+                .flex()
+                .items_baseline()
+                .gap_2()
+                .pb_2()
+                .child(div().font_weight(FontWeight::SEMIBOLD).child(format!("{} open", board.total)))
+                .child(div().flex_1())
+                .child(updated),
+        )
     }
 
     fn note(&self, body: AnyElement, retry: bool, p: &DeckPalette) -> Div {
@@ -277,13 +307,13 @@ impl PrPaneView {
             )
     }
 
-    fn agent(&self, key: &str, i: usize, a: &BoardAgent, p: &DeckPalette) -> Div {
+    fn agent(&self, key: &str, i: usize, a: &BoardAgent, narrow: bool, p: &DeckPalette) -> Div {
         let id = SharedString::from(format!("sd-prs-agent-{key}-{i}"));
         let name = if a.clickable {
             let focus = self.send(AppCommand::FocusSessionById(a.session_id.clone()));
             div()
                 .id(id)
-                .text_color(p.blue)
+                .text_color(p.pr_blue)
                 .cursor_pointer()
                 .hover(|s| s.underline())
                 .when(!a.tip.is_empty(), |d| d.tooltip(tip(a.tip.clone())))
@@ -292,16 +322,13 @@ impl PrPaneView {
         } else {
             div().id(id).text_color(p.fg2).when(!a.tip.is_empty(), |d| d.tooltip(tip(a.tip.clone()))).child(a.name.clone())
         };
-        div()
-            .flex()
-            .flex_none()
-            .gap_1()
+        shrink(div().flex().gap_1(), narrow)
             .child(name)
             .child(div().text_color(agent_state_color(&a.state, p)).child(state_word(&a.state)))
             .when(a.via_codex, |d| d.child(div().text_color(p.fg3).child("via Codex")))
     }
 
-    fn row(&self, r: &BoardRow, now: DateTime<Utc>, p: &DeckPalette, out: &mut Vec<AnyElement>) {
+    fn row(&self, r: &BoardRow, now: DateTime<Utc>, narrow: bool, p: &DeckPalette, out: &mut Vec<AnyElement>) {
         let first = out.is_empty();
         let key = r.key.clone();
         let series = r.is_series();
@@ -362,8 +389,8 @@ impl PrPaneView {
             .min_w_0()
             .child(ci)
             .child(title)
-            .when(!r.marker.is_empty(), |d| d.child(pill(format!("cross-{}", r.marker), p.fg2, p.badge_bg)))
-            .child(div().flex_none().text_xs().text_color(p.fg3).child(repo_label(&r.repo).to_string()));
+            .when(!r.marker.is_empty(), |d| d.child(div().flex_none().text_xs().text_color(p.fg3).child(r.marker.clone())))
+            .when(!narrow, |d| d.child(div().flex_none().text_xs().text_color(p.fg3).child(repo_label(&r.repo).to_string())));
 
         let mut line2 = div()
             .flex()
@@ -375,30 +402,25 @@ impl PrPaneView {
             .pl(px(18.))
             .text_xs()
             .child(
-                div()
-                    .id(SharedString::from(format!("sd-prs-action-{key}")))
-                    .flex_none()
+                shrink(div().id(SharedString::from(format!("sd-prs-action-{key}"))), narrow)
                     .text_color(band_color(r.band, p))
                     .when(!r.action_tip.is_empty(), |d| d.tooltip(tip(r.action_tip.clone())))
                     .child(r.action.clone()),
             );
         for (i, a) in r.agents.iter().enumerate() {
-            line2 = line2.child(self.agent(&key, i, a, p));
+            line2 = line2.child(self.agent(&key, i, a, narrow, p));
         }
         if !r.local.is_empty() {
             line2 = line2.child(
-                div()
-                    .id(SharedString::from(format!("sd-prs-local-{key}")))
-                    .flex_none()
-                    .text_color(p.amber)
+                shrink(div().id(SharedString::from(format!("sd-prs-local-{key}"))), narrow)
+                    .text_color(p.pr_amber)
                     .when(!r.local_tip.is_empty(), |d| d.tooltip(tip(r.local_tip.clone())))
                     .child(r.local.clone()),
             );
         }
         line2 = line2.child(
-            div()
-                .ml_auto()
-                .flex_none()
+            shrink(div(), narrow)
+                .when(!narrow, |d| d.ml_auto())
                 .text_color(p.fg3)
                 .font_features(tabular())
                 .child(age_text(&r.created_at, r.last_commit_at.as_deref(), now)),
@@ -408,17 +430,23 @@ impl PrPaneView {
             div()
                 .py(px(6.))
                 .pl(px(r.depth.max(0) as f32 * 20.))
-                .when(!first, |d| d.border_t_1().border_color(p.border))
+                .when(!first, |d| d.border_t_1().border_color(p.pr_line))
                 .child(line1)
                 .child(line2)
                 .into_any_element(),
         );
         if series && r.expanded {
             for m in &r.members {
-                self.row(m, now, p, out);
+                self.row(m, now, narrow, p, out);
             }
         }
     }
+}
+
+/// A line-two part that keeps its width, or, in a narrow pane, gives way and wraps
+/// (`.prs-line2 > * { flex: 0 1 auto; min-width: 0 }`).
+fn shrink<E: Styled>(e: E, narrow: bool) -> E {
+    if narrow { e.flex_initial().min_w_0() } else { e.flex_none() }
 }
 
 impl Render for PrPaneView {
@@ -426,35 +454,44 @@ impl Render for PrPaneView {
         let p = DeckPalette::get(cx);
         let now = Utc::now();
         let board = self.state.read(cx).prs.clone();
-        let mut pane = div()
-            .id("sd-prs")
+        let narrow = is_narrow(self.width.get());
+        let mut body = div()
+            .id("sd-prs-body")
             .size_full()
             .overflow_y_scroll()
+            .track_scroll(&self.scroll)
             .px(px(14.))
             .pt_2()
             .pb_4()
-            .bg(p.window_bg)
-            .text_color(p.fg)
-            .text_sm()
-            .child(self.header(&board, now, &p));
+            .children(self.header(&board, now, &p));
         for w in &board.warnings {
-            pane = pane.child(div().pb_2().text_xs().text_color(p.amber).child(w.clone()));
+            body = body.child(div().pb_2().text_xs().text_color(p.pr_amber).child(w.clone()));
         }
         if let Some(note) = self.status_note(&board, &p) {
-            return pane.child(note);
-        }
-        for section in &board.sections {
-            pane = pane.child(self.section_header(section, &p));
-            if section.collapsed {
-                continue;
+            body = body.child(note);
+        } else {
+            for section in &board.sections {
+                body = body.child(self.section_header(section, &p));
+                if section.collapsed {
+                    continue;
+                }
+                let mut rows = Vec::new();
+                for r in &section.rows {
+                    self.row(r, now, narrow, &p, &mut rows);
+                }
+                body = body.children(rows);
             }
-            let mut rows = Vec::new();
-            for r in &section.rows {
-                self.row(r, now, &p, &mut rows);
-            }
-            pane = pane.children(rows);
         }
-        pane
+        div()
+            .id("sd-prs")
+            .relative()
+            .size_full()
+            .bg(p.terminal_bg)
+            .text_color(p.fg)
+            .text_sm()
+            .child(self.width_recorder(cx))
+            .child(body)
+            .child(Scrollbar::vertical(&self.scroll))
     }
 }
 
@@ -563,6 +600,15 @@ mod tests {
         assert_eq!(section_count(&BoardSection { count: 4, ..BoardSection::default() }), "4");
         assert_eq!(repo_label("trainerroad/TrainerRoadWeb"), "TrainerRoadWeb");
         assert_eq!(repo_label("solo"), "solo");
+    }
+
+    #[test]
+    fn a_pane_at_most_420_pixels_wide_is_narrow_as_prs_css_has_it() {
+        assert!(!is_narrow(0.0), "a pane not laid out yet keeps the wide layout");
+        assert!(is_narrow(300.0));
+        assert!(is_narrow(420.0));
+        assert!(!is_narrow(420.5));
+        assert!(!is_narrow(900.0));
     }
 
     #[test]

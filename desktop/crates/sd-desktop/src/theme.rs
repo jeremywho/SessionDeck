@@ -1,8 +1,8 @@
 
-use std::sync::OnceLock;
+use std::sync::{OnceLock, RwLock};
 
 use gpui_kit::component::{Theme, ThemeMode};
-use gpui_kit::{App, Global, Hsla, Window, rgb};
+use gpui_kit::{App, Global, Hsla, SharedString, Window, rgb};
 
 /// The WPF deck's and the WebView chat's families, best first; the last of each is bundled and always loaded.
 pub const UI_FONT_CHAIN: [&str; 3] = ["Segoe UI Variable Text", "Segoe UI", BUNDLED_UI_FONT];
@@ -44,6 +44,28 @@ pub fn ui_font() -> &'static str {
 
 pub fn mono_font() -> &'static str {
     FONTS.get().map_or(BUNDLED_MONO_FONT, |f| f.mono)
+}
+
+static CHAT_MONO: RwLock<Option<SharedString>> = RwLock::new(None);
+
+/// The settings' terminal font when the text system has it, as the WebView chat drew code in the terminal's font;
+/// `None` (the deck's own mono family) for a blank or missing one, since GPUI panics on a family it cannot find.
+pub fn pick_chat_mono(preferred: &str, installed: &[String]) -> Option<String> {
+    let preferred = preferred.trim();
+    (!preferred.is_empty() && installed.iter().any(|name| name == preferred)).then(|| preferred.to_string())
+}
+
+/// Takes the settings' terminal font for code in chats, checked against the installed families.
+pub fn set_chat_mono(preferred: &str, cx: &App) {
+    let picked = pick_chat_mono(preferred, &cx.text_system().all_font_names()).map(SharedString::from);
+    if let Ok(mut font) = CHAT_MONO.write() {
+        *font = picked;
+    }
+}
+
+/// The family code is drawn in inside a chat.
+pub fn chat_mono_font() -> SharedString {
+    CHAT_MONO.read().ok().and_then(|font| font.clone()).unwrap_or_else(|| mono_font().into())
 }
 
 fn hex(v: u32) -> Hsla {
@@ -105,6 +127,12 @@ pub struct DeckPalette {
     pub chat_green: Hsla,
     pub chat_tint: Hsla,
     pub chat_tint_strong: Hsla,
+
+    pub pr_red: Hsla,
+    pub pr_amber: Hsla,
+    pub pr_green: Hsla,
+    pub pr_blue: Hsla,
+    pub pr_line: Hsla,
 }
 
 impl Global for DeckPalette {}
@@ -162,6 +190,11 @@ impl DeckPalette {
             chat_green,
             chat_tint: with_alpha(chat_fg, 0.09),
             chat_tint_strong: with_alpha(chat_fg, 0.16),
+            pr_red: hex(0xf2555a),
+            pr_amber: hex(0xe5b84f),
+            pr_green: hex(0x5bc46b),
+            pr_blue: hex(0x7fb3ff),
+            pr_line: with_alpha(hex(0x8a8d93), 0.22),
         }
     }
 
@@ -217,6 +250,11 @@ impl DeckPalette {
             chat_green,
             chat_tint: with_alpha(chat_fg, 0.09),
             chat_tint_strong: with_alpha(chat_fg, 0.16),
+            pr_red: hex(0xc62828),
+            pr_amber: hex(0x9a6b00),
+            pr_green: hex(0x2e7d32),
+            pr_blue: hex(0x1e5bc6),
+            pr_line: with_alpha(hex(0x000000), 0.12),
         }
     }
 
@@ -441,5 +479,15 @@ mod tests {
         assert_eq!(pick_fonts(&[]), DeckFonts { ui: BUNDLED_UI_FONT, mono: BUNDLED_MONO_FONT });
         assert_eq!(UI_FONT_CHAIN.last(), Some(&BUNDLED_UI_FONT));
         assert_eq!(MONO_FONT_CHAIN.last(), Some(&BUNDLED_MONO_FONT));
+    }
+
+    #[test]
+    fn chat_code_takes_the_terminal_font_only_when_it_is_installed() {
+        let installed = names(&["Cascadia Code", "CaskaydiaCove NF", "JetBrains Mono"]);
+        assert_eq!(pick_chat_mono("CaskaydiaCove NF", &installed).as_deref(), Some("CaskaydiaCove NF"));
+        assert_eq!(pick_chat_mono("  JetBrains Mono ", &installed).as_deref(), Some("JetBrains Mono"), "the setting is trimmed");
+        assert_eq!(pick_chat_mono("Fira Code", &installed), None, "a family that is not there would panic GPUI");
+        assert_eq!(pick_chat_mono("", &installed), None);
+        assert_eq!(pick_chat_mono("cascadia code", &installed), None, "names match as the text system lists them");
     }
 }

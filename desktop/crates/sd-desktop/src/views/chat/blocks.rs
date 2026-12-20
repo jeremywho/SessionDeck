@@ -18,7 +18,7 @@ use sd_chat_core::slash::is_open_board_hint;
 use super::transcript::{CHAT_LINE_HEIGHT, CODE_LINE_HEIGHT, full_time};
 use super::{ChatView, copy_text, now_ms, was_copied};
 use crate::state::AppCommand;
-use crate::theme::{DeckPalette, mono_font, with_alpha};
+use crate::theme::{DeckPalette, chat_mono_font, with_alpha};
 
 const BOX_MOST: f32 = 340.0;
 
@@ -175,7 +175,7 @@ pub(super) fn chat_markdown_style(p: &DeckPalette, on_raised: bool) -> TextViewS
                 .bg(code_bg)
                 .border_0()
                 .rounded(rems(0.625))
-                .font_family(mono_font())
+                .font_family(chat_mono_font())
                 .text_size(rems(0.875))
                 .line_height(relative(CODE_LINE_HEIGHT))
                 .px(rems(0.875))
@@ -184,7 +184,7 @@ pub(super) fn chat_markdown_style(p: &DeckPalette, on_raised: bool) -> TextViewS
         )
         .with_inline_code(HighlightStyle { background_color: Some(p.chat_tint), ..Default::default() })
         .with_inline_code_style(
-            StyleRefinement::default().font_family(mono_font()).text_size(rems(0.88)).bg(p.chat_tint).rounded(rems(0.3125)).px(rems(0.3125)).py(rems(0.0625)),
+            StyleRefinement::default().font_family(chat_mono_font()).text_size(rems(0.88)).bg(p.chat_tint).rounded(rems(0.3125)).px(rems(0.3125)).py(rems(0.0625)),
         )
         .with_blockquote_style(StyleRefinement::default().border_l(px(3.)).border_color(p.chat_edge).pl(rems(0.875)).py(rems(0.125)).text_color(p.chat_fg2))
         .with_table(table)
@@ -271,7 +271,7 @@ fn mono_box(id: impl Into<SharedString>, text: String, error: bool, p: &DeckPale
         .bg(p.chat_raised)
         .px(rems(0.75))
         .py(rems(0.625))
-        .font_family(mono_font())
+        .font_family(chat_mono_font())
         .text_size(rems(0.8125))
         .line_height(relative(CODE_LINE_HEIGHT))
         .text_color(p.chat_fg2)
@@ -301,7 +301,7 @@ pub(super) fn diff_box(id: impl Into<SharedString>, lines: &[DiffLine], truncate
                 .rounded(rems(0.625))
                 .bg(p.chat_raised)
                 .py(rems(0.5))
-                .font_family(mono_font())
+                .font_family(chat_mono_font())
                 .text_size(rems(0.8125))
                 .line_height(relative(CODE_LINE_HEIGHT))
                 .child(div().flex().flex_col().min_w_full().children(rows)),
@@ -663,7 +663,7 @@ impl ChatView {
                             .flex_1()
                             .truncate()
                             .text_color(p.chat_fg2)
-                            .when(!plain, |d| d.font_family(mono_font()).text_size(rems(0.83)))
+                            .when(!plain, |d| d.font_family(chat_mono_font()).text_size(rems(0.83)))
                             .child(summary),
                     )
                     .children(word)
@@ -706,7 +706,7 @@ impl ChatView {
                     .flex_1()
                     .truncate()
                     .text_color(p.chat_fg2)
-                    .when(!tool.brief_is_prose, |d| d.font_family(mono_font()).text_size(rems(0.83)))
+                    .when(!tool.brief_is_prose, |d| d.font_family(chat_mono_font()).text_size(rems(0.83)))
                     .child(tool.brief.clone()),
             )
             .when_some(live, |d, live| {

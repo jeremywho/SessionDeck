@@ -22,7 +22,7 @@ use crate::theme::DeckPalette;
 pub type PaneRenderer = Arc<dyn Fn(&TabItem, &mut Window, &mut App) -> AnyElement + Send + Sync>;
 
 pub const EDGE_WIDTH: f32 = 28.0;
-pub const DIVIDER_WIDTH: f32 = 4.0;
+pub const DIVIDER_WIDTH: f32 = 7.0;
 pub const STRIP_HEIGHT: f32 = 36.0;
 pub const FLY_HEAD_HEIGHT: f32 = STRIP_HEIGHT;
 pub const FLYOUT_GRACE: Duration = Duration::from_millis(450);
@@ -32,6 +32,7 @@ pub const FLYOUT_DEFAULT_SHARE: f64 = 0.4;
 pub const EMPTY_HINT: &str = "Open a session from the list or click + to start a new one";
 pub const DEFAULT_LAUNCH_PROVIDER: &str = "Agy";
 const EDGE_LABEL_CHARS: usize = 15;
+pub const RESTART_NOT_READY: &str = "The session has not reported an id to resume yet";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MarkTone {
@@ -58,23 +59,29 @@ pub struct TabLook {
     pub title: Hsla,
 }
 
-/// The tab the deck is on, the tab a column shows while another column has the deck, and every other tab.
+/// `DeckPane.xaml`: the tab a column shows is raised, and the one the deck is on keeps that fill with a blue edge.
+/// Every live title is in the full ink, as WPF draws them.
 pub fn tab_look(active: bool, foreground: bool, exited: bool, p: &DeckPalette) -> TabLook {
     let (fill, border) = if foreground {
-        (Some(p.row_front), p.blue)
+        (Some(p.surface2), p.blue)
     } else if active {
-        (Some(p.surface2), p.border2)
+        (Some(p.surface2), p.border)
     } else {
         (None, gpui_kit::transparent_black())
     };
-    let title = if exited {
-        p.fg3
-    } else if active {
-        p.fg
-    } else {
-        p.fg2
-    };
-    TabLook { fill, border, title }
+    TabLook { fill, border, title: if exited { p.fg3 } else { p.fg } }
+}
+
+/// What a tab's tooltip says, as `DeckTab.Tooltip`.
+pub fn tab_tooltip(tab: &TabItem, info: &TabInfo) -> String {
+    let title = if tab.title.is_empty() { "Session" } else { tab.title.as_str() };
+    let session_id = if info.session_id.is_empty() { tab.session_id.as_str() } else { info.session_id.as_str() };
+    let chat = if tab.is_chat() { " chat" } else { "" };
+    let profile = if info.profile.is_empty() { String::new() } else { format!(" as {}", info.profile) };
+    format!(
+        "{title}\n{}\n{}{chat}{profile} · session {session_id}\nhost pid {} · child pid {}",
+        info.cwd, tab.provider, info.host_pid, info.child_pid
+    )
 }
 
 pub fn mark_color(tone: MarkTone, exited: bool, p: &DeckPalette) -> Hsla {
@@ -187,6 +194,41 @@ fn clipped_chars(label: &str, most: usize) -> Vec<String> {
     let mut out: Vec<String> = chars[..most - 1].iter().map(|c| c.to_string()).collect();
     out.push("…".to_string());
     out
+}
+
+/// Every tab's full title, one a line, so a label cut short on the edge is still readable.
+pub fn edge_tooltip(is_pr_pane: bool, tabs: &[TabItem]) -> String {
+    if is_pr_pane {
+        return "Pull requests".to_string();
+    }
+    let titles: Vec<&str> = tabs.iter().map(|t| if t.title.is_empty() { "Session" } else { t.title.as_str() }).collect();
+    if titles.is_empty() { "Sessions".to_string() } else { titles.join("\n") }
+}
+
+/// The column's hairline, after `deck.html`: dim at rest, brighter while hovered or while any divider is held,
+/// and the accent on the one being dragged.
+pub const DIVIDER_REST_OPACITY: f32 = 0.45;
+pub const DIVIDER_HOVER_OPACITY: f32 = 0.9;
+
+pub fn divider_line(held: bool, any_held: bool, p: &DeckPalette) -> (Hsla, f32) {
+    if held {
+        (p.accent, 1.0)
+    } else if any_held {
+        (p.fg3, DIVIDER_HOVER_OPACITY)
+    } else {
+        (p.fg3, DIVIDER_REST_OPACITY)
+    }
+}
+
+/// A PR column takes tabs only beside it, never into it, so a drop that lands in no edge goes to its right.
+pub fn pr_strip_side(side: DropSide) -> DropSide {
+    if side == DropSide::Left { DropSide::Left } else { DropSide::Right }
+}
+
+/// The bar a dragged tab would land beside: the hovered tab's left edge, or its right edge past its middle.
+fn insertion_bar(after: bool, p: &DeckPalette) -> impl IntoElement {
+    let bar = div().debug_selector(|| "sd-tab-insert".into()).absolute().top(px(2.)).bottom(px(2.)).w(px(2.)).rounded(px(1.)).bg(p.blue);
+    if after { bar.right(px(-3.)) } else { bar.left(px(-3.)) }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -302,6 +344,8 @@ pub enum MenuEntry {
     Separator,
     /// An item with no commands is shown disabled.
     Item { label: SharedString, commands: Vec<AppCommand> },
+    /// Shown disabled, saying why when hovered.
+    Unavailable { label: SharedString, why: SharedString },
 }
 
 fn item(label: impl Into<SharedString>, commands: Vec<AppCommand>) -> MenuEntry {
@@ -312,16 +356,23 @@ fn copy(text: &str) -> Vec<AppCommand> {
     if text.is_empty() { Vec::new() } else { vec![AppCommand::CopyText(text.to_string())] }
 }
 
-pub fn tab_menu(tab: &TabItem, group_idx: usize, session_id: &str, cwd: &str) -> Vec<MenuEntry> {
+pub fn tab_menu(tab: &TabItem, group_idx: usize, info: &TabInfo) -> Vec<MenuEntry> {
     use AppCommand as C;
     let h = || tab.host_id.clone();
+    let restart_label = "Restart session (resume on the installed CLI)";
+    let restart = if info.can_restart {
+        item(restart_label, vec![C::RestartSession(h())])
+    } else {
+        MenuEntry::Unavailable { label: restart_label.into(), why: RESTART_NOT_READY.into() }
+    };
+    let (session_id, cwd) = (info.session_id.as_str(), info.cwd.as_str());
     vec![
         item("Close tab", vec![C::CloseTab(h())]),
         item("Close & end session", vec![C::EndSession(h())]),
         MenuEntry::Separator,
         item("Close other tabs", vec![C::CloseOtherTabs(h())]),
-        item("Close all tabs", vec![C::CloseAllTabsInGroup(group_idx)]),
-        item("Restart session (resume on the installed CLI)", vec![C::RestartSession(h())]),
+        item("Close all tabs", vec![C::CloseAllTabs]),
+        restart,
         MenuEntry::Separator,
         item("Split right", vec![C::SplitTabRight(h())]),
         item("Unpin column", vec![C::UnpinGroup(group_idx)]),
@@ -436,7 +487,24 @@ fn build_menu(menu: PopupMenu, entries: &[MenuEntry], sink: &AppActionSink) -> P
                 PopupMenuItem::new(label.clone()).disabled(commands.is_empty()).on_click(move |_, _, _| send(&sink, &commands)),
             )
         }
+        MenuEntry::Unavailable { label, why } => menu.item(unavailable_item(label.clone(), why.clone())),
     })
+}
+
+/// A disabled menu row with a tooltip: gpui's own item takes no tooltip, so the row is drawn here.
+pub fn unavailable_item(label: SharedString, why: SharedString) -> PopupMenuItem {
+    PopupMenuItem::element(move |_, cx| {
+        let fg3 = DeckPalette::get(cx).fg3;
+        let selector = format!("sd-unavailable-{label}");
+        div()
+            .id(SharedString::from(selector.clone()))
+            .debug_selector(|| selector)
+            .w_full()
+            .text_color(fg3)
+            .tooltip(tip(why.clone()))
+            .child(label.clone())
+    })
+    .disabled(true)
 }
 
 fn menu_of(
@@ -521,6 +589,33 @@ impl ColumnView {
     }
 }
 
+/// What a tab's tooltip and menu need from its session's row.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TabInfo {
+    pub session_id: String,
+    pub cwd: String,
+    pub profile: String,
+    pub host_pid: i32,
+    pub child_pid: i32,
+    pub can_restart: bool,
+}
+
+impl TabInfo {
+    pub fn of(tab: &TabItem, row: Option<&sd_protocol::DesktopSessionEntry>) -> Self {
+        match row {
+            Some(s) => Self {
+                session_id: s.session_id.clone(),
+                cwd: s.cwd.clone(),
+                profile: s.profile.clone(),
+                host_pid: s.host_pid,
+                child_pid: s.child_pid,
+                can_restart: s.can_restart,
+            },
+            None => Self { session_id: tab.session_id.clone(), ..Self::default() },
+        }
+    }
+}
+
 struct DeckSnapshot {
     pinned: Vec<ColumnView>,
     unpinned: Vec<ColumnView>,
@@ -532,7 +627,7 @@ struct DeckSnapshot {
     heretic_available: bool,
     accounts: Vec<ClaudeProfileDto>,
     folders: Vec<String>,
-    sessions: Vec<(String, String, String)>,
+    sessions: HashMap<String, TabInfo>,
 }
 
 impl DeckSnapshot {
@@ -557,8 +652,9 @@ impl DeckSnapshot {
             state.deck.unpinned().into_iter().map(|(gi, g)| column(usize::MAX, gi, g)).collect();
         let sessions = pinned
             .iter()
+            .chain(unpinned.iter())
             .flat_map(|c| c.tabs.iter())
-            .filter_map(|t| state.session(&t.host_id).map(|s| (t.host_id.clone(), s.session_id.clone(), s.cwd.clone())))
+            .map(|t| (t.host_id.clone(), TabInfo::of(t, state.session(&t.host_id))))
             .collect();
         Self {
             pinned,
@@ -575,12 +671,8 @@ impl DeckSnapshot {
         }
     }
 
-    fn session_of(&self, tab: &TabItem) -> (String, String) {
-        self.sessions
-            .iter()
-            .find(|(h, _, _)| *h == tab.host_id)
-            .map(|(_, s, c)| (s.clone(), c.clone()))
-            .unwrap_or_else(|| (tab.session_id.clone(), String::new()))
+    fn info_of(&self, tab: &TabItem) -> TabInfo {
+        self.sessions.get(&tab.host_id).cloned().unwrap_or_else(|| TabInfo::of(tab, None))
     }
 
     fn launch_menu<'a>(&'a self, group_idx: Option<usize>, column_active: Option<&'a str>) -> LaunchMenu<'a> {
@@ -858,16 +950,12 @@ impl DeckView {
         let foreground = is_active && snap.focused == Some(gi);
         let (glyph, tone) = provider_mark(&tab.provider);
         let group: SharedString = format!("sd-tab-group-{}", tab.host_id).into();
-        let (session_id, cwd) = snap.session_of(tab);
+        let info = snap.info_of(tab);
         let title: SharedString = if tab.title.is_empty() { "Session".into() } else { tab.title.clone().into() };
-        let tooltip = format!(
-            "{title}\n{cwd}\n{}{} · session {session_id}",
-            tab.provider,
-            if tab.is_chat() { " chat" } else { "" }
-        );
+        let tooltip = tab_tooltip(tab, &info);
         let TabLook { fill, border, title: title_color } = tab_look(is_active, foreground, tab.exited, p);
         let (activate, middle, close, moved) = (self.sink.clone(), self.sink.clone(), self.sink.clone(), self.sink.clone());
-        let drop_border = p.blue;
+        let insert_after = self.tab_target.as_ref().filter(|(h, _)| *h == tab.host_id).map(|(_, after)| *after);
         let (h4, h5) = (tab.host_id.clone(), tab.host_id.clone());
         let column_hosts: Vec<String> = col.tabs.iter().map(|t| t.host_id.clone()).collect();
         let (h1, h2, h3) = (tab.host_id.clone(), tab.host_id.clone(), tab.host_id.clone());
@@ -882,7 +970,7 @@ impl DeckView {
             .justify_center()
             .rounded(px(4.))
             .text_xs()
-            .text_color(if is_active { p.fg2 } else { gpui_kit::transparent_black() })
+            .text_color(if is_active { p.fg2 } else { p.fg3 })
             .group_hover(group.clone(), |s| s.text_color(p.fg2))
             .hover(|s| s.bg(p.chat_tint_strong).text_color(p.fg))
             .tooltip(tip("Close tab (session keeps running) — middle-click also closes"))
@@ -896,6 +984,7 @@ impl DeckView {
             .id(SharedString::from(selector.clone()))
             .debug_selector(|| selector)
             .group(group.clone())
+            .relative()
             .flex_none()
             .flex()
             .items_center()
@@ -916,7 +1005,6 @@ impl DeckView {
                     .truncate()
                     .text_size(px(12.5))
                     .text_color(title_color)
-                    .when(!is_active && !tab.exited, |d| d.group_hover(group, |s| s.text_color(p.fg)))
                     .child(title.clone()),
             )
             .when(tab.exited, |d| d.child(div().text_size(px(10.)).text_color(p.fg3).child("exited")))
@@ -927,8 +1015,8 @@ impl DeckView {
                 cx.stop_propagation();
                 middle(AppCommand::CloseTab(h2.clone()));
             })
+            .when_some(insert_after, |d, after| d.child(insertion_bar(after, p)))
             .on_drag(dragged, |drag, _, _, cx| cx.new(|_| drag.clone()))
-            .drag_over::<DraggedTab>(move |s, _, _, _| s.border_color(drop_border))
             .on_drag_move::<DraggedTab>(cx.listener(move |this, e: &DragMoveEvent<DraggedTab>, _, cx| {
                 this.track_tab(&h4, e.event.position, e.bounds, cx)
             }))
@@ -939,7 +1027,7 @@ impl DeckView {
                 let to = tab_drop_index(from, index, after);
                 moved(AppCommand::MoveTab { host_id: drag.host_id.clone(), group_idx: gi, index: to });
             }))
-            .context_menu(menu_of(tab_menu(tab, gi, &session_id, &cwd), self.sink.clone()))
+            .context_menu(menu_of(tab_menu(tab, gi, &info), self.sink.clone()))
             .into_any_element()
     }
 
@@ -953,7 +1041,7 @@ impl DeckView {
             .items_center()
             .bg(p.titlebar_bg)
             .border_b_1()
-            .border_color(p.border2)
+            .border_color(p.border)
     }
 
     fn render_tab_strip(&self, col: &ColumnView, snap: &DeckSnapshot, p: &DeckPalette, cx: &mut Context<Self>) -> AnyElement {
@@ -1024,10 +1112,25 @@ impl DeckView {
             .child(label)
     }
 
-    fn render_pr_strip(&self, col: &ColumnView, snap: &DeckSnapshot, p: &DeckPalette) -> AnyElement {
+    /// `DeckPane.PrStrip_Drop`: a tab dropped on the strip opens a column on that side of the PR column.
+    fn render_pr_strip(&self, col: &ColumnView, snap: &DeckSnapshot, p: &DeckPalette, cx: &mut Context<Self>) -> AnyElement {
         let gi = col.gi;
+        let pinned = col.pinned;
         let dragged = DraggedColumn { pinned_idx: col.pinned, label: "Pull requests".into() };
+        let drop_bg = p.row_hover;
         Self::strip_base(format!("sd-pr-strip-{gi}").into(), p)
+            .relative()
+            .drag_over::<DraggedTab>(move |s, _, _, _| s.bg(drop_bg))
+            .on_drag_move::<DraggedTab>(cx.listener(move |this, e: &DragMoveEvent<DraggedTab>, _, cx| {
+                let hint = move |offset, width| drop_hint(pinned, true, offset, width);
+                this.track_drop(pinned, hint, e.event.position, e.bounds, cx)
+            }))
+            .on_drop(cx.listener(move |this, drag: &DraggedTab, _, cx| {
+                cx.stop_propagation();
+                let side = pr_strip_side(this.take_side(pinned));
+                (this.sink)(AppCommand::DropTab { host_id: drag.host_id.clone(), pinned_group: pinned, side });
+                cx.notify();
+            }))
             .pl(px(12.))
             .pr(px(6.))
             .gap_2()
@@ -1055,7 +1158,7 @@ impl DeckView {
     fn render_pane(&self, col: &ColumnView, p: &DeckPalette, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         match col.kind {
             ColumnKind::Pr => self.pr_pane.clone().into_any_element(),
-            ColumnKind::Spacer => div().size_full().bg(p.window_bg).into_any_element(),
+            ColumnKind::Spacer => div().size_full().bg(p.terminal_bg).into_any_element(),
             ColumnKind::Tabs => match col.active_tab() {
                 Some(tab) => {
                     let renderer = self.pane_renderer.clone();
@@ -1134,7 +1237,7 @@ impl DeckView {
         let header = match col.kind {
             ColumnKind::Tabs => self.render_tab_strip(col, snap, &p, cx),
             ColumnKind::Spacer => self.render_spacer_strip(col, snap, &p),
-            ColumnKind::Pr => self.render_pr_strip(col, snap, &p),
+            ColumnKind::Pr => self.render_pr_strip(col, snap, &p, cx),
         };
         let focus = (snap.focused != Some(col.gi)).then(|| col.active.clone()).flatten();
         let sink = self.sink.clone();
@@ -1150,7 +1253,6 @@ impl DeckView {
             .min_w_0()
             .flex()
             .flex_col()
-            .when(col.pinned > 0, |d| d.border_l_1().border_color(p.border))
             .child(header)
             .child(
                 div()
@@ -1171,8 +1273,13 @@ impl DeckView {
 
     fn render_divider(&self, left: usize, at: f64, p: &DeckPalette, cx: &mut Context<Self>) -> AnyElement {
         let held = self.divider.as_ref().is_some_and(|d| d.drag.left() == left);
+        let group: SharedString = format!("sd-divider-group-{left}").into();
+        let (color, opacity) = divider_line(held, self.divider.is_some(), p);
+        let selector = format!("sd-divider-{left}");
         div()
-            .id(SharedString::from(format!("sd-divider-{left}")))
+            .id(SharedString::from(selector.clone()))
+            .debug_selector(|| selector)
+            .group(group.clone())
             .absolute()
             .top_0()
             .bottom_0()
@@ -1194,7 +1301,9 @@ impl DeckView {
                 div()
                     .w(px(1.))
                     .h_full()
-                    .bg(if held { p.accent } else { p.fg3.opacity(0.45) }),
+                    .bg(color)
+                    .opacity(opacity)
+                    .group_hover(group, |s| s.opacity(DIVIDER_HOVER_OPACITY)),
             )
             .into_any_element()
     }
@@ -1245,7 +1354,7 @@ impl DeckView {
                 div()
                     .rounded(px(6.))
                     .border_1()
-                    .border_color(p.border2)
+                    .border_color(p.border)
                     .child(self.render_launcher("sd-new-empty".into(), menu, default, p)),
             )
             .into_any_element()
@@ -1259,11 +1368,7 @@ impl DeckView {
                 let gi = col.gi;
                 let open = snap.flyout == Some(gi);
                 let label = edge_label(col.kind == ColumnKind::Pr, col.active_tab().map(|t| t.title.as_str()), col.tabs.len());
-                let hint = if col.tabs.len() > 1 {
-                    col.tabs.iter().map(|t| t.title.as_str()).collect::<Vec<_>>().join("\n")
-                } else {
-                    label.clone()
-                };
+                let hint = edge_tooltip(col.kind == ColumnKind::Pr, &col.tabs);
                 div()
                     .id(SharedString::from(format!("sd-edge-{gi}")))
                     .w_full()
@@ -1290,20 +1395,32 @@ impl DeckView {
                     .into_any_element()
             })
             .collect();
+        let strip = div().flex_none().h(px(STRIP_HEIGHT)).w_full().bg(p.titlebar_bg).border_b_1().border_color(p.border);
         div()
             .id("sd-edge")
+            .debug_selector(|| "sd-edge".into())
             .flex_none()
             .w(px(EDGE_WIDTH))
             .h_full()
             .flex()
             .flex_col()
-            .gap(px(2.))
-            .pt(px(6.))
-            .bg(p.window_bg)
-            .border_l_1()
-            .border_color(p.border)
-            .on_hover(cx.listener(|this, hovered: &bool, _, cx| this.set_edge_hover(*hovered, cx)))
-            .children(tabs)
+            .child(strip)
+            .child(
+                div()
+                    .id("sd-edge-tabs")
+                    .debug_selector(|| "sd-edge-tabs".into())
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .pt(px(6.))
+                    .bg(p.sidebar_bg)
+                    .border_l_1()
+                    .border_color(p.border)
+                    .on_hover(cx.listener(|this, hovered: &bool, _, cx| this.set_edge_hover(*hovered, cx)))
+                    .children(tabs),
+            )
             .into_any_element()
     }
 
@@ -1321,7 +1438,7 @@ impl DeckView {
             .px(px(12.))
             .bg(p.titlebar_bg)
             .border_b_1()
-            .border_color(p.border2)
+            .border_color(p.border)
             .text_size(px(13.))
             .text_color(p.fg2);
         if col.kind == ColumnKind::Pr {
@@ -1389,7 +1506,7 @@ impl DeckView {
             .flex_col()
             .bg(p.window_bg)
             .border_l_1()
-            .border_color(p.border2)
+            .border_color(p.border)
             .shadow_lg()
             .occlude()
             .on_hover(cx.listener(|this, hovered: &bool, _, cx| this.set_flyout_hover(*hovered, cx)))
@@ -1532,6 +1649,7 @@ mod tests {
                 MenuEntry::Heading(h) => format!("# {h}"),
                 MenuEntry::Separator => "-".to_string(),
                 MenuEntry::Item { label, .. } => label.to_string(),
+                MenuEntry::Unavailable { label, .. } => format!("({label})"),
             })
             .collect()
     }
@@ -1653,17 +1771,21 @@ mod tests {
         assert_eq!(labels(&with_pr).last().map(String::as_str), Some("New shell"), "no empty layout section");
     }
 
+    fn info(session_id: &str, cwd: &str) -> TabInfo {
+        TabInfo { session_id: session_id.into(), cwd: cwd.into(), can_restart: true, ..TabInfo::default() }
+    }
+
     #[test]
     fn the_tab_menu_sends_what_deck_pane_does() {
         let t = tab("h1", "Codex");
-        let entries = tab_menu(&t, 3, "sess-1", "C:\\work");
+        let entries = tab_menu(&t, 3, &info("sess-1", "C:\\work"));
         assert_eq!(commands(&entries, "Close tab"), vec![vec![AppCommand::CloseTab("h1".into())]]);
         assert_eq!(
             commands(&entries, "Close & end session"),
             vec![vec![AppCommand::EndSession("h1".into())]]
         );
         assert_eq!(commands(&entries, "Close other tabs"), vec![vec![AppCommand::CloseOtherTabs("h1".into())]]);
-        assert_eq!(commands(&entries, "Close all tabs"), vec![vec![AppCommand::CloseAllTabsInGroup(3)]]);
+        assert_eq!(commands(&entries, "Close all tabs"), vec![vec![AppCommand::CloseAllTabs]], "every tab in the deck, as WPF");
         assert_eq!(
             commands(&entries, "Restart session (resume on the installed CLI)"),
             vec![vec![AppCommand::RestartSession("h1".into())]]
@@ -1675,8 +1797,69 @@ mod tests {
         assert_eq!(commands(&entries, "Copy session id"), vec![vec![AppCommand::CopyText("sess-1".into())]]);
         assert_eq!(commands(&entries, "Copy folder"), vec![vec![AppCommand::CopyText("C:\\work".into())]]);
 
-        let unknown = tab_menu(&t, 0, "", "");
+        let unknown = tab_menu(&t, 0, &TabInfo::default());
         assert_eq!(commands(&unknown, "Copy folder"), vec![Vec::<AppCommand>::new()], "disabled, not a blank copy");
+    }
+
+    #[test]
+    fn a_session_with_no_id_to_resume_offers_restart_disabled_and_says_why() {
+        let t = tab("h1", "Claude");
+        let entries = tab_menu(&t, 0, &TabInfo { can_restart: false, ..info("", "C:\\work") });
+        assert!(commands(&entries, "Restart session (resume on the installed CLI)").is_empty(), "no live restart item");
+        assert!(entries.contains(&MenuEntry::Unavailable {
+            label: "Restart session (resume on the installed CLI)".into(),
+            why: RESTART_NOT_READY.into(),
+        }));
+        assert_eq!(RESTART_NOT_READY, "The session has not reported an id to resume yet");
+        let ready = tab_menu(&t, 0, &info("s1", ""));
+        assert!(!ready.iter().any(|e| matches!(e, MenuEntry::Unavailable { .. })), "control: a resumable session restarts");
+    }
+
+    #[test]
+    fn a_tab_tooltip_names_the_profile_and_both_pids_as_deck_pane_did() {
+        let mut t = tab("h1", "Claude");
+        t.title = "local chess".into();
+        let row = sd_protocol::DesktopSessionEntry {
+            session_id: "s-9".into(),
+            cwd: "C:\\work".into(),
+            profile: "work".into(),
+            host_pid: 4100,
+            child_pid: 4200,
+            can_restart: true,
+            ..Default::default()
+        };
+        let info = TabInfo::of(&t, Some(&row));
+        assert_eq!(tab_tooltip(&t, &info), "local chess\nC:\\work\nClaude chat as work · session s-9\nhost pid 4100 · child pid 4200");
+        t.kind = "terminal".into();
+        let plain = TabInfo { profile: String::new(), ..info };
+        assert_eq!(tab_tooltip(&t, &plain), "local chess\nC:\\work\nClaude · session s-9\nhost pid 4100 · child pid 4200");
+        let unscanned = TabInfo::of(&t, None);
+        assert_eq!((unscanned.session_id.as_str(), unscanned.can_restart), ("s-h1", false), "a tab before its first scan keeps its own id");
+    }
+
+    #[test]
+    fn the_edge_tooltip_lists_every_full_title_and_dividers_brighten_when_hovered_or_held() {
+        let (mut a, b) = (tab("h1", "Claude"), tab("h2", "Codex"));
+        a.title = "a title far longer than the fifteen characters the edge can show".into();
+        assert_eq!(edge_tooltip(false, std::slice::from_ref(&a)), a.title);
+        assert_eq!(edge_tooltip(false, &[a.clone(), b]), format!("{}\nh2", a.title));
+        assert_eq!(edge_tooltip(true, &[a]), "Pull requests");
+        assert_eq!(edge_tooltip(false, &[]), "Sessions");
+
+        let p = DeckPalette::dark();
+        assert_eq!(divider_line(false, false, &p), (p.fg3, DIVIDER_REST_OPACITY));
+        assert_eq!(divider_line(false, true, &p), (p.fg3, DIVIDER_HOVER_OPACITY), "every divider shows while one is dragged");
+        assert_eq!(divider_line(true, true, &p), (p.accent, 1.0));
+        assert_eq!((DIVIDER_REST_OPACITY, DIVIDER_HOVER_OPACITY, DIVIDER_WIDTH), (0.45, 0.9, 7.0), "deck.html's .divider");
+    }
+
+    #[test]
+    fn a_tab_dropped_on_the_pr_strip_lands_beside_the_pr_column() {
+        assert_eq!(pr_strip_side(DropSide::Left), DropSide::Left);
+        assert_eq!(pr_strip_side(DropSide::Right), DropSide::Right);
+        assert_eq!(pr_strip_side(DropSide::Center), DropSide::Right, "never into the PR column");
+        assert_eq!(drop_hint(0, true, 40.0, 400.0).side, DropSide::Left, "its left half splits left");
+        assert_eq!(drop_hint(0, true, 260.0, 400.0).side, DropSide::Right);
     }
 
     #[test]
@@ -1903,13 +2086,14 @@ mod tests {
     }
 
     #[test]
-    fn the_front_tab_is_blue_an_active_tab_elsewhere_is_raised_and_the_rest_are_bare() {
+    fn the_front_tab_has_a_blue_edge_on_the_raised_fill_an_active_tab_elsewhere_is_raised_and_the_rest_are_bare() {
         let p = DeckPalette::dark();
-        assert_eq!(tab_look(true, true, false, &p), TabLook { fill: Some(p.row_front), border: p.blue, title: p.fg });
-        assert_eq!(tab_look(true, false, false, &p), TabLook { fill: Some(p.surface2), border: p.border2, title: p.fg });
+        assert_eq!(tab_look(true, true, false, &p), TabLook { fill: Some(p.surface2), border: p.blue, title: p.fg }, "no blue wash");
+        assert_eq!(tab_look(true, false, false, &p), TabLook { fill: Some(p.surface2), border: p.border, title: p.fg });
         assert_eq!(
             tab_look(false, false, false, &p),
-            TabLook { fill: None, border: gpui_kit::transparent_black(), title: p.fg2 }
+            TabLook { fill: None, border: gpui_kit::transparent_black(), title: p.fg },
+            "a tab behind another is as readable as WPF's"
         );
         assert_eq!(tab_look(false, false, true, &p).title, p.fg3, "an exited session's tab is dimmest");
         assert_eq!(tab_look(true, true, true, &p).border, p.blue, "an exited tab in front still reads as the front");
@@ -2021,6 +2205,33 @@ mod tests {
             draw(&deck, cx);
             assert!(shown(&host(26), cx));
             assert_eq!(strip_offset(&deck, cx), before, "a tab already in view does not move the strip");
+        }
+
+        #[test]
+        fn the_unpinned_edge_starts_under_the_tab_strip_and_the_strip_rule_runs_across_it() {
+            let mut app = TestAppContext::single();
+            let (state, deck, cx) = deck_with_tabs(&mut app, &host(0));
+            command(&state, AppCommand::SplitTabRight(host(1)), cx);
+            command(&state, AppCommand::UnpinGroup(1), cx);
+            draw(&deck, cx);
+            let strip = cx.debug_bounds("sd-strip-scroll-0").expect("the pinned column's strip is drawn");
+            let edge = cx.debug_bounds("sd-edge").expect("the edge is drawn for an unpinned column");
+            let tabs = cx.debug_bounds("sd-edge-tabs").expect("the edge's tabs are drawn");
+            assert_eq!(edge.top(), px(0.));
+            assert_eq!(tabs.top(), px(STRIP_HEIGHT), "the edge's tabs begin where the strip ends");
+            assert!(strip.bottom() <= tabs.top());
+            assert_eq!(edge.right(), px(640.), "the edge is the deck's rightmost");
+        }
+
+        #[test]
+        fn a_divider_is_seven_pixels_wide_centred_on_the_column_edge() {
+            let mut app = TestAppContext::single();
+            let (state, deck, cx) = deck_with_tabs(&mut app, &host(0));
+            command(&state, AppCommand::SplitTabRight(host(1)), cx);
+            draw(&deck, cx);
+            let divider = cx.debug_bounds("sd-divider-0").expect("a divider between two columns");
+            assert_eq!(divider.size.width, px(DIVIDER_WIDTH));
+            assert_eq!(divider.center().x, px(320.), "two equal columns of a 640 px deck meet at 320");
         }
 
         #[test]

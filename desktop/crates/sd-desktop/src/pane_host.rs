@@ -71,8 +71,15 @@ struct PaneSlot {
     port: u16,
     token: String,
     pane: LivePane,
-    sender: HostSender,
+    /// `None` for a chat mounted after its host had ended: nothing was attached.
+    sender: Option<HostSender>,
     _pump: Task<()>,
+}
+
+impl PaneSlot {
+    fn is_unattached(&self) -> bool {
+        self.sender.is_none()
+    }
 }
 
 /// A terminal host's text frame, as far as the pane needs it.
@@ -156,6 +163,8 @@ pub struct PaneHost {
     bridge: LiveBridgeHandle,
     panes: HashMap<String, PaneSlot>,
     look: TerminalLook,
+    /// The settings' terminal font as last handed to chats' code blocks.
+    chat_font_seen: Option<String>,
     overlay: Option<PaneOverlay>,
     swarm: Entity<SwarmBoardView>,
     mcp: Entity<McpPanelView>,
@@ -212,6 +221,8 @@ impl PaneHost {
             }
         });
         let look = terminal_look(&state.read(cx).settings);
+        let chat_font = state.read(cx).settings.terminal_font.clone();
+        crate::theme::set_chat_mono(&chat_font, cx);
         let subscriptions = vec![cx.observe_in(&state, window, |this, _, window, cx| {
             this.reconcile(cx);
             this.follow_focus(window, cx);
@@ -222,6 +233,7 @@ impl PaneHost {
             bridge,
             panes: HashMap::new(),
             look,
+            chat_font_seen: Some(chat_font),
             overlay: None,
             swarm,
             mcp,
@@ -255,14 +267,22 @@ impl PaneHost {
         if let Some(slot) = self.panes.get(&tab.host_id)
             && slot.port == tab.port
             && slot.token == tab.token
+            && (tab.exited || !slot.is_unattached())
         {
             return Some(slot.pane.element());
         }
-        if tab.exited || tab.port == 0 || tab.token.is_empty() {
+        let ended_chat = tab.exited && tab.is_chat();
+        if !ended_chat && (tab.exited || tab.port == 0 || tab.token.is_empty()) {
             return None;
         }
         self.drop_pane(&tab.host_id);
-        let slot = if tab.is_chat() { self.chat_pane(tab, window, cx) } else { self.terminal_pane(tab, window, cx) };
+        let slot = if ended_chat {
+            self.ended_chat_pane(tab, window, cx)
+        } else if tab.is_chat() {
+            self.chat_pane(tab, window, cx)
+        } else {
+            self.terminal_pane(tab, window, cx)
+        };
         let element = slot.pane.element();
         self.panes.insert(tab.host_id.clone(), slot);
         if self.pending_focus.as_deref() == Some(tab.host_id.as_str()) {
@@ -351,28 +371,48 @@ impl PaneHost {
         }
     }
 
+    fn chat_callbacks(&self, host_id: &str, sender: Option<HostSender>) -> ChatCallbacks {
+        let (swarm, mcp, frames) = (self.msgs.clone(), self.msgs.clone(), self.msgs.clone());
+        let (titles, exits) = (self.sink.clone(), self.sink.clone());
+        let (swarm_host, mcp_host, frame_host, title_host, exit_host) =
+            (host_id.to_string(), host_id.to_string(), host_id.to_string(), host_id.to_string(), host_id.to_string());
+        ChatCallbacks {
+            send_host_json: Arc::new(move |json| {
+                if let Some(out) = &sender {
+                    out.send_raw_json(json);
+                }
+            }),
+            open_swarm_board: Arc::new(move |channel| {
+                let _ = swarm.try_send(PaneMsg::OpenSwarm { host_id: swarm_host.clone(), channel });
+            }),
+            open_mcp_panel: Arc::new(move || {
+                let _ = mcp.try_send(PaneMsg::OpenMcp { host_id: mcp_host.clone() });
+            }),
+            mcp_frame: Arc::new(move |frame| {
+                let _ = frames.try_send(PaneMsg::McpFrame { host_id: frame_host.clone(), frame });
+            }),
+            on_title: Arc::new(move |title| titles(AppCommand::SetTabTitle { host_id: title_host.clone(), title })),
+            on_exit: Arc::new(move |_| exits(AppCommand::SetTabExited(exit_host.clone()))),
+        }
+    }
+
+    /// The pane for a chat whose host had ended before it was shown: never attached, it says the session ended.
+    fn ended_chat_pane(&mut self, tab: &TabItem, window: &mut Window, cx: &mut Context<Self>) -> PaneSlot {
+        let callbacks = self.chat_callbacks(&tab.host_id, None);
+        let (state, sink, host_id) = (self.state.clone(), self.sink.clone(), tab.host_id.clone());
+        let chat = cx.new(|cx| {
+            let mut chat = ChatView::for_host(host_id, state, sink, callbacks, window, cx);
+            chat.show_ended(&tab.session_id, &tab.title, cx);
+            chat
+        });
+        PaneSlot { port: tab.port, token: tab.token.clone(), pane: LivePane::Chat(chat), sender: None, _pump: Task::ready(()) }
+    }
+
     fn chat_pane(&mut self, tab: &TabItem, window: &mut Window, cx: &mut Context<Self>) -> PaneSlot {
         let host_id = tab.host_id.clone();
         let (events, rx) = async_channel::unbounded::<HostEvent>();
         let sender = self.bridge.attach(&host_id, tab.port, &tab.token, events);
-        let callbacks = {
-            let (out, swarm, mcp, frames) = (sender.clone(), self.msgs.clone(), self.msgs.clone(), self.msgs.clone());
-            let (swarm_host, mcp_host, frame_host) = (host_id.clone(), host_id.clone(), host_id.clone());
-            ChatCallbacks {
-                send_host_json: Arc::new(move |json| {
-                    out.send_raw_json(json);
-                }),
-                open_swarm_board: Arc::new(move |channel| {
-                    let _ = swarm.try_send(PaneMsg::OpenSwarm { host_id: swarm_host.clone(), channel });
-                }),
-                open_mcp_panel: Arc::new(move || {
-                    let _ = mcp.try_send(PaneMsg::OpenMcp { host_id: mcp_host.clone() });
-                }),
-                mcp_frame: Arc::new(move |frame| {
-                    let _ = frames.try_send(PaneMsg::McpFrame { host_id: frame_host.clone(), frame });
-                }),
-            }
-        };
+        let callbacks = self.chat_callbacks(&host_id, Some(sender.clone()));
         let (state, sink) = (self.state.clone(), self.sink.clone());
         let chat = cx.new(|cx| ChatView::for_host(host_id, state, sink, callbacks, window, cx));
         let weak = chat.downgrade();
@@ -389,7 +429,7 @@ impl PaneHost {
                 }
             }
         });
-        PaneSlot { port: tab.port, token: tab.token.clone(), pane: LivePane::Chat(chat), sender, _pump: pump }
+        PaneSlot { port: tab.port, token: tab.token.clone(), pane: LivePane::Chat(chat), sender: Some(sender), _pump: pump }
     }
 
     fn terminal_pane(&mut self, tab: &TabItem, window: &mut Window, cx: &mut Context<Self>) -> PaneSlot {
@@ -451,11 +491,11 @@ impl PaneHost {
                 }
             }
         });
-        PaneSlot { port: tab.port, token: tab.token.clone(), pane: LivePane::Terminal(term), sender, _pump: pump }
+        PaneSlot { port: tab.port, token: tab.token.clone(), pane: LivePane::Terminal(term), sender: Some(sender), _pump: pump }
     }
 
     fn drop_pane(&mut self, host_id: &str) {
-        if self.panes.remove(host_id).is_some() {
+        if self.panes.remove(host_id).is_some_and(|slot| !slot.is_unattached()) {
             self.bridge.detach(host_id);
         }
     }
@@ -466,6 +506,7 @@ impl PaneHost {
         let state = self.state.read(cx);
         let wanted = wanted_hosts(state.deck.all_tabs());
         let look = terminal_look(&state.settings);
+        let chat_font = state.settings.terminal_font.clone();
         let stale = stale_panes(self.panes.iter().map(|(id, s)| (id.as_str(), s.port, s.token.as_str())), &wanted);
         for id in stale {
             self.drop_pane(&id);
@@ -473,6 +514,15 @@ impl PaneHost {
         if self.overlay.as_ref().is_some_and(|o| !wanted.contains_key(o.host_id())) {
             self.overlay = None;
             cx.notify();
+        }
+        if self.chat_font_seen.as_deref() != Some(chat_font.as_str()) {
+            crate::theme::set_chat_mono(&chat_font, cx);
+            self.chat_font_seen = Some(chat_font);
+            for slot in self.panes.values() {
+                if let LivePane::Chat(chat) = &slot.pane {
+                    chat.update(cx, |_, cx| cx.notify());
+                }
+            }
         }
         if look != self.look {
             self.look = look;
@@ -618,7 +668,7 @@ impl PaneHost {
     fn send_mcp_live(&mut self, host_id: &str, payload: Value, cx: &mut Context<Self>) {
         self.next_request += 1;
         let frame = mcp_command(format!("sd-mcp-{}", self.next_request), payload);
-        let sent = self.panes.get(host_id).is_some_and(|slot| slot.sender.send_raw_json(frame));
+        let sent = self.panes.get(host_id).is_some_and(|slot| slot.sender.as_ref().is_some_and(|sender| sender.send_raw_json(frame)));
         if !sent {
             self.mcp.update(cx, |view, cx| view.apply_error("This session is not connected.".into(), cx));
         }
@@ -813,6 +863,14 @@ mod tests {
         app: &mut TestAppContext,
         sessions: Vec<DesktopSessionEntry>,
     ) -> (tokio::runtime::Runtime, Entity<AppState>, Entity<PaneHost>, &mut VisualTestContext) {
+        front_window_with(app, sessions, Arc::new(|_| {}))
+    }
+
+    fn front_window_with(
+        app: &mut TestAppContext,
+        sessions: Vec<DesktopSessionEntry>,
+        sink: AppActionSink,
+    ) -> (tokio::runtime::Runtime, Entity<AppState>, Entity<PaneHost>, &mut VisualTestContext) {
         let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
         let bridge = LiveBridgeHandle::new(runtime.handle().clone());
         app.update(gpui_kit::init);
@@ -822,7 +880,6 @@ mod tests {
                 s.apply_snapshot(DesktopSnapshot { sessions, ..Default::default() });
                 s
             });
-            let sink: AppActionSink = Arc::new(|_| {});
             let host = cx.new(|cx| PaneHost::new(state.clone(), sink, bridge, window, cx));
             let _redraw = cx.observe(&state, |_, _, cx| cx.notify());
             let _pastes = crate::app::intercept_pastes(host.downgrade(), window.window_handle(), cx);
@@ -905,6 +962,59 @@ mod tests {
 
     fn box_text(chat: &Entity<ChatView>, cx: &mut VisualTestContext) -> String {
         chat.read_with(cx, |chat, cx| chat.composer_text(cx))
+    }
+
+    type Sent = Arc<std::sync::Mutex<Vec<AppCommand>>>;
+
+    fn recording() -> (AppActionSink, Sent) {
+        let sent: Sent = Arc::default();
+        let into = sent.clone();
+        (Arc::new(move |cmd| into.lock().unwrap().push(cmd)), sent)
+    }
+
+    #[test]
+    fn a_chat_tells_the_deck_its_new_name_and_that_its_host_ended() {
+        let mut app = TestAppContext::single();
+        let (sink, sent) = recording();
+        let (_runtime, state, host, cx) = front_window_with(&mut app, vec![chat_entry("h1", 4101)], sink);
+        open(&state, "h1", cx);
+        let chat = chat_of(&host, "h1", cx);
+        sent.lock().unwrap().clear();
+        chat.update(cx, |chat, cx| {
+            chat.apply_text_frame(r#"{"type":"title","title":"renamed by the host"}"#, cx);
+            chat.apply_text_frame(r#"{"type":"title","title":"renamed by the host"}"#, cx);
+            chat.apply_text_frame(r#"{"type":"renamed","request":"r1","ok":true,"name":"named here"}"#, cx);
+            chat.apply_text_frame(r#"{"type":"exit","code":3}"#, cx);
+        });
+        let sent = sent.lock().unwrap().clone();
+        assert_eq!(
+            sent,
+            vec![
+                AppCommand::SetTabTitle { host_id: "h1".into(), title: "renamed by the host".into() },
+                AppCommand::SetTabTitle { host_id: "h1".into(), title: "named here".into() },
+                AppCommand::SetTabExited("h1".into()),
+            ],
+            "a title said twice is told once"
+        );
+        assert!(chat.read_with(cx, |chat, _| chat.model().state() == sd_chat_core::model::ChatState::Ended), "the pane itself shows the end");
+    }
+
+    #[test]
+    fn a_chat_whose_host_had_already_ended_opens_as_an_ended_chat_without_attaching() {
+        let mut app = TestAppContext::single();
+        let ended = DesktopSessionEntry { host_exited: true, ..chat_entry("h1", 4101) };
+        let (_runtime, state, host, cx) = front_window(&mut app, vec![ended, term_entry("h2", 4102)]);
+        open(&state, "h1", cx);
+        let chat = chat_of(&host, "h1", cx);
+        assert!(chat.read_with(cx, |chat, _| chat.model().state() == sd_chat_core::model::ChatState::Ended), "the pane says the session ended");
+        assert!(host.read_with(cx, |h, _| h.panes["h1"].is_unattached()), "and nothing was attached to a host that is gone");
+
+        let ended_term = DesktopSessionEntry { host_exited: true, ..term_entry("h3", 4103) };
+        snapshot(&state, vec![chat_entry("h1", 4101), term_entry("h2", 4102), ended_term], cx);
+        open(&state, "h1", cx);
+        assert!(!host.read_with(cx, |h, _| h.panes["h1"].is_unattached()), "a host back at the same port is attached afresh");
+        open(&state, "h3", cx);
+        assert!(host.read_with(cx, |h, _| h.pane("h3").is_none()), "an ended terminal keeps the card: it has no page to show");
     }
 
     #[test]

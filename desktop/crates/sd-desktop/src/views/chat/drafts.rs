@@ -101,12 +101,13 @@ pub(super) fn debounce(changes: Receiver<()>, quiet: Duration, mut write: impl F
 
 pub(super) struct Store {
     drafts: HashMap<String, Draft>,
+    owed: bool,
 }
 
 impl Store {
     pub(super) fn open(path: Option<&Path>) -> Self {
         let drafts = path.and_then(|p| std::fs::read(p).ok()).map(|b| decode(&b)).unwrap_or_default();
-        Store { drafts }
+        Store { drafts, owed: false }
     }
 
     pub(super) fn get(&self, key: &str) -> Option<String> {
@@ -115,18 +116,37 @@ impl Store {
 
     /// Whether anything changed, so an unchanged box writes nothing.
     pub(super) fn set(&mut self, key: &str, text: &str, at: i64) -> bool {
-        if text.is_empty() {
-            return self.drafts.remove(key).is_some();
-        }
-        if self.drafts.get(key).is_some_and(|d| d.text == text) {
-            return false;
-        }
-        self.drafts.insert(key.to_string(), Draft { text: text.to_string(), at });
-        true
+        let changed = if text.is_empty() {
+            self.drafts.remove(key).is_some()
+        } else if self.drafts.get(key).is_some_and(|d| d.text == text) {
+            false
+        } else {
+            self.drafts.insert(key.to_string(), Draft { text: text.to_string(), at });
+            true
+        };
+        self.owed |= changed;
+        changed
     }
 
     pub(super) fn snapshot(&self) -> Vec<u8> {
         encode(&self.drafts)
+    }
+
+    /// The file's bytes when a change has not been written yet, counting it written; `None` when nothing is owed.
+    pub(super) fn take_owed(&mut self) -> Option<Vec<u8>> {
+        std::mem::take(&mut self.owed).then(|| self.snapshot())
+    }
+}
+
+/// Writes what the store owes. Both writers (the quiet timer's thread and a flush at quit) take `turn` first, so the
+/// bytes taken later are always written later; a failed write is owed again.
+pub(super) fn write_owed(store: &Mutex<Store>, turn: &Mutex<()>, path: &Path) {
+    let _turn = turn.lock();
+    let Some(bytes) = store.lock().ok().and_then(|mut s| s.take_owed()) else { return };
+    if write_atomic(path, &bytes).is_err()
+        && let Ok(mut s) = store.lock()
+    {
+        s.owed = true;
     }
 }
 
@@ -144,16 +164,14 @@ fn file_path() -> Option<PathBuf> {
 
 static PATH: LazyLock<Option<PathBuf>> = LazyLock::new(file_path);
 static STORE: LazyLock<Mutex<Store>> = LazyLock::new(|| Mutex::new(Store::open(PATH.as_deref())));
+static TURN: Mutex<()> = Mutex::new(());
 static WRITER: LazyLock<Option<Mutex<Sender<()>>>> = LazyLock::new(|| {
     let path = PATH.clone()?;
     let (tx, rx) = mpsc::channel();
     std::thread::Builder::new()
         .name("chat-drafts".into())
         .spawn(move || {
-            debounce(rx, QUIET, || {
-                let bytes = STORE.lock().map(|s| s.snapshot()).unwrap_or_default();
-                let _ = write_atomic(&path, &bytes);
-            })
+            debounce(rx, QUIET, || write_owed(&STORE, &TURN, &path))
         })
         .ok()?;
     Some(Mutex::new(tx))
@@ -161,6 +179,13 @@ static WRITER: LazyLock<Option<Mutex<Sender<()>>>> = LazyLock::new(|| {
 
 pub(super) fn get(key: &str) -> Option<String> {
     STORE.lock().ok().and_then(|s| s.get(key))
+}
+
+/// Writes now whatever the quiet timer has not written yet, so a quit inside `QUIET` of the last key loses nothing.
+pub(super) fn flush() {
+    if let Some(path) = PATH.as_deref() {
+        write_owed(&STORE, &TURN, path);
+    }
 }
 
 pub(super) fn keep(key: &str, text: &str) {
@@ -211,6 +236,32 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), b"second");
         let names: Vec<_> = std::fs::read_dir(dir.path()).unwrap().map(|e| e.unwrap().file_name()).collect();
         assert_eq!(names, vec![std::ffi::OsString::from(FILE_NAME)], "no temporary file is left");
+    }
+
+    #[test]
+    fn a_flush_writes_only_what_is_owed_and_a_failed_write_stays_owed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE_NAME);
+        let turn = Mutex::new(());
+        let store = Mutex::new(Store::open(Some(&path)));
+        write_owed(&store, &turn, &path);
+        assert!(!path.exists(), "a store opened and left alone writes nothing");
+
+        store.lock().unwrap().set("session:a", "typed just before quitting", 1);
+        write_owed(&store, &turn, &path);
+        assert_eq!(Store::open(Some(&path)).get("session:a").as_deref(), Some("typed just before quitting"));
+
+        std::fs::remove_file(&path).unwrap();
+        write_owed(&store, &turn, &path);
+        assert!(!path.exists(), "written once, nothing is owed: the timer firing after a flush writes nothing");
+
+        store.lock().unwrap().set("session:a", "", 2);
+        let blocked = dir.path().join("not-a-folder");
+        std::fs::write(&blocked, b"x").unwrap();
+        write_owed(&store, &turn, &blocked.join(FILE_NAME));
+        assert!(store.lock().unwrap().owed, "a write that failed is tried again");
+        write_owed(&store, &turn, &path);
+        assert_eq!(Store::open(Some(&path)).get("session:a"), None, "the emptied box reaches the file");
     }
 
     #[test]

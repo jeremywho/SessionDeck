@@ -57,6 +57,11 @@ internal sealed record DesktopSessionEntry
     public string TranscriptPath { get; init; } = "";
     public string Title { get; init; } = "";
     public string RowTooltip { get; init; } = "";
+    public string StateTooltip { get; init; } = "";
+    public string ModelTooltip { get; init; } = "";
+    public string SubagentTooltip { get; init; } = "";
+    public int HostPid { get; init; }
+    public int ChildPid { get; init; }
     public long StateUpdatedAtMs { get; init; }
 }
 

@@ -55,6 +55,12 @@ pub struct DesktopSessionEntry {
     pub title: String,
     pub row_tooltip: String,
     pub state_updated_at_ms: i64,
+    pub state_tooltip: String,
+    pub model_tooltip: String,
+    pub subagent_tooltip: String,
+    /// The host process and the agent process it runs; `pid` is the CLI's own as the scan found it.
+    pub host_pid: i32,
+    pub child_pid: i32,
 }
 
 impl DesktopSessionEntry {
@@ -252,7 +258,7 @@ pub(crate) mod tests {
     use crate::test_util::round_trip;
     use serde_json::json;
 
-    pub(crate) const ENTRY_JSON: &str = r#"{"hostId":"a1b2c3d4","sessionId":"0b341f64-fa57-447d-9714-69ffdcf01e2d","provider":"Claude","name":"p2-protocol","modelChip":"Opus 5.5","effort":"high","state":"Working","stateSinceMs":1766048400000,"subagents":2,"group":"SessionDeck","groupOrder":1,"sortPriority":1,"cwd":"C:\\Data\\Repos\\.worktrees\\SessionDeck\\p2-protocol","hostExited":false,"mobileReady":false,"readAtMs":1766048300000,"kind":"chat","chatReady":true,"port":53111,"token":"0f1e2d3c4b5a69788796a5b4c3d2e1f0","protocol":2,"chatRevision":11,"pid":31544,"version":"2.1.330","rawStatus":"busy","contextPct":37,"contextTokens":74000,"contextWindow":200000,"lastTool":"Bash","apiError":false,"errorText":"","subagentsTotal":5,"backgroundTasks":1,"backgroundWork":1,"backgroundShells":0,"isBackgroundAgent":false,"isUnread":true,"updatePending":false,"installedVersion":"2.1.330","hostBehind":false,"envBehind":false,"canRestart":true,"profile":"","transcriptPath":"C:\\Users\\Jeremy\\.claude\\projects\\D--Data-Repos\\0b341f64.jsonl","title":"Implement sd-protocol","rowTooltip":"Working · Bash","stateUpdatedAtMs":1766048401234}"#;
+    pub(crate) const ENTRY_JSON: &str = r#"{"hostId":"a1b2c3d4","sessionId":"0b341f64-fa57-447d-9714-69ffdcf01e2d","provider":"Claude","name":"p2-protocol","modelChip":"Opus 5.5","effort":"high","state":"Working","stateSinceMs":1766048400000,"subagents":2,"group":"SessionDeck","groupOrder":1,"sortPriority":1,"cwd":"C:\\Data\\Repos\\.worktrees\\SessionDeck\\p2-protocol","hostExited":false,"mobileReady":false,"readAtMs":1766048300000,"kind":"chat","chatReady":true,"port":53111,"token":"0f1e2d3c4b5a69788796a5b4c3d2e1f0","protocol":2,"chatRevision":11,"pid":31544,"version":"2.1.330","rawStatus":"busy","contextPct":37,"contextTokens":74000,"contextWindow":200000,"lastTool":"Bash","apiError":false,"errorText":"","subagentsTotal":5,"backgroundTasks":1,"backgroundWork":1,"backgroundShells":0,"isBackgroundAgent":false,"isUnread":true,"updatePending":false,"installedVersion":"2.1.330","hostBehind":false,"envBehind":false,"canRestart":true,"profile":"","transcriptPath":"C:\\Users\\Jeremy\\.claude\\projects\\D--Data-Repos\\0b341f64.jsonl","title":"Implement sd-protocol","rowTooltip":"Working · Bash","stateUpdatedAtMs":1766048401234,"stateTooltip":"Working","modelTooltip":"Claude Code · claude-opus-5-5 · high effort","subagentTooltip":"2 subagents working · 5 this session","hostPid":30100,"childPid":31544}"#;
 
     #[test]
     fn desktop_session_entry_round_trip() {
@@ -263,6 +269,21 @@ pub(crate) mod tests {
         assert!(e.is_chat());
         assert!(e.is_unread);
         assert_eq!(e.state_updated_at_ms, 1766048401234);
+    }
+
+    #[test]
+    fn an_entry_from_a_daemon_without_part_tooltips_or_pids_reads_as_empty() {
+        let mut old: serde_json::Value = serde_json::from_str(ENTRY_JSON).unwrap();
+        let fields = old.as_object_mut().unwrap();
+        for key in ["stateTooltip", "modelTooltip", "subagentTooltip", "hostPid", "childPid"] {
+            assert!(fields.remove(key).is_some(), "the sample carries {key}");
+        }
+        let e: DesktopSessionEntry = serde_json::from_value(old).unwrap();
+        assert_eq!((e.state_tooltip.as_str(), e.model_tooltip.as_str(), e.subagent_tooltip.as_str()), ("", "", ""));
+        assert_eq!((e.host_pid, e.child_pid), (0, 0));
+        let full: DesktopSessionEntry = serde_json::from_str(ENTRY_JSON).unwrap();
+        assert_eq!((full.host_pid, full.child_pid, full.state_tooltip.as_str()), (30100, 31544, "Working"));
+        assert_eq!(full.subagent_tooltip, "2 subagents working · 5 this session");
     }
 
     #[test]

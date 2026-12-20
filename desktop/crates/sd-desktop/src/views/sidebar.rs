@@ -10,13 +10,14 @@ use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Icon, VirtualListScrollHandle, v_virtual_list};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, AnyView, App, ClickEvent, Context, DismissEvent, DispatchPhase, Entity, EntityId, FontWeight,
-    HitboxBehavior, Hsla, MouseButton, Pixels, Point, ScrollEvent, ScrollStrategy, SharedString, Size, Subscription,
-    WeakEntity, Window, canvas, div, px, relative, size, white,
+    AnyElement, AnyView, App, ClickEvent, Context, DismissEvent, DispatchPhase, Entity, EntityId, FocusHandle,
+    FontWeight, HitboxBehavior, Hsla, KeyDownEvent, MouseButton, Pixels, Point, ScrollEvent, ScrollStrategy,
+    SharedString, Size, Subscription, WeakEntity, Window, canvas, div, px, relative, size, white,
 };
 use sd_protocol::{DesktopSessionEntry, ROW_ORDER_NAME, ROW_ORDER_STATE, SessionGroup, Settings};
 
-use crate::state::{AppActionSink, AppCommand, AppState, SidebarSection};
+use super::deck::{RESTART_NOT_READY, unavailable_item};
+use crate::state::{AppActionSink, AppCommand, AppState, SidebarSection, list_step};
 use crate::theme::DeckPalette;
 
 pub const ROW_HEIGHT: f32 = 46.0;
@@ -29,6 +30,9 @@ const GLYPH_WIDTH: f32 = 40.0;
 const END_WIDTH: f32 = 44.0;
 const ROW_GROUP: &str = "sd-sidebar-row";
 pub const TIP_SELECTOR: &str = "sd-sidebar-tip";
+pub const STATE_TIP_SELECTOR: &str = "sd-sidebar-tip-state";
+pub const MODEL_TIP_SELECTOR: &str = "sd-sidebar-tip-model";
+pub const SUBAGENT_TIP_SELECTOR: &str = "sd-sidebar-tip-subagents";
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum FlatItem {
@@ -36,10 +40,14 @@ pub enum FlatItem {
     SessionRow(Box<DesktopSessionEntry>),
 }
 
-/// Ungrouped rows have no header; a collapsed group keeps its header and hides its rows.
+/// Ungrouped rows have no header; a collapsed group keeps its header and hides its rows. A group with no
+/// sessions shows nothing, as WPF's grouping shows no group without rows; it stays in the saved groups.
 pub fn flatten_sections(sections: &[SidebarSection<'_>]) -> Vec<FlatItem> {
     let mut items = Vec::new();
     for section in sections {
+        if section.rows.is_empty() {
+            continue;
+        }
         if !section.name.is_empty() {
             items.push(FlatItem::GroupHeader {
                 name: section.name.to_string(),
@@ -65,6 +73,21 @@ pub fn item_sizes(items: &[FlatItem], zoom: f32) -> Vec<Size<Pixels>> {
             size(px(0.), px(height * zoom))
         })
         .collect()
+}
+
+/// The row Up or Down lands on: a step through the rows the list shows (agents in the background cannot be
+/// opened), from the front session, clamped at the ends. `None` when that is where the list already is.
+pub fn arrow_target(items: &[FlatItem], front: Option<&str>, delta: i32) -> Option<String> {
+    let rows: Vec<&DesktopSessionEntry> = items
+        .iter()
+        .filter_map(|item| match item {
+            FlatItem::SessionRow(row) if !row.is_background_agent => Some(&**row),
+            _ => None,
+        })
+        .collect();
+    let current = front.and_then(|front| rows.iter().position(|r| r.host_id == front));
+    let target = list_step(rows.len(), current, delta)?;
+    (Some(target) != current).then(|| rows[target].host_id.clone())
 }
 
 /// The app header's bottom border is the rule above the first item; a second one there would be a 2px line.
@@ -391,12 +414,13 @@ fn row_menu(
                     .on_click(send(sink, AppCommand::RestartSession(host.clone()))),
             )
     } else {
+        let restart = if row.can_restart {
+            PopupMenuItem::new(restart_label(&row)).on_click(send(sink, AppCommand::RestartSession(host.clone())))
+        } else {
+            unavailable_item(restart_label(&row).into(), RESTART_NOT_READY.into())
+        };
         menu.item(PopupMenuItem::new("End session").on_click(send(sink, AppCommand::EndSession(host.clone()))))
-            .item(
-                PopupMenuItem::new(restart_label(&row))
-                    .disabled(!row.can_restart)
-                    .on_click(send(sink, AppCommand::RestartSession(host.clone()))),
-            )
+            .item(restart)
     }
     .separator();
     if row.is_unread {
@@ -412,6 +436,7 @@ fn row_menu(
         .item(PopupMenuItem::new("Copy session id").on_click(send(sink, AppCommand::CopyText(row.session_id.clone()))))
         .item(PopupMenuItem::new("Copy folder").on_click(send(sink, AppCommand::CopyText(row.cwd.clone()))))
         .separator();
+    let menu = columns_submenu(menu, state, sink, window, cx);
     sort_submenu(menu, state, sink, window, cx)
 }
 
@@ -462,6 +487,7 @@ fn group_menu(
             }
         }))
         .separator();
+    let menu = columns_submenu(menu, state, sink, window, cx);
     sort_submenu(menu, state, sink, window, cx)
 }
 
@@ -491,25 +517,46 @@ fn sort_submenu(
     menu.submenu("Sort rows", window, cx, move |sub, _, _| sort_items(sub, by_name, &sink))
 }
 
-fn list_menu(menu: PopupMenu, state: &Entity<AppState>, sink: &AppActionSink, cx: &mut Context<PopupMenu>) -> PopupMenu {
-    let s = state.read(cx);
-    let by_name = s.is_name_order();
-    let shown: Vec<bool> = OptionalColumn::ALL.iter().map(|c| is_column_visible(&s.settings, *c)).collect();
-    let mut menu = menu.item(PopupMenuItem::label("Columns"));
+fn column_items(menu: PopupMenu, state: &Entity<AppState>, sink: &AppActionSink, cx: &mut Context<PopupMenu>) -> PopupMenu {
+    let settings = &state.read(cx).settings;
+    let shown: Vec<bool> = OptionalColumn::ALL.iter().map(|c| is_column_visible(settings, *c)).collect();
+    let mut menu = menu;
     for (column, visible) in OptionalColumn::ALL.into_iter().zip(shown) {
         let (state, sink) = (state.clone(), sink.clone());
         menu = menu.item(PopupMenuItem::new(column.label()).checked(visible).on_click(move |_, _, cx| {
             sink(toggle_column(&state.read(cx).settings, column));
         }));
     }
+    menu
+}
+
+/// The list's own menu needs an empty area to right-click; rows and group headers offer the columns too.
+fn columns_submenu(
+    menu: PopupMenu,
+    state: &Entity<AppState>,
+    sink: &AppActionSink,
+    window: &mut Window,
+    cx: &mut Context<PopupMenu>,
+) -> PopupMenu {
+    let (state, sink) = (state.clone(), sink.clone());
+    menu.submenu("Columns", window, cx, move |sub, _, cx| column_items(sub, &state, &sink, cx))
+}
+
+fn list_menu(menu: PopupMenu, state: &Entity<AppState>, sink: &AppActionSink, cx: &mut Context<PopupMenu>) -> PopupMenu {
+    let by_name = state.read(cx).is_name_order();
+    let menu = column_items(menu.item(PopupMenuItem::label("Columns")), state, sink, cx);
     sort_items(menu.separator().item(PopupMenuItem::label("Sort rows")), by_name, sink)
 }
 
 fn tip(text: impl Into<SharedString>) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
+    tip_as(TIP_SELECTOR, text)
+}
+
+fn tip_as(selector: &'static str, text: impl Into<SharedString>) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
     let text = text.into();
     move |window, cx| {
         let text = text.clone();
-        Tooltip::element(move |_, _| div().debug_selector(|| TIP_SELECTOR.into()).child(text.clone())).build(window, cx)
+        Tooltip::element(move |_, _| div().debug_selector(|| selector.into()).child(text.clone())).build(window, cx)
     }
 }
 
@@ -548,6 +595,7 @@ pub struct SidebarView {
     focus_request: u64,
     zoom: f32,
     scroll: VirtualListScrollHandle,
+    focus: FocusHandle,
     press: Rc<Cell<Option<Press>>>,
     open_menu: Option<EntityId>,
     _menu_watch: Vec<Subscription>,
@@ -570,6 +618,7 @@ impl SidebarView {
             focus_request: 0,
             zoom: 1.0,
             scroll: VirtualListScrollHandle::new(),
+            focus: cx.focus_handle(),
             press: Rc::default(),
             open_menu: None,
             _menu_watch: Vec::new(),
@@ -589,6 +638,28 @@ impl SidebarView {
 
     pub fn menu_open(&self) -> bool {
         self.open_menu.is_some()
+    }
+
+    pub fn focus_handle(&self) -> &FocusHandle {
+        &self.focus
+    }
+
+    /// Up and Down step through the list while it has the keyboard, opening each session as they go and leaving
+    /// the keyboard here, so the next press steps again.
+    fn on_key(&mut self, ev: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        let m = &ev.keystroke.modifiers;
+        if m.control || m.alt || m.shift || m.platform || m.function {
+            return;
+        }
+        let delta = match ev.keystroke.key.as_str() {
+            "up" => -1,
+            "down" => 1,
+            _ => return,
+        };
+        cx.stop_propagation();
+        if let Some(host_id) = arrow_target(&self.items, self.front.as_deref(), delta) {
+            (self.sink)(AppCommand::BrowseSession(host_id));
+        }
     }
 
     fn menu_opened(&mut self, menu: &Entity<PopupMenu>, cx: &mut Context<Self>) {
@@ -740,7 +811,7 @@ impl SidebarView {
             .pl(self.z(14.))
             .pr(self.z(12.))
             .bg(p.titlebar_bg)
-            .when(rule, |d| d.border_t_1().border_color(p.border2))
+            .when(rule, |d| d.border_t_1().border_color(p.border))
             .cursor_pointer()
             .child(
                 Icon::new(if collapsed { IconName::ChevronRight } else { IconName::ChevronDown })
@@ -772,6 +843,11 @@ impl SidebarView {
             .into_any_element()
     }
 
+    /// Whether the row's parts may show their own tooltips: never over an open menu, as for the row's.
+    fn tips(&self) -> bool {
+        self.open_menu.is_none()
+    }
+
     fn render_glyph(&self, row: &DesktopSessionEntry, is_front: bool, p: &DeckPalette) -> impl IntoElement {
         let d = self.z(18.);
         let dot = div().size(d).rounded_full().flex().items_center().justify_center().flex_none();
@@ -789,7 +865,9 @@ impl SidebarView {
                 dot.border_2().border_color(p.blue).child(div().size(self.z(6.)).rounded_full().bg(p.blue))
             }
         };
+        let tooltip = (self.tips() && !row.state_tooltip.is_empty()).then(|| row.state_tooltip.clone());
         div()
+            .id(SharedString::from(format!("sd-row-glyph-{}", row.host_id)))
             .relative()
             .h_full()
             .w(self.z(GLYPH_WIDTH))
@@ -799,6 +877,7 @@ impl SidebarView {
             .justify_center()
             .when(is_front, |d| d.child(div().absolute().left_0().top_0().bottom_0().w(px(3.)).bg(p.blue)))
             .child(glyph)
+            .when_some(tooltip, |d, text| d.tooltip(tip_as(STATE_TIP_SELECTOR, text)))
     }
 
     fn render_session_cell(&self, row: &DesktopSessionEntry, p: &DeckPalette) -> impl IntoElement {
@@ -827,7 +906,7 @@ impl SidebarView {
                         .mr(self.z(8.))
                         .bg(p.track_bg)
                         .border_1()
-                        .border_color(p.border2)
+                        .border_color(p.border)
                         .child(Icon::new(IconName::Bot).size(self.z(10.)).text_color(p.fg3))
                         .child(
                             div()
@@ -850,8 +929,12 @@ impl SidebarView {
                     .child(row.name.clone()),
             )
             .when(row.subagents > 0, |d| {
+                let tooltip = (self.tips() && !row.subagent_tooltip.is_empty()).then(|| row.subagent_tooltip.clone());
                 d.child(
                     pill(8.)
+                        .id(SharedString::from(format!("sd-row-subagents-{}", row.host_id)))
+                        .debug_selector(|| "sd-row-subagents".into())
+                        .when_some(tooltip, |d, text| d.tooltip(tip_as(SUBAGENT_TIP_SELECTOR, text)))
                         .bg(p.blue)
                         .child(Icon::new(IconName::Settings).size(self.z(10.)).text_color(white()))
                         .child(
@@ -864,12 +947,15 @@ impl SidebarView {
                 )
             })
             .when(!row.model_chip.is_empty(), |d| {
+                let tooltip = (self.tips() && !row.model_tooltip.is_empty()).then(|| row.model_tooltip.clone());
                 d.child(
                     pill(4.)
+                        .id(SharedString::from(format!("sd-row-model-{}", row.host_id)))
                         .debug_selector(|| "sd-row-model".into())
+                        .when_some(tooltip, |d, text| d.tooltip(tip_as(MODEL_TIP_SELECTOR, text)))
                         .bg(p.track_bg)
                         .border_1()
-                        .border_color(p.border2)
+                        .border_color(p.border)
                         .child(
                             div()
                                 .text_size(self.z(9.5))
@@ -939,7 +1025,7 @@ impl SidebarView {
             .w_full()
             .flex()
             .items_center()
-            .when(rule, |d| d.border_t_1().border_color(p.border2))
+            .when(rule, |d| d.border_t_1().border_color(p.border))
             .cursor_pointer()
             .when_some(tint, |d, c| d.bg(c))
             .hover(move |s| s.bg(hover))
@@ -1015,7 +1101,7 @@ impl Render for SidebarView {
         let p = DeckPalette::get(cx);
         let state = self.state.clone();
         let s = state.read(cx);
-        let empty = s.sessions.is_empty() && s.groups.is_empty();
+        let empty = s.sessions.is_empty();
         let detail = match (&s.status_message, s.daemon_connected) {
             (Some(message), _) => message.clone(),
             (None, true) => "No live sessions".to_string(),
@@ -1040,6 +1126,9 @@ impl Render for SidebarView {
         let list = list.context_menu(tracked(&cx.weak_entity(), move |menu, _, cx| list_menu(menu, &menu_state, &menu_sink, cx)));
         div()
             .id("sd-sidebar")
+            .track_focus(&self.focus)
+            .on_key_down(cx.listener(Self::on_key))
+            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| window.focus(&this.focus, cx)))
             .relative()
             .size_full()
             .flex()
@@ -1115,8 +1204,41 @@ mod tests {
             vec![group("Work", false, &["s1", "s2"]), group("Later", true, &["s3"]), group("Empty", false, &[])],
         );
         let items = flatten_sections(&state.sidebar_sections());
-        assert_eq!(shape(&items), vec!["[Work 2]", "work-a", "work-b", "[Later 1 +]", "loose", "[Empty 0]"]);
+        assert_eq!(shape(&items), vec!["[Work 2]", "work-a", "work-b", "[Later 1 +]", "loose"]);
         assert!(!items.iter().any(|i| matches!(i, FlatItem::GroupHeader { name, .. } if name.is_empty())));
+    }
+
+    #[test]
+    fn a_group_with_no_sessions_shows_nothing_but_stays_saved() {
+        let state = state_with(vec![entry("h1", "s1", "loose")], vec![group("Empty", false, &[]), group("Gone", true, &["s9"])]);
+        assert_eq!(shape(&flatten_sections(&state.sidebar_sections())), vec!["loose"]);
+        assert_eq!(state.groups.iter().map(|g| g.name.as_str()).collect::<Vec<_>>(), vec!["Empty", "Gone"]);
+    }
+
+    #[test]
+    fn up_and_down_step_through_the_rows_shown_from_the_front_session() {
+        let mut agent = entry("h3", "s3", "agent");
+        agent.is_background_agent = true;
+        let items = flatten_sections(&state_with(
+            vec![
+                grouped(entry("h1", "s1", "a"), "Work", 1),
+                grouped(entry("h2", "s2", "b"), "Work", 1),
+                agent,
+                grouped(entry("h4", "s4", "hidden"), "Later", 2),
+                entry("h5", "s5", "c"),
+            ],
+            vec![group("Work", false, &["s1", "s2"]), group("Later", true, &["s4"])],
+        )
+        .sidebar_sections());
+        assert_eq!(arrow_target(&items, None, 1).as_deref(), Some("h1"), "nothing in front: Down starts at the top");
+        assert_eq!(arrow_target(&items, None, -1).as_deref(), Some("h5"), "and Up at the bottom");
+        assert_eq!(arrow_target(&items, Some("h1"), 1).as_deref(), Some("h2"));
+        assert_eq!(arrow_target(&items, Some("h2"), 1).as_deref(), Some("h5"), "past the agent and the collapsed group");
+        assert_eq!(arrow_target(&items, Some("h5"), -1).as_deref(), Some("h2"));
+        assert_eq!(arrow_target(&items, Some("h5"), 1), None, "the last row stays put");
+        assert_eq!(arrow_target(&items, Some("h1"), -1), None, "as does the first");
+        assert_eq!(arrow_target(&items, Some("h4"), 1).as_deref(), Some("h1"), "a front session the list hides counts as none");
+        assert_eq!(arrow_target(&[], None, 1), None);
     }
 
     #[test]
@@ -1392,6 +1514,114 @@ mod tests {
         cx.executor().advance_clock(Duration::from_millis(800));
         frame(cx);
         cx.debug_bounds(TIP_SELECTOR).is_some()
+    }
+
+    fn browsed(sent: &Sent) -> Vec<String> {
+        sent.lock()
+            .unwrap()
+            .iter()
+            .filter_map(|c| if let AppCommand::BrowseSession(h) = c { Some(h.clone()) } else { None })
+            .collect()
+    }
+
+    #[test]
+    fn a_click_in_the_list_gives_it_the_keyboard_and_up_and_down_browse_without_taking_it_away() {
+        let mut app = TestAppContext::single();
+        app.update(gpui_kit::init);
+        let (sink, sent) = recording_sink();
+        let rows = vec![entry("h1", "s1", "first"), entry("h2", "s2", "second")];
+        let (sidebar, cx) = app.add_window_view(|window, cx| {
+            let state = cx.new(|_| {
+                let mut state = state_with(rows, vec![]);
+                state.handle(AppCommand::CloseAllTabs);
+                state
+            });
+            SidebarView::new(state, sink, window, cx)
+        });
+        frame(cx);
+        cx.simulate_keystrokes("down");
+        assert!(browsed(&sent).is_empty(), "keys reach the list only once it has the keyboard");
+
+        let below_the_rows = point(px(120.), px(ROW_HEIGHT * 4.));
+        cx.simulate_mouse_down(below_the_rows, MouseButton::Left, gpui_kit::Modifiers::default());
+        cx.simulate_mouse_up(below_the_rows, MouseButton::Left, gpui_kit::Modifiers::default());
+        frame(cx);
+        let focused = cx.update(|window, cx| sidebar.read(cx).focus_handle().is_focused(window));
+        assert!(focused, "a click in the list gives it the keyboard");
+
+        cx.simulate_keystrokes("down");
+        assert_eq!(browsed(&sent), vec!["h1"]);
+        cx.simulate_keystrokes("up");
+        assert_eq!(browsed(&sent), vec!["h1", "h2"], "with nothing in front, Up starts from the bottom");
+        cx.simulate_keystrokes("ctrl-down shift-up left");
+        assert_eq!(browsed(&sent).len(), 2, "only a plain Up or Down steps");
+        assert!(!sent.lock().unwrap().iter().any(|c| matches!(c, AppCommand::OpenSession(_))), "browsing never asks for the keyboard");
+    }
+
+    fn hover_shows(cx: &mut gpui_test::VisualTestContext, at: Point<Pixels>, selector: &'static str) -> bool {
+        tip_shown_after_hover(cx, at);
+        cx.debug_bounds(selector).is_some()
+    }
+
+    #[test]
+    fn the_state_glyph_the_model_pill_and_the_subagent_badge_each_explain_themselves() {
+        let mut app = TestAppContext::single();
+        app.update(gpui_kit::init);
+        let mut row = entry("h1", "s1", "a session");
+        row.row_tooltip = "the whole row".into();
+        row.state_tooltip = "Working".into();
+        row.model_chip = "Opus 5.5".into();
+        row.model_tooltip = "Claude Code · claude-opus-5-5".into();
+        row.subagents = 2;
+        row.subagent_tooltip = "2 subagents working".into();
+        let (sidebar, cx) = app.add_window_view(|window, cx| {
+            let state = cx.new(|_| state_with(vec![row], vec![]));
+            let sink: AppActionSink = Arc::new(|_| {});
+            SidebarView::new(state, sink, window, cx)
+        });
+        frame(cx);
+        let model = cx.debug_bounds("sd-row-model").expect("the model pill is drawn").center();
+        let badge = cx.debug_bounds("sd-row-subagents").expect("the badge is drawn").center();
+        let glyph = point(px(20.), px(ROW_HEIGHT * 0.5));
+        let name = point(px(70.), px(ROW_HEIGHT * 0.5));
+
+        assert!(hover_shows(cx, glyph, STATE_TIP_SELECTOR), "the glyph names the state");
+        assert!(cx.debug_bounds(TIP_SELECTOR).is_none(), "in place of the row's tooltip");
+        assert!(hover_shows(cx, model, MODEL_TIP_SELECTOR));
+        assert!(hover_shows(cx, badge, SUBAGENT_TIP_SELECTOR));
+        assert!(hover_shows(cx, name, TIP_SELECTOR), "the rest of the row keeps the row's tooltip");
+        assert!(cx.debug_bounds(STATE_TIP_SELECTOR).is_none());
+
+        let press = point(px(70.), px(ROW_HEIGHT * 0.5));
+        cx.simulate_mouse_down(press, MouseButton::Right, gpui_kit::Modifiers::default());
+        cx.simulate_mouse_up(press, MouseButton::Right, gpui_kit::Modifiers::default());
+        frame(cx);
+        assert!(sidebar.read_with(cx, |s, _| s.menu_open()));
+        assert!(!hover_shows(cx, glyph, STATE_TIP_SELECTOR), "no part's tooltip opens over a menu either");
+    }
+
+    fn restart_offered_disabled(can_restart: bool) -> bool {
+        let mut app = TestAppContext::single();
+        app.update(gpui_kit::init);
+        let mut row = entry("h1", "", "a session");
+        row.can_restart = can_restart;
+        let (_sidebar, cx) = app.add_window_view(|window, cx| {
+            let state = cx.new(|_| state_with(vec![row], vec![]));
+            let sink: AppActionSink = Arc::new(|_| {});
+            SidebarView::new(state, sink, window, cx)
+        });
+        frame(cx);
+        let press = point(px(70.), px(ROW_HEIGHT * 0.5));
+        cx.simulate_mouse_down(press, MouseButton::Right, gpui_kit::Modifiers::default());
+        cx.simulate_mouse_up(press, MouseButton::Right, gpui_kit::Modifiers::default());
+        frame(cx);
+        cx.debug_bounds("sd-unavailable-Restart session (resume on the installed CLI)").is_some()
+    }
+
+    #[test]
+    fn restart_is_offered_disabled_with_its_reason_until_the_session_reports_an_id() {
+        assert!(restart_offered_disabled(false));
+        assert!(!restart_offered_disabled(true), "a session that can restart gets the plain item");
     }
 
     #[test]

@@ -237,7 +237,7 @@ impl ChatView {
                         .text_size(rems(0.9))
                         .text_color(p.chat_fg2)
                         .child(format!("{} covers", a.label))
-                        .child(div().font_family(crate::theme::mono_font()).text_color(p.chat_fg).child(a.detail.clone())),
+                        .child(div().font_family(crate::theme::chat_mono_font()).text_color(p.chat_fg).child(a.detail.clone())),
                 )
             })
             .child(row)

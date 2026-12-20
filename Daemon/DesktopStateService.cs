@@ -552,8 +552,13 @@ internal sealed class DesktopStateService : IDisposable
             CanRestart = r.CanRestart,
             Profile = r.Host.Profile,
             TranscriptPath = r.TranscriptPath,
-            Title = info.Title.Length > 0 ? info.Title : r.Host.Title,
+            Title = TitleMarks.Strip(info.Title.Length > 0 ? info.Title : r.Host.Title),
             RowTooltip = r.RowTooltip,
+            StateTooltip = r.StateTooltip,
+            ModelTooltip = r.ModelTooltip,
+            SubagentTooltip = r.SubagentTooltip,
+            HostPid = r.Host.HostPid,
+            ChildPid = r.Host.ChildPid,
             StateUpdatedAtMs = Ms(r.LastChanged),
         };
     }

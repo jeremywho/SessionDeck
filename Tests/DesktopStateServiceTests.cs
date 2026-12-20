@@ -157,6 +157,46 @@ public class DesktopStateServiceTests : IDisposable
     }
 
     [Fact]
+    public void Desktop_entries_carry_each_part_s_tooltip_both_pids_and_a_title_without_its_mark()
+    {
+        var svc = Service();
+        var claude = Host("h1", "s1");
+        claude.Title = "✳ local chess";
+        claude.HostPid = 4100;
+        claude.ChildPid = 4200;
+        var working = Info("s1", "busy", "alpha");
+        working.SubagentsActive = 2;
+        working.SubagentsTotal = 5;
+        var shell = new HostRecord { Id = "h2", Provider = "Shell", Title = @"C:\Program Files\PowerShell\7\pwsh.exe", Protocol = 4, HostPid = 51, ChildPid = 52 };
+        var named = Host("h3", "s3");
+        var titled = Info("s3", "idle", "gamma");
+        titled.Title = "◐ Working";
+        Live((claude, working), (shell, null), (named, titled));
+        svc.Rebuild();
+
+        var h1 = Entry(svc, "h1");
+        Assert.Equal("local chess", h1.Title);
+        Assert.Equal("Working", h1.StateTooltip);
+        Assert.Equal("Claude Code · claude-opus-5", h1.ModelTooltip);
+        Assert.Equal("2 subagents working · 5 this session", h1.SubagentTooltip);
+        Assert.Equal((4100, 4200), (h1.HostPid, h1.ChildPid));
+
+        var h2 = Entry(svc, "h2");
+        Assert.Equal("pwsh", h2.Title);
+        Assert.Equal((51, 52), (h2.HostPid, h2.ChildPid));
+        Assert.Equal("", h2.ModelTooltip);
+        Assert.Equal("", h2.SubagentTooltip);
+
+        var h3 = Entry(svc, "h3");
+        Assert.Equal("Working", h3.Title);
+        Assert.Equal("Unread", h3.StateTooltip);
+
+        string desktop = DesktopJson.ToJson(svc.DesktopSessions);
+        foreach (var key in new[] { "\"stateTooltip\":", "\"modelTooltip\":", "\"subagentTooltip\":", "\"hostPid\":4100", "\"childPid\":4200" })
+            Assert.Contains(key, desktop);
+    }
+
+    [Fact]
     public void The_mobile_catalog_is_exactly_what_SessionCatalog_builds_from_the_same_pairs()
     {
         var svc = Service("{\"ReadAt\":{\"s1\":" + Ms(At(5)) + "},\"SessionGroups\":[{\"Name\":\"tr\",\"Members\":[\"s3\"]}]}");
