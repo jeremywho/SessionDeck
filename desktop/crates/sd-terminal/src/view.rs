@@ -230,6 +230,7 @@ pub struct TerminalView {
     thumb_grab: Option<f32>,
     pointer_in: bool,
     pointer_on_scrollbar: bool,
+    window_hovered: bool,
     /// Runs only while a focused terminal's program asked for a blinking cursor.
     blink_task: Option<Task<()>>,
     blink_on: bool,
@@ -263,6 +264,7 @@ impl TerminalView {
             thumb_grab: None,
             pointer_in: false,
             pointer_on_scrollbar: false,
+            window_hovered: false,
             blink_task: None,
             blink_on: true,
             blink_cursor: None,
@@ -652,6 +654,17 @@ impl TerminalView {
             }
         }
         cx.notify();
+    }
+
+    /// Windows sends no mouse event when the pointer leaves the window, only a redraw with the window no longer
+    /// hovered; that is the pointer leaving the pane too.
+    fn note_window_hover(&mut self, hovered: bool) {
+        if self.window_hovered && !hovered {
+            self.pointer_in = false;
+            self.pointer_on_scrollbar = false;
+            self.hovered_link = None;
+        }
+        self.window_hovered = hovered;
     }
 
     /// How strongly the scrollbar shows, or `None` when it is hidden: it shows with history to scroll through
@@ -1148,9 +1161,10 @@ impl Element for TerminalCanvas {
         window: &mut Window,
         cx: &mut App,
     ) -> Self::PrepaintState {
-        let (look, fonts) = self
-            .view
-            .update(cx, |view, _| (view.look.clone(), view.resolved_fonts(window)));
+        let (look, fonts) = self.view.update(cx, |view, _| {
+            view.note_window_hover(window.is_window_hovered());
+            (view.look.clone(), view.resolved_fonts(window))
+        });
         let (cell_width, line_height) = measure_cell(&look, &fonts, window);
         let (cols, rows) = fit_grid(
             f32::from(bounds.size.width),
@@ -1720,6 +1734,38 @@ mod tests {
         frame(cx);
         assert_eq!(term.read_with(cx, |t, _| t.scrollbar), None, "the alternate screen has no history");
         assert_eq!(alpha(cx), None);
+    }
+
+    #[test]
+    fn the_pointer_leaving_the_window_lets_go_of_the_scrollbar_hover_and_the_link_underline() {
+        let mut app = gpui_test::TestAppContext::single();
+        let (term, cx) = terminal(TerminalCallbacks::default(), &mut app);
+        fill_history(&term, cx);
+        term.update(cx, |t, cx| t.feed_bytes(b"https://x.io/left", cx));
+        frame(cx);
+        let alpha = |cx: &mut gpui_test::VisualTestContext| term.read_with(cx, |t, _| t.scrollbar_alpha());
+        let leave = |cx: &mut gpui_test::VisualTestContext| {
+            term.update(cx, |t, _| {
+                t.note_window_hover(true);
+                t.note_window_hover(false);
+            });
+            frame(cx);
+        };
+
+        let strip = bar_of(&term, cx).strip().center();
+        cx.simulate_mouse_move(strip, None, no_mods());
+        frame(cx);
+        assert_eq!(alpha(cx), Some(ALPHA_HOVER), "control: lit under the pointer");
+        leave(cx);
+        assert_eq!(alpha(cx), None, "gone with the pointer, at the bottom of history");
+
+        let (col, row) = term.read_with(cx, |t, _| t.emulator().cursor_position()).unwrap();
+        let on_link = term.read_with(cx, |t, _| t.geometry.unwrap().cell_bounds(col - 3, row, 1).center());
+        cx.simulate_mouse_move(on_link, None, no_mods());
+        frame(cx);
+        assert!(term.read_with(cx, |t, _| t.hovered_link.is_some()), "control: the link is underlined");
+        leave(cx);
+        assert!(term.read_with(cx, |t, _| t.hovered_link.is_none() && !t.pointer_in));
     }
 
     #[test]
