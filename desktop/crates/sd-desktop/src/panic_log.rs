@@ -11,12 +11,35 @@ use chrono::{DateTime, SecondsFormat};
 
 const LOG_NAME: &str = "sessiondeck-desktop-error.log";
 const ROTATE_AT: u64 = 1024 * 1024;
+const PASTE_LOG_NAME: &str = "sessiondeck-desktop-paste.log";
+const PASTE_ROTATE_AT: u64 = 256 * 1024;
 
 static INSTALL: Once = Once::new();
 
 /// `%TEMP%\sessiondeck-desktop-error.log`, beside the tray app's `sessiondeck-error.log`.
 pub fn log_path() -> PathBuf {
-    std::env::var_os("TEMP").filter(|t| !t.is_empty()).map_or_else(std::env::temp_dir, PathBuf::from).join(LOG_NAME)
+    temp_folder().join(LOG_NAME)
+}
+
+/// `%TEMP%\sessiondeck-desktop-paste.log`: how each Ctrl+V was routed and what the clipboard gave, never its text.
+pub fn paste_log_path() -> PathBuf {
+    temp_folder().join(PASTE_LOG_NAME)
+}
+
+fn temp_folder() -> PathBuf {
+    std::env::var_os("TEMP").filter(|t| !t.is_empty()).map_or_else(std::env::temp_dir, PathBuf::from)
+}
+
+/// Tests never write to `%TEMP%`.
+pub(crate) fn trace_paste(detail: &str) {
+    #[cfg(not(test))]
+    append_with_limit(&paste_log_path(), &format_paste_record(&utc_now(), detail), PASTE_ROTATE_AT);
+    #[cfg(test)]
+    let _ = detail;
+}
+
+pub(crate) fn format_paste_record(at: &str, detail: &str) -> String {
+    format!("{at} pid={} {detail}\n", std::process::id())
 }
 
 /// Records every panic to [`log_path`] before the previous hook runs. A panic inside a GPUI window procedure
@@ -58,7 +81,11 @@ pub(crate) fn format_record(at: &str, thread: &str, message: &str, location: &st
 
 /// Best effort and never panics: a failure to write is dropped, since the hook has nowhere to report it.
 pub(crate) fn append(path: &Path, record: &str) {
-    if std::fs::metadata(path).is_ok_and(|m| m.len() >= ROTATE_AT) {
+    append_with_limit(path, record, ROTATE_AT);
+}
+
+pub(crate) fn append_with_limit(path: &Path, record: &str, rotate_at: u64) {
+    if std::fs::metadata(path).is_ok_and(|m| m.len() >= rotate_at) {
         let _ = std::fs::rename(path, path.with_extension("log.old"));
     }
     if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
@@ -110,6 +137,26 @@ mod tests {
     #[test]
     fn the_log_sits_in_the_temp_folder() {
         assert_eq!(log_path().file_name().and_then(|n| n.to_str()), Some(LOG_NAME));
+        assert_eq!(paste_log_path().file_name().and_then(|n| n.to_str()), Some(PASTE_LOG_NAME));
+        assert_eq!(paste_log_path().parent(), log_path().parent());
         assert!(utc_now().ends_with('Z'));
+    }
+
+    #[test]
+    fn a_paste_trace_is_one_line_with_when_and_which_process() {
+        let line = format_paste_record("2026-12-19T10:00:00.000Z", "key=ctrl-v route=fallback handled=true");
+        assert_eq!(line, format!("2026-12-19T10:00:00.000Z pid={} key=ctrl-v route=fallback handled=true\n", std::process::id()));
+    }
+
+    #[test]
+    fn the_paste_log_is_set_aside_at_its_own_smaller_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(PASTE_LOG_NAME);
+        std::fs::write(&path, vec![b'x'; PASTE_ROTATE_AT as usize - 1]).unwrap();
+        append_with_limit(&path, "a\n", PASTE_ROTATE_AT);
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), PASTE_ROTATE_AT + 1, "under the limit it is appended to");
+        append_with_limit(&path, "b\n", PASTE_ROTATE_AT);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "b\n");
+        assert_eq!(std::fs::metadata(path.with_extension("log.old")).unwrap().len(), PASTE_ROTATE_AT + 1);
     }
 }

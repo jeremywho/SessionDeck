@@ -422,6 +422,17 @@ pub fn read_clipboard_paste() -> ClipboardPaste {
     }
 }
 
+pub fn read_terminal_paste() -> sd_terminal::PasteContent {
+    #[cfg(windows)]
+    {
+        win::read_terminal_paste()
+    }
+    #[cfg(not(windows))]
+    {
+        sd_terminal::PasteContent::Empty
+    }
+}
+
 pub fn paste_from_item(item: Option<&gpui_kit::ClipboardItem>) -> ClipboardPaste {
     let Some(item) = item else { return ClipboardPaste::Empty };
     if let Some(text) = item.text().filter(|t| !t.is_empty()) {
@@ -499,22 +510,32 @@ mod win {
     use windows::Win32::System::Ole::{CF_BITMAP, CF_DIB, CF_DIBV5, CF_OEMTEXT, CF_TEXT, CF_UNICODETEXT};
     use windows::core::PCWSTR;
 
+    use sd_terminal::PasteContent;
+
     use super::{ClipboardImage, ClipboardPaste, detect_image_media_type, dib_to_png, encoded_image_to_png};
+    use crate::panic_log::trace_paste;
 
     struct ClipboardGuard;
 
+    const OPEN_ATTEMPTS: u32 = 20;
+
     impl ClipboardGuard {
-        /// Another process can hold the clipboard for a moment; retry briefly rather than fail.
-        fn open() -> Option<Self> {
-            for attempt in 0..10 {
+        /// Another process can hold the clipboard for a moment; retry briefly rather than fail. Gives the attempt
+        /// that opened it, counted from 1.
+        fn open() -> Option<(Self, u32)> {
+            let mut attempt = 1;
+            loop {
                 if unsafe { OpenClipboard(None) }.is_ok() {
-                    return Some(Self);
+                    return Some((Self, attempt));
                 }
-                if attempt < 9 {
-                    std::thread::sleep(std::time::Duration::from_millis(10));
+                let err = std::io::Error::last_os_error();
+                if attempt == OPEN_ATTEMPTS {
+                    trace_paste(&format!("clipboard open_failed attempts={OPEN_ATTEMPTS} err={err}"));
+                    return None;
                 }
+                attempt += 1;
+                std::thread::sleep(std::time::Duration::from_millis(10));
             }
-            None
         }
     }
 
@@ -628,29 +649,77 @@ mod win {
     }
 
     pub fn read_text() -> Option<String> {
-        let _guard = ClipboardGuard::open()?;
+        let (_guard, _) = ClipboardGuard::open()?;
         text_in_open_clipboard()
     }
 
+    enum Found {
+        Text(String),
+        Image(RawImage),
+        Nothing { has_text: bool, has_image: bool },
+    }
+
+    /// Everything a paste needs from one open. The guard is dropped on return, so callers log with the clipboard
+    /// already closed again.
+    fn read_once(want_image: bool) -> Option<(Found, u32)> {
+        let (_guard, attempts) = ClipboardGuard::open()?;
+        if let Some(text) = text_in_open_clipboard() {
+            return Some((Found::Text(text), attempts));
+        }
+        let (has_text, has_image) = (has_text(), has_image());
+        if want_image
+            && !has_text
+            && let Some(raw) = image_in_open_clipboard()
+        {
+            return Some((Found::Image(raw), attempts));
+        }
+        Some((Found::Nothing { has_text, has_image }, attempts))
+    }
+
     pub fn read_paste() -> ClipboardPaste {
-        let raw = {
-            let Some(_guard) = ClipboardGuard::open() else { return ClipboardPaste::Empty };
-            if let Some(text) = text_in_open_clipboard() {
-                return ClipboardPaste::Text(text);
-            }
-            if has_text() {
-                return ClipboardPaste::Empty;
-            }
-            let Some(raw) = image_in_open_clipboard() else { return ClipboardPaste::Empty };
-            raw
+        let Some((found, attempts)) = read_once(true) else { return ClipboardPaste::Empty };
+        let empty = |has_text: bool, has_image: bool| {
+            trace_paste(&format!("clipboard read_paste empty attempts={attempts} has_text={has_text} has_image={has_image}"));
+            ClipboardPaste::Empty
         };
-        raw.finish().and_then(|image| encoded_image_to_png(&image.bytes).ok()).map_or(ClipboardPaste::Empty, ClipboardPaste::ImagePng)
+        match found {
+            Found::Text(text) => {
+                trace_paste(&format!("clipboard read_paste ok attempts={attempts} kind=text chars={}", text.chars().count()));
+                ClipboardPaste::Text(text)
+            }
+            Found::Image(raw) => match raw.finish().and_then(|image| encoded_image_to_png(&image.bytes).ok()) {
+                Some(png) => {
+                    trace_paste(&format!("clipboard read_paste ok attempts={attempts} kind=image bytes={}", png.len()));
+                    ClipboardPaste::ImagePng(png)
+                }
+                None => empty(false, true),
+            },
+            Found::Nothing { has_text, has_image } => empty(has_text, has_image),
+        }
+    }
+
+    pub fn read_terminal_paste() -> PasteContent {
+        let Some((found, attempts)) = read_once(false) else { return PasteContent::Empty };
+        match found {
+            Found::Text(text) => {
+                trace_paste(&format!("clipboard read_terminal_paste ok attempts={attempts} kind=text chars={}", text.chars().count()));
+                PasteContent::Text(text)
+            }
+            Found::Image(_) | Found::Nothing { has_text: false, has_image: true } => {
+                trace_paste(&format!("clipboard read_terminal_paste ok attempts={attempts} kind=image"));
+                PasteContent::NonTextImage
+            }
+            Found::Nothing { has_text, has_image } => {
+                trace_paste(&format!("clipboard read_terminal_paste empty attempts={attempts} has_text={has_text} has_image={has_image}"));
+                PasteContent::Empty
+            }
+        }
     }
 
     pub fn write_text(text: &str) -> bool {
         let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
         let byte_len = wide.len() * 2;
-        let Some(_guard) = ClipboardGuard::open() else { return false };
+        let Some((_guard, _)) = ClipboardGuard::open() else { return false };
         unsafe {
             let Ok(hglobal) = GlobalAlloc(GMEM_MOVEABLE, byte_len) else { return false };
             let ptr = GlobalLock(hglobal);

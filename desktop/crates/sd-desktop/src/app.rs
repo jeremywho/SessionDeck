@@ -10,8 +10,8 @@ use gpui_kit::component::resizable::{ResizableState, h_resizable, resizable_pane
 use gpui_kit::component::{Selectable as _, Sizable as _, TitleBar};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    App, AssetSource, Bounds, Context, Entity, FontWeight, Modifiers, MouseButton, SharedString, Subscription, Task,
-    TitlebarOptions, Window, WindowBounds, WindowOptions, div, px, size,
+    AnyWindowHandle, App, AssetSource, Bounds, Context, Entity, FontWeight, KeyContext, Modifiers, MouseButton, SharedString,
+    Subscription, Task, TitlebarOptions, WeakEntity, Window, WindowBounds, WindowOptions, div, px, size,
 };
 use sd_protocol::{Settings, SettingsPatch};
 
@@ -155,6 +155,57 @@ pub fn shortcut_command(key: &str, m: &Modifiers, secondary: bool) -> Option<App
 pub fn is_plain_paste(keystroke: &gpui_kit::Keystroke) -> bool {
     let m = &keystroke.modifiers;
     keystroke.key == "v" && m.control && !m.alt && !m.shift && !m.platform
+}
+
+pub fn has_input_context(context_stack: &[KeyContext]) -> bool {
+    context_stack.iter().any(|ctx| ctx.contains("Input"))
+}
+
+/// A Ctrl+V that no text box or terminal will take goes to the front pane, wherever the keyboard is: dictation
+/// tools send one after a click on a button, a menu or the pane itself has left the focus there.
+pub fn intercept_pastes(pastes: WeakEntity<PaneHost>, main_window: AnyWindowHandle, cx: &mut App) -> Subscription {
+    cx.intercept_keystrokes(move |event, window, cx| {
+        if window.window_handle() != main_window {
+            return;
+        }
+        let ks = &event.keystroke;
+        let in_input = has_input_context(&event.context_stack);
+        let in_terminal = || pastes.read_with(cx, |host, cx| host.is_terminal_focused(window, cx)).unwrap_or(false);
+        if is_plain_paste(ks) {
+            let in_terminal = in_terminal();
+            let had_focus = window.focused(cx).is_some();
+            let active_win = window.is_window_active();
+            let pane = pastes.read_with(cx, |host, cx| host.active_pane_kind(cx)).unwrap_or("none");
+            if in_input {
+                crate::panic_log::trace_paste(&format!("key=ctrl-v route=input-context active_win={active_win} had_focus={had_focus} pane={pane}"));
+                return;
+            }
+            if in_terminal {
+                crate::panic_log::trace_paste(&format!("key=ctrl-v route=terminal-focused active_win={active_win} had_focus={had_focus} pane={pane}"));
+                return;
+            }
+            let handled = pastes.update(cx, |host, cx| host.paste_into_active_pane(window, cx)).unwrap_or(false);
+            crate::panic_log::trace_paste(&format!(
+                "key=ctrl-v route=fallback handled={handled} active_win={active_win} had_focus={had_focus} pane={pane}"
+            ));
+            if handled {
+                cx.stop_propagation();
+            }
+        } else if ks.key == "v" {
+            let m = &ks.modifiers;
+            if m.control || m.platform || (!in_input && !in_terminal()) {
+                crate::panic_log::trace_paste(&format!(
+                    "key=v ctrl={} alt={} shift={} win={} in_input={in_input} had_focus={} active_win={}",
+                    m.control,
+                    m.alt,
+                    m.shift,
+                    m.platform,
+                    window.focused(cx).is_some(),
+                    window.is_window_active()
+                ));
+            }
+        }
+    })
 }
 
 /// The native title names the window for Alt+Tab, the taskbar and every `FindWindowW` in `platform`.
@@ -334,15 +385,7 @@ impl SessionDeckApp {
             let renderer = PaneHost::renderer(&host, fallback_renderer());
             deck.update(cx, |deck, _| deck.set_pane_renderer(renderer));
             subscriptions.push(cx.observe(&host, |_, _, cx| cx.notify()));
-            let pastes = host.downgrade();
-            subscriptions.push(cx.intercept_keystrokes(move |event, window, cx| {
-                if window.window_handle() != main_window || window.focused(cx).is_some() || !is_plain_paste(&event.keystroke) {
-                    return;
-                }
-                if pastes.update(cx, |host, cx| host.paste_into_active_chat(window, cx)).unwrap_or(false) {
-                    cx.stop_propagation();
-                }
-            }));
+            subscriptions.push(intercept_pastes(host.downgrade(), main_window, cx));
             host
         });
         let settings_view = cx.new(|cx| SettingsView::new(state.clone(), sink.clone(), window, cx));
@@ -676,6 +719,17 @@ mod tests {
         assert!(!is_plain_paste(&ks("ctrl-alt-v")), "AltGr+V is typing");
         assert!(!is_plain_paste(&ks("v")));
         assert!(!is_plain_paste(&ks("ctrl-c")));
+    }
+
+    #[test]
+    fn a_keystroke_is_in_a_text_box_when_any_context_on_its_path_is_an_input() {
+        let ctx = |s: &str| KeyContext::parse(s).unwrap();
+        assert!(!has_input_context(&[]));
+        assert!(!has_input_context(&[ctx("Root"), ctx("ChatView")]));
+        assert!(!has_input_context(&[ctx("Root"), ctx("Terminal")]));
+        assert!(has_input_context(&[ctx("Root"), ctx("ChatView"), ctx("Input")]));
+        assert!(has_input_context(&[ctx("Input multiline")]), "a textarea is an input too");
+        assert!(has_input_context(&[ctx("Input"), ctx("PopupMenu")]), "wherever on the path it sits");
     }
 
     #[test]

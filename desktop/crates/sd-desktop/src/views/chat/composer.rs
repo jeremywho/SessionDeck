@@ -774,6 +774,7 @@ impl ChatView {
 
     /// Taken ahead of the box's own paste, which opens the clipboard three times and tries each open once.
     fn on_paste(&mut self, _: &Paste, window: &mut Window, cx: &mut Context<Self>) {
+        crate::panic_log::trace_paste(&format!("chat on_paste can_type={}", self.can_type()));
         if !self.can_type() {
             return;
         }
@@ -1272,6 +1273,7 @@ impl ChatView {
         let textarea = Textarea::new(&self.composer.input).appearance(false).disabled(ended);
 
         div()
+            .debug_selector(|| "chat-composer-box".into())
             .relative()
             .w_full()
             .flex()
@@ -1283,6 +1285,17 @@ impl ChatView {
             .border_1()
             .border_color(p.chat_edge)
             .bg(p.input_bg)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    if this.can_type() {
+                        if !this.composer_focused(window, cx) {
+                            this.focus_composer(window, cx);
+                        }
+                        window.prevent_default();
+                    }
+                }),
+            )
             .capture_action(cx.listener(Self::on_move_up))
             .capture_action(cx.listener(Self::on_move_down))
             .capture_action(cx.listener(Self::on_tab))

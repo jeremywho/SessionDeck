@@ -221,6 +221,20 @@ impl TerminalView {
         self.exited
     }
 
+    pub fn is_exited(&self) -> bool {
+        self.exited.is_some()
+    }
+
+    pub fn paste_from_outside(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.exited.is_some() {
+            return false;
+        }
+        window.focus(&self.focus_handle, cx);
+        self.request_paste();
+        cx.notify();
+        true
+    }
+
     pub fn feed_bytes(&mut self, bytes: &[u8], cx: &mut Context<Self>) {
         self.emulator.feed_bytes(bytes);
         self.after_feed(cx);
@@ -1333,5 +1347,36 @@ mod tests {
         let b = g.cell_bounds(3, 2, 2);
         assert_eq!(b.origin, point(px(38.0), px(46.0)));
         assert_eq!(b.size, size(px(20.0), px(20.0)));
+    }
+
+    #[test]
+    fn a_paste_from_outside_takes_the_keyboard_and_sends_the_clipboard_until_the_process_exits() {
+        let mut app = gpui_test::TestAppContext::single();
+        app.update(gpui_kit::init);
+        let typed = Arc::new(std::sync::Mutex::new(Vec::<Vec<u8>>::new()));
+        let callbacks = TerminalCallbacks {
+            on_input: Arc::new({
+                let typed = typed.clone();
+                move |bytes| typed.lock().unwrap().push(bytes)
+            }),
+            on_paste_request: Arc::new(|| PasteContent::Text("spoken words".into())),
+            ..TerminalCallbacks::default()
+        };
+        let (term, cx) = app.add_window_view(|_, cx| TerminalView::new(callbacks, TerminalLook::default(), cx));
+        let focused = |cx: &mut gpui_test::VisualTestContext| cx.update(|window, cx| term.read(cx).focus_handle().is_focused(window));
+        let paste = |cx: &mut gpui_test::VisualTestContext| cx.update(|window, cx| term.update(cx, |t, cx| t.paste_from_outside(window, cx)));
+
+        assert!(!focused(cx));
+        assert!(!term.read_with(cx, |t, _| t.is_exited()));
+        assert!(paste(cx));
+        assert!(focused(cx), "the terminal takes the keyboard with the paste");
+        assert_eq!(*typed.lock().unwrap(), vec![b"spoken words".to_vec()]);
+
+        term.update(cx, |t, cx| t.set_exited(0, cx));
+        cx.update(|window, cx| window.blur(cx));
+        assert!(term.read_with(cx, |t, _| t.is_exited()));
+        assert!(!paste(cx), "an exited process takes no paste");
+        assert!(!focused(cx), "nor the keyboard");
+        assert_eq!(typed.lock().unwrap().len(), 1);
     }
 }

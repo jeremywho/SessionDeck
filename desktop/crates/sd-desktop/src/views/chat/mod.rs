@@ -325,6 +325,7 @@ impl ChatView {
     }
 
     pub fn paste_from_outside(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        crate::panic_log::trace_paste(&format!("chat paste_from_outside can_type={} find_open={}", self.can_type(), self.find.open));
         if self.find.open || !self.can_type() {
             return false;
         }
@@ -1052,6 +1053,33 @@ mod tests {
         cx.simulate_click(at, gpui_kit::Modifiers::default());
         frame(cx);
         assert!(composer_focused(&chat, cx));
+    }
+
+    #[test]
+    fn a_press_on_the_message_box_padding_gives_the_box_the_keyboard() {
+        let mut app = TestAppContext::single();
+        let (chat, cx) = chat_window(&mut app);
+        cx.update(|window, cx| {
+            let pane = chat.read(cx).focus.clone();
+            window.focus(&pane, cx);
+        });
+        frame(cx);
+        assert!(!composer_focused(&chat, cx), "control: the pane has the keyboard");
+        let edge = cx.debug_bounds("chat-composer-box").expect("the box is drawn");
+        let at = point(edge.origin.x + px(4.), edge.center().y);
+        let mods = gpui_kit::Modifiers::default();
+
+        cx.simulate_mouse_down(at, MouseButton::Left, mods);
+        frame(cx);
+        assert!(composer_focused(&chat, cx), "the press itself moves the keyboard, before any click");
+        cx.simulate_mouse_up(at, MouseButton::Left, mods);
+        frame(cx);
+        assert!(composer_focused(&chat, cx));
+
+        cx.simulate_mouse_down(at, MouseButton::Left, mods);
+        frame(cx);
+        assert!(composer_focused(&chat, cx), "a second press keeps it there");
+        cx.simulate_mouse_up(at, MouseButton::Left, mods);
     }
 
     #[test]

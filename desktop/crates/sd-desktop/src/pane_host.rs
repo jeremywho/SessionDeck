@@ -147,13 +147,7 @@ pub fn mcp_command(request: String, payload: Value) -> String {
 }
 
 pub fn paste_content() -> PasteContent {
-    if let Some(text) = crate::clipboard::read_clipboard_text().filter(|t| !t.is_empty()) {
-        return PasteContent::Text(text);
-    }
-    if crate::clipboard::clipboard_has_image_without_text() {
-        return PasteContent::NonTextImage;
-    }
-    PasteContent::Empty
+    crate::clipboard::read_terminal_paste()
 }
 
 pub struct PaneHost {
@@ -305,14 +299,29 @@ impl PaneHost {
         }
     }
 
-    /// A Ctrl+V with nothing focused goes to the front chat's message box. `false` when there is none to take it.
-    pub fn paste_into_active_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+    pub fn is_terminal_focused(&self, window: &Window, cx: &App) -> bool {
+        self.panes.values().any(|slot| matches!(&slot.pane, LivePane::Terminal(term) if term.read(cx).focus_handle().is_focused(window)))
+    }
+
+    pub fn active_pane_kind(&self, cx: &App) -> &'static str {
+        match self.state.read(cx).active_host_id().and_then(|id| self.pane(id)) {
+            Some(LivePane::Chat(_)) => "chat",
+            Some(LivePane::Terminal(_)) => "terminal",
+            None => "none",
+        }
+    }
+
+    /// A Ctrl+V that no text box or terminal took goes to the front pane. `false` when there is none to take it.
+    pub fn paste_into_active_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let state = self.state.read(cx);
         if state.overlay != ActiveOverlay::None || self.overlay.is_some() {
             return false;
         }
-        let Some(LivePane::Chat(chat)) = state.active_host_id().and_then(|id| self.pane(id)).cloned() else { return false };
-        chat.update(cx, |chat, cx| chat.paste_from_outside(window, cx))
+        match state.active_host_id().and_then(|id| self.pane(id)).cloned() {
+            Some(LivePane::Chat(chat)) => chat.update(cx, |chat, cx| chat.paste_from_outside(window, cx)),
+            Some(LivePane::Terminal(term)) => term.update(cx, |term, cx| term.paste_from_outside(window, cx)),
+            None => false,
+        }
     }
 
     fn chat_pane(&mut self, tab: &TabItem, window: &mut Window, cx: &mut Context<Self>) -> PaneSlot {
@@ -688,7 +697,8 @@ mod tests {
 
     use std::sync::Mutex;
 
-    use gpui_kit::{Modifiers, ScrollDelta, ScrollEvent, point, px, size};
+    use gpui_kit::component::input::{Input, InputState};
+    use gpui_kit::{FocusHandle, Focusable as _, Modifiers, ScrollDelta, ScrollEvent, point, px, size};
     use gpui_test::{TestAppContext, VisualTestContext};
     use sd_protocol::{DesktopSessionEntry, DesktopSnapshot};
 
@@ -702,7 +712,10 @@ mod tests {
     struct Front {
         state: Entity<AppState>,
         host: Entity<PaneHost>,
+        elsewhere: FocusHandle,
+        other_box: Entity<InputState>,
         _redraw: Subscription,
+        _pastes: Subscription,
     }
 
     impl Render for Front {
@@ -710,7 +723,13 @@ mod tests {
             let state = self.state.read(cx);
             let tab = state.active_host_id().and_then(|id| state.deck.all_tabs().find(|t| t.host_id == id)).cloned();
             let pane = tab.and_then(|tab| self.host.update(cx, |host, cx| host.pane_for(&tab, window, cx)));
-            div().size_full().children(pane)
+            div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .child(div().id("elsewhere").track_focus(&self.elsewhere).h(px(20.)).w_full())
+                .child(Input::new(&self.other_box))
+                .child(div().flex_1().children(pane))
         }
     }
 
@@ -768,7 +787,9 @@ mod tests {
             let sink: AppActionSink = Arc::new(|_| {});
             let host = cx.new(|cx| PaneHost::new(state.clone(), sink, bridge, window, cx));
             let _redraw = cx.observe(&state, |_, _, cx| cx.notify());
-            Front { state, host, _redraw }
+            let _pastes = crate::app::intercept_pastes(host.downgrade(), window.window_handle(), cx);
+            let other_box = cx.new(|cx| InputState::new(window, cx));
+            Front { state, host, elsewhere: cx.focus_handle(), other_box, _redraw, _pastes }
         });
         let (state, host) = front.read_with(cx, |f, _| (f.state.clone(), f.host.clone()));
         frame(cx);
@@ -791,11 +812,46 @@ mod tests {
         });
     }
 
-    fn paste_with_nothing_focused(host: &Entity<PaneHost>, cx: &mut VisualTestContext) -> bool {
-        cx.update(|window, cx| {
-            window.blur(cx);
-            host.update(cx, |h, cx| h.paste_into_active_chat(window, cx))
-        })
+    fn front(cx: &mut VisualTestContext) -> Entity<Front> {
+        cx.update(|window, _| window.root::<Front>().flatten().expect("the window shows the front"))
+    }
+
+    fn ctrl_v_with_nothing_focused(cx: &mut VisualTestContext) {
+        cx.update(|window, cx| window.blur(cx));
+        frame(cx);
+        assert!(cx.update(|window, cx| window.focused(cx).is_none()), "control: nothing has the keyboard");
+        cx.simulate_keystrokes("ctrl-v");
+        frame(cx);
+    }
+
+    fn ctrl_v_with_a_button_focused(cx: &mut VisualTestContext) {
+        let elsewhere = front(cx).read_with(cx, |f, _| f.elsewhere.clone());
+        cx.update(|window, cx| window.focus(&elsewhere, cx));
+        frame(cx);
+        assert!(cx.update(|window, cx| elsewhere.is_focused(window) && window.focused(cx).is_some()), "control: the button has the keyboard");
+        cx.simulate_keystrokes("ctrl-v");
+        frame(cx);
+    }
+
+    type Typed = Arc<Mutex<Vec<Vec<u8>>>>;
+
+    fn recording_terminal(host: &Entity<PaneHost>, id: &str, cx: &mut VisualTestContext) -> (Entity<TerminalView>, Typed) {
+        let Some(LivePane::Terminal(term)) = host.read_with(cx, |h, _| h.pane(id).cloned()) else { panic!("{id} is a terminal") };
+        let typed = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
+        let callbacks = TerminalCallbacks {
+            on_input: Arc::new({
+                let typed = typed.clone();
+                move |bytes| typed.lock().unwrap().push(bytes)
+            }),
+            on_paste_request: Arc::new(|| PasteContent::Text("spoken".into())),
+            ..TerminalCallbacks::default()
+        };
+        term.update(cx, |t, _| t.set_callbacks(callbacks));
+        (term, typed)
+    }
+
+    fn term_focused(term: &Entity<TerminalView>, cx: &mut VisualTestContext) -> bool {
+        cx.update(|window, cx| term.read(cx).focus_handle().is_focused(window))
     }
 
     fn box_text(chat: &Entity<ChatView>, cx: &mut VisualTestContext) -> String {
@@ -869,37 +925,111 @@ mod tests {
     }
 
     #[test]
-    fn a_ctrl_v_with_nothing_focused_goes_to_the_front_chat_and_nowhere_else() {
+    fn a_ctrl_v_with_nothing_focused_goes_to_the_front_chat_unless_something_is_over_it() {
         let mut app = TestAppContext::single();
-        let (_runtime, state, host, cx) = front_window(&mut app, vec![chat_entry("h1", 4101), term_entry("t1", 4201)]);
-        open(&state, "h1", cx);
-        let chat = chat_of(&host, "h1", cx);
+        let (_runtime, state, host, cx) = front_window(&mut app, vec![chat_entry("pa-h1", 4101), term_entry("pa-t1", 4201)]);
+        open(&state, "pa-h1", cx);
+        let chat = chat_of(&host, "pa-h1", cx);
         cx.update(|_, cx| cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("spoken".into())));
 
         state.update(cx, |s, cx| {
             s.overlay = ActiveOverlay::Settings;
             cx.notify();
         });
-        assert!(!paste_with_nothing_focused(&host, cx), "not into a chat hidden behind the settings page");
+        ctrl_v_with_nothing_focused(cx);
+        assert_eq!(box_text(&chat, cx), "", "not into a chat hidden behind the settings page");
+        ctrl_v_with_a_button_focused(cx);
+        assert_eq!(box_text(&chat, cx), "", "nor with a button on that page focused");
         state.update(cx, |s, cx| {
             s.overlay = ActiveOverlay::None;
             cx.notify();
         });
-        set_pane_overlay(&host, Some(PaneOverlay::Mcp { host_id: "h1".into() }), cx);
-        assert!(!paste_with_nothing_focused(&host, cx), "not behind the MCP panel");
+        set_pane_overlay(&host, Some(PaneOverlay::Mcp { host_id: "pa-h1".into() }), cx);
+        ctrl_v_with_nothing_focused(cx);
+        assert_eq!(box_text(&chat, cx), "", "not behind the MCP panel");
+        set_pane_overlay(&host, Some(PaneOverlay::Swarm { host_id: "pa-h1".into() }), cx);
+        ctrl_v_with_a_button_focused(cx);
+        assert_eq!(box_text(&chat, cx), "", "not behind the swarm board");
         set_pane_overlay(&host, None, cx);
         cx.update(|window, cx| chat.update(cx, |chat, cx| chat.open_find(window, cx)));
-        assert!(!paste_with_nothing_focused(&host, cx), "not while the chat's find bar is open");
+        ctrl_v_with_nothing_focused(cx);
+        assert_eq!(box_text(&chat, cx), "", "not while the chat's find bar is open");
         cx.update(|window, cx| chat.update(cx, |chat, cx| chat.close_find(window, cx)));
-        assert_eq!(box_text(&chat, cx), "");
 
-        assert!(paste_with_nothing_focused(&host, cx));
+        ctrl_v_with_nothing_focused(cx);
         assert_eq!(box_text(&chat, cx), "spoken");
         assert!(box_focused(&chat, cx), "the box takes the keyboard with the paste");
+    }
 
-        open(&state, "t1", cx);
-        assert!(!paste_with_nothing_focused(&host, cx), "a terminal in front takes no chat paste");
-        assert_eq!(box_text(&chat, cx), "spoken");
+    #[test]
+    fn a_ctrl_v_with_a_button_focused_goes_to_the_front_chat() {
+        let mut app = TestAppContext::single();
+        let (_runtime, state, host, cx) = front_window(&mut app, vec![chat_entry("pb-h1", 4101)]);
+        open(&state, "pb-h1", cx);
+        let chat = chat_of(&host, "pb-h1", cx);
+        cx.update(|_, cx| cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("spoken".into())));
+
+        ctrl_v_with_a_button_focused(cx);
+        assert_eq!(box_text(&chat, cx), "spoken", "a focused button takes no paste, so the front chat does");
+        assert!(box_focused(&chat, cx), "and its box takes the keyboard");
+    }
+
+    #[test]
+    fn a_ctrl_v_in_another_text_box_stays_in_that_box() {
+        let mut app = TestAppContext::single();
+        let (_runtime, state, host, cx) = front_window(&mut app, vec![chat_entry("pc-h1", 4101)]);
+        open(&state, "pc-h1", cx);
+        let chat = chat_of(&host, "pc-h1", cx);
+        cx.update(|_, cx| cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("spoken".into())));
+        let other_box = front(cx).read_with(cx, |f, _| f.other_box.clone());
+        cx.update(|window, cx| other_box.update(cx, |b, cx| b.focus(window, cx)));
+        frame(cx);
+
+        cx.simulate_keystrokes("ctrl-v");
+        frame(cx);
+        assert_eq!(other_box.read_with(cx, |b, _| b.value().to_string()), "spoken");
+        assert_eq!(box_text(&chat, cx), "", "the chat's box is left alone");
+        assert!(!box_focused(&chat, cx));
+        assert!(cx.update(|window, cx| other_box.read(cx).focus_handle(cx).is_focused(window)), "and the keyboard stays put");
+    }
+
+    #[test]
+    fn a_ctrl_v_with_a_terminal_in_front_is_pasted_into_it_once() {
+        let mut app = TestAppContext::single();
+        let (_runtime, state, host, cx) = front_window(&mut app, vec![term_entry("pd-t1", 4201), chat_entry("pd-h1", 4101)]);
+        open(&state, "pd-h1", cx);
+        let chat = chat_of(&host, "pd-h1", cx);
+        open(&state, "pd-t1", cx);
+        let (term, typed) = recording_terminal(&host, "pd-t1", cx);
+        cx.update(|_, cx| cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("chat words".into())));
+
+        ctrl_v_with_nothing_focused(cx);
+        assert_eq!(*typed.lock().unwrap(), vec![b"spoken".to_vec()], "with nothing focused");
+        assert!(term_focused(&term, cx), "the terminal takes the keyboard with the paste");
+
+        ctrl_v_with_a_button_focused(cx);
+        assert_eq!(typed.lock().unwrap().len(), 2, "with a button focused");
+        assert!(term_focused(&term, cx));
+
+        cx.simulate_keystrokes("ctrl-v");
+        frame(cx);
+        assert_eq!(typed.lock().unwrap().len(), 3, "a focused terminal pastes once, by itself");
+        assert_eq!(box_text(&chat, cx), "", "the chat behind takes nothing");
+
+        state.update(cx, |s, cx| {
+            s.overlay = ActiveOverlay::Settings;
+            cx.notify();
+        });
+        ctrl_v_with_nothing_focused(cx);
+        assert_eq!(typed.lock().unwrap().len(), 3, "not into a terminal hidden behind the settings page");
+        state.update(cx, |s, cx| {
+            s.overlay = ActiveOverlay::None;
+            cx.notify();
+        });
+
+        term.update(cx, |t, cx| t.set_exited(0, cx));
+        ctrl_v_with_nothing_focused(cx);
+        assert_eq!(typed.lock().unwrap().len(), 3, "an exited terminal takes no paste");
     }
 
     #[test]
