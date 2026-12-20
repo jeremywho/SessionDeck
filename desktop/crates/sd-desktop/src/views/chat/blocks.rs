@@ -316,7 +316,7 @@ impl ChatView {
             .child(
                 div()
                     .group(group)
-                    .max_w(relative(0.85))
+                    .max_w(relative(0.80))
                     .flex()
                     .flex_col()
                     .items_end()
@@ -325,14 +325,12 @@ impl ChatView {
                     .when(!text.is_empty(), |d| {
                         d.child(
                             div()
-                                .px_3()
-                                .py_2()
-                                .rounded_lg()
-                                .bg(p.chat_tint)
+                                .px(px(16. * self.zoom))
+                                .py(px(10. * self.zoom))
+                                .rounded(px(14. * self.zoom))
                                 .border_1()
-                                .when(message.pending, |d| d.border_dashed().border_color(p.chat_edge))
-                                .when(!message.pending, |d| d.border_color(p.chat_tint))
-                                .text_color(p.chat_fg)
+                                .when(message.pending, |d| d.border_dashed().border_color(p.chat_edge).text_color(p.chat_fg2))
+                                .when(!message.pending, |d| d.bg(p.chat_raised).border_color(gpui_kit::transparent_black()).text_color(p.chat_fg))
                                 .child(text),
                         )
                     })

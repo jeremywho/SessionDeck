@@ -6,7 +6,7 @@ use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, ClickEvent, CursorStyle, Entity, FontWeight, ListState, MouseButton, MouseDownEvent, MouseMoveEvent,
-    SharedString, Subscription, Window, div, list, px, relative,
+    SharedString, Subscription, Window, canvas, div, list, px, relative,
 };
 use sd_chat_core::display::{DisplayBlock, ToolOutput, ToolView};
 use sd_chat_core::model::{ChatState, ItemBody, ItemKey, QUIET_MS};
@@ -16,7 +16,15 @@ use crate::state::AppCommand;
 use crate::theme::DeckPalette;
 
 pub const MIN_COLUMN_WIDTH: f32 = 480.0;
-pub const DEFAULT_COLUMN_WIDTH: f32 = 740.0;
+pub const DEFAULT_COLUMN_WIDTH: f32 = 880.0;
+/// `chat.css` `--chat-side`: inside the column's width, as `box-sizing: border-box` puts it.
+pub const CHAT_SIDE_PADDING: f32 = 28.0;
+pub const TRANSCRIPT_BOTTOM_PAD: f32 = 18.0;
+pub const COMPOSER_TOP_PAD: f32 = 4.0;
+pub const COMPOSER_BOTTOM_PAD: f32 = 16.0;
+/// `chat.js` `GRIP_INSET`: a column as wide as its pane would otherwise put its grips under the pane's edges.
+pub const GRIP_INSET: f32 = 6.0;
+const GRIP_HIT: f32 = 11.0;
 /// How far above the latest message the reader must be before the jump button shows.
 pub(super) const JUMP_AFTER: f32 = 240.0;
 
@@ -47,9 +55,10 @@ pub fn click_focuses_composer(event: &ClickEvent) -> bool {
 }
 
 /// Room above a row: the most where the turn changes hands, the least between one fold and the next.
-pub const EDGE_GAP: f32 = 16.0;
-pub const USER_GAP: f32 = 28.0;
-pub const BLOCK_GAP: f32 = 16.0;
+pub const EDGE_GAP: f32 = 28.0;
+pub const USER_GAP: f32 = 38.0;
+pub const BLOCK_GAP: f32 = 22.0;
+pub const TIME_AFTER_GAP: f32 = 10.0;
 pub const TIGHT_GAP: f32 = 6.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -57,6 +66,7 @@ pub enum RowKind {
     User,
     /// Thinking, a tool call or a run of them: what `chat.js` draws as a `<details>`.
     Fold,
+    TimeDivider,
     Other,
 }
 
@@ -64,15 +74,18 @@ pub fn row_kind(body: &ItemBody) -> RowKind {
     match body {
         ItemBody::User(_) => RowKind::User,
         ItemBody::Thinking(_) | ItemBody::ToolRun(_) | ItemBody::Tool(_) => RowKind::Fold,
+        ItemBody::Time { .. } => RowKind::TimeDivider,
         _ => RowKind::Other,
     }
 }
 
-/// `chat.css`'s `.chat-column > *` margins, with `details.tight` for a fold straight after a fold.
+/// `chat.css`'s `.chat-column > *` margins, with `details.tight` for a fold straight after a fold and a time mark
+/// standing clear of what came before it and close above what it times.
 pub fn row_gap(prev: Option<RowKind>, this: RowKind) -> f32 {
     match (prev, this) {
         (None, _) => EDGE_GAP,
-        (_, RowKind::User) => USER_GAP,
+        (Some(RowKind::TimeDivider), _) => TIME_AFTER_GAP,
+        (_, RowKind::User | RowKind::TimeDivider) => USER_GAP,
         (Some(RowKind::Fold), RowKind::Fold) => TIGHT_GAP,
         _ => BLOCK_GAP,
     }
@@ -81,6 +94,13 @@ pub fn row_gap(prev: Option<RowKind>, this: RowKind) -> f32 {
 /// A width the person chose, held to the narrowest a reading column may be.
 pub fn clamp_column_width(width: f32) -> f32 {
     if width.is_finite() { width.max(MIN_COLUMN_WIDTH) } else { DEFAULT_COLUMN_WIDTH }
+}
+
+/// `chat.js` `clampWide`: a dragged width no narrower than reads well and no wider than the pane, unless the pane is
+/// narrower than that minimum.
+pub fn clamp_dragged_width(width: f32, available: f32) -> f32 {
+    let width = clamp_column_width(width);
+    if available.is_finite() && available > 0.0 { width.min(available.max(MIN_COLUMN_WIDTH)) } else { width }
 }
 
 /// The column as drawn: the chosen width (or the default), never wider than the pane it sits in.
@@ -328,21 +348,23 @@ impl ChatView {
         let block = self.model.display_block(item);
         let width = self.column();
         let found = self.current_match_row() == Some(ix);
+        let last = ix + 1 == items.len();
+        let zoom = self.zoom;
         let content = self.render_block(ix, &block, &p, window, cx);
         div()
             .w_full()
             .flex()
             .justify_center()
-            .px_4()
-            .pt(px(gap))
+            .pt(px(gap * zoom))
+            .when(last, |d| d.pb(px(TRANSCRIPT_BOTTOM_PAD * zoom)))
             .child(
-                chat_body(div(), self.zoom)
+                chat_body(div(), zoom)
                     .debug_selector(|| format!("chat-row-{ix}"))
                     .w(px(width))
                     .max_w_full()
                     .min_w_0()
-                    .when(found, |d| d.border_l_2().border_color(p.chat_accent).pl_2())
-                    .child(content),
+                    .px(px(CHAT_SIDE_PADDING * zoom))
+                    .child(div().min_w_0().when(found, |d| d.border_l_2().border_color(p.chat_accent).pl_2()).child(content)),
             )
             .into_any_element()
     }
@@ -363,7 +385,7 @@ impl ChatView {
             .flex()
             .flex_col()
             .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, window, cx| this.drag_grip(event, window, cx)))
-            .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, _| this.end_grip()))
+            .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| this.end_grip(cx)))
             .when(earlier, |d| {
                 d.child(
                     div().w_full().flex().justify_center().py_1().child(
@@ -395,6 +417,7 @@ impl ChatView {
                     .flex_1()
                     .min_h_0()
                     .relative()
+                    .child(self.pane_width_recorder())
                     .child(rows)
                     .child(self.render_grips(width, p, cx))
                     .on_click(cx.listener(|this, event: &ClickEvent, window, cx| this.clicked_transcript(event, window, cx))),
@@ -402,10 +425,11 @@ impl ChatView {
             .when_some(status, |d, text| {
                 let busy = self.model.busy();
                 d.child(
-                    div().w_full().flex().justify_center().px_4().pb_1().child(
+                    div().w_full().flex().justify_center().pb_1().child(
                         div()
                             .w(px(width))
                             .max_w_full()
+                            .px(px(CHAT_SIDE_PADDING * self.zoom))
                             .text_sm()
                             .text_color(if busy { p.chat_fg2 } else { p.chat_fg3 })
                             .child(text),
@@ -416,22 +440,42 @@ impl ChatView {
             .when(show_jump, |d| d.child(self.render_jump(p, cx)))
     }
 
+    /// The pane's width as last laid out, unzoomed; unbounded until the pane has been drawn once.
+    fn available_width(&self) -> f32 {
+        let drawn = self.pane_width.get();
+        if drawn > 0.0 { drawn / self.zoom } else { f32::INFINITY }
+    }
+
+    /// Records the pane's width for the grips to read at a press; nothing is drawn or notified from here.
+    fn pane_width_recorder(&self) -> impl IntoElement {
+        let pane_width = self.pane_width.clone();
+        canvas(move |bounds, _, _| pane_width.set(f32::from(bounds.size.width)), |_, _, _, _| {}).absolute().inset_0()
+    }
+
     fn render_grips(&self, width: f32, p: &DeckPalette, cx: &mut Context<Self>) -> impl IntoElement {
+        let zoom = self.zoom;
+        let sizing = self.grip.is_some();
+        let hit = GRIP_HIT * zoom;
+        let line = |w: f32| div().absolute().top_0().bottom_0().left(px((hit - w) / 2.0)).w(px(w));
         let grip = |id: &'static str, side: f32| {
             div()
                 .id(id)
                 .debug_selector(move || id.into())
+                .group(id)
                 .absolute()
                 .top_0()
                 .bottom_0()
-                .w(px(8.))
-                .when(side < 0.0, |d| d.left(px(-4.)))
-                .when(side > 0.0, |d| d.right(px(-4.)))
-                .flex()
-                .justify_center()
+                .w(px(hit))
+                .when(side < 0.0, |d| d.left(px(-hit / 2.0)))
+                .when(side > 0.0, |d| d.right(px(-hit / 2.0)))
                 .cursor(CursorStyle::ResizeLeftRight)
-                .child(div().w(px(2.)).h_full().rounded_full().group_hover("chat-grips", |s| s.bg(p.chat_line)))
-                .hover(|s| s.bg(p.chat_tint))
+                .child(line(1.0).group_hover("chat-pane", |s| s.bg(p.chat_edge.opacity(0.6))))
+                .child(
+                    line(3.0)
+                        .rounded(px(2.))
+                        .when(sizing, |d| d.bg(p.chat_accent))
+                        .group_hover(id, |s| s.bg(p.chat_accent)),
+                )
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, event: &MouseDownEvent, window, cx| {
@@ -440,16 +484,16 @@ impl ChatView {
                             this.show_column_width(None, window, cx);
                             (this.sink)(AppCommand::SetChatColumnWidth(None));
                         } else {
-                            let start = column_width(this.chosen_width, f32::INFINITY);
+                            let start = column_width(this.chosen_width, this.available_width());
                             this.grip = Some(GripDrag { start_x: f32::from(event.position.x), start_width: start, side });
+                            cx.notify();
                         }
                         cx.stop_propagation();
                     }),
                 )
         };
-        div().absolute().inset_0().flex().justify_center().child(
+        div().absolute().inset_0().flex().justify_center().px(px(GRIP_INSET * zoom)).child(
             div()
-                .group("chat-grips")
                 .relative()
                 .w(px(width))
                 .max_w_full()
@@ -462,11 +506,12 @@ impl ChatView {
     fn drag_grip(&mut self, event: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
         let Some(drag) = self.grip else { return };
         if event.pressed_button != Some(MouseButton::Left) {
-            self.end_grip();
+            self.end_grip(cx);
             return;
         }
         let dx = (f32::from(event.position.x) - drag.start_x) / self.zoom;
-        self.show_column_width(Some(clamp_column_width(drag.start_width + 2.0 * drag.side * dx)), window, cx);
+        let width = clamp_dragged_width(drag.start_width + 2.0 * drag.side * dx, self.available_width());
+        self.show_column_width(Some(width), window, cx);
     }
 
     /// Every pane reads the width from the state; saving it waits for the grip to be let go.
@@ -477,9 +522,10 @@ impl ChatView {
         window.refresh();
     }
 
-    fn end_grip(&mut self) {
+    fn end_grip(&mut self, cx: &mut Context<Self>) {
         if self.grip.take().is_some() {
             (self.sink)(AppCommand::SetChatColumnWidth(self.chosen_width));
+            cx.notify();
         }
     }
 
@@ -558,7 +604,6 @@ impl ChatView {
             .w_full()
             .flex()
             .justify_center()
-            .py_1()
             .text_sm()
             .text_color(p.chat_fg3)
             .child(SharedString::from(time_label(at_ms, now_ms(), false)))
@@ -607,6 +652,15 @@ mod tests {
     }
 
     #[test]
+    fn a_dragged_width_stays_between_480_and_the_pane_like_clamp_wide() {
+        assert_eq!(clamp_dragged_width(1322.0, 600.0), 600.0, "no wider than the pane");
+        assert_eq!(clamp_dragged_width(100.0, 600.0), MIN_COLUMN_WIDTH);
+        assert_eq!(clamp_dragged_width(560.0, 600.0), 560.0);
+        assert_eq!(clamp_dragged_width(700.0, 300.0), MIN_COLUMN_WIDTH, "a pane under the minimum is simply filled");
+        assert_eq!(clamp_dragged_width(1322.0, f32::INFINITY), 1322.0, "unbounded before the pane is drawn");
+    }
+
+    #[test]
     fn one_splice_covers_append_prepend_and_removal() {
         assert_eq!(key_splice(&[1, 2], &[1, 2]), None);
         assert_eq!(key_splice(&[1, 2], &[1, 2, 3, 4]), Some(Splice { old: 2..2, count: 2 }));
@@ -633,13 +687,19 @@ mod tests {
     #[test]
     fn rows_breathe_like_the_webview_chat() {
         use RowKind::*;
-        assert_eq!(row_gap(None, User), EDGE_GAP, "the first row has nothing above it to pull away from");
-        assert_eq!(row_gap(Some(Other), User), USER_GAP);
-        assert_eq!(row_gap(Some(Fold), User), USER_GAP);
-        assert_eq!(row_gap(Some(User), Other), BLOCK_GAP);
-        assert_eq!(row_gap(Some(Other), Fold), BLOCK_GAP);
-        assert_eq!(row_gap(Some(Fold), Other), BLOCK_GAP);
-        assert_eq!(row_gap(Some(Fold), Fold), TIGHT_GAP);
+        assert_eq!(row_gap(None, User), 28.0, "the first row has nothing above it to pull away from");
+        assert_eq!(row_gap(None, TimeDivider), 28.0);
+        assert_eq!(row_gap(Some(Other), User), 38.0);
+        assert_eq!(row_gap(Some(Fold), User), 38.0);
+        assert_eq!(row_gap(Some(User), Other), 22.0);
+        assert_eq!(row_gap(Some(Other), Fold), 22.0);
+        assert_eq!(row_gap(Some(Fold), Other), 22.0);
+        assert_eq!(row_gap(Some(Fold), Fold), 6.0);
+        assert_eq!(row_gap(Some(Other), TimeDivider), 38.0, "a time mark stands clear of what came before");
+        assert_eq!(row_gap(Some(Fold), TimeDivider), 38.0);
+        assert_eq!(row_gap(Some(TimeDivider), User), 10.0, "and sits close above what it times");
+        assert_eq!(row_gap(Some(TimeDivider), Fold), 10.0);
+        assert_eq!(row_gap(Some(TimeDivider), Other), 10.0);
     }
 
     #[test]
@@ -648,7 +708,7 @@ mod tests {
         assert_eq!(row_kind(&ItemBody::Thinking(TextBlock::default())), RowKind::Fold);
         assert_eq!(row_kind(&ItemBody::ToolRun(Vec::new())), RowKind::Fold);
         assert_eq!(row_kind(&ItemBody::AssistantText(TextBlock::default())), RowKind::Other);
-        assert_eq!(row_kind(&ItemBody::Time { at_ms: 0 }), RowKind::Other);
+        assert_eq!(row_kind(&ItemBody::Time { at_ms: 0 }), RowKind::TimeDivider);
     }
 
     struct OneLine {

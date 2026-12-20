@@ -4,6 +4,7 @@ mod interactive;
 mod transcript;
 mod zoom;
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::{Arc, LazyLock, Mutex};
@@ -134,6 +135,7 @@ pub struct ChatView {
     focus: FocusHandle,
     zoom: f32,
     chosen_width: Option<f32>,
+    pane_width: Rc<Cell<f32>>,
 
     list: ListState,
     row_keys: Vec<ItemKey>,
@@ -212,6 +214,7 @@ impl ChatView {
             focus: cx.focus_handle(),
             zoom,
             chosen_width,
+            pane_width: Rc::new(Cell::new(0.0)),
             list,
             row_keys: Vec::new(),
             follow_bottom: true,
@@ -691,6 +694,7 @@ impl Render for ChatView {
         self.composer.prepare(window, cx);
         let pane = div()
             .id("chat-pane")
+            .group("chat-pane")
             .track_focus(&self.focus)
             .key_context("ChatView")
             .capture_key_down(cx.listener(Self::on_root_key))
@@ -864,11 +868,11 @@ mod tests {
         chat.read_with(cx, |chat, _| assert_eq!(chat.zoom, 1.5));
     }
 
-    struct Wide(Entity<ChatView>);
+    struct Wide(Entity<ChatView>, f32);
 
     impl Render for Wide {
         fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-            div().w(px(1400.)).h(px(600.)).child(self.0.clone())
+            div().w(px(self.1)).h(px(600.)).child(self.0.clone())
         }
     }
 
@@ -877,13 +881,21 @@ mod tests {
         app: &mut TestAppContext,
         saved: sd_protocol::Settings,
     ) -> (Sent, Entity<AppState>, Entity<ChatView>, &mut gpui_test::VisualTestContext) {
+        sized_chat(app, saved, 1400.)
+    }
+
+    fn sized_chat(
+        app: &mut TestAppContext,
+        saved: sd_protocol::Settings,
+        pane: f32,
+    ) -> (Sent, Entity<AppState>, Entity<ChatView>, &mut gpui_test::VisualTestContext) {
         app.update(gpui_kit::init);
         let (sink, sent) = recording_sink();
         let (wide, cx) = app.add_window_view(|window, cx| {
             let state = cx.new(|_| AppState::new(saved));
             let chat = cx.new(|cx| ChatView::new(state, sink, window, cx));
             chat.update(cx, |chat, cx| with_notes(chat, 1, cx));
-            Wide(chat)
+            Wide(chat, pane)
         });
         let chat = wide.read_with(cx, |w, _| w.0.clone());
         let state = chat.read_with(cx, |c, _| c.state.clone());
@@ -944,6 +956,68 @@ mod tests {
         let width = DEFAULT_COLUMN_WIDTH + 60.0;
         assert_eq!(*sent.lock().unwrap(), vec![AppCommand::SetChatColumnWidth(Some(width))], "a move with no button held ends the drag");
         assert_eq!(state.read_with(cx, |s, _| s.chat_column_width), Some(width));
+    }
+
+    #[test]
+    fn grips_stay_inside_a_pane_narrower_than_the_saved_width_and_answer_the_first_move() {
+        let mut app = TestAppContext::single();
+        let saved = sd_protocol::Settings { chat_column_width: Some(1322.0), ..Default::default() };
+        let (sent, state, _chat, cx) = sized_chat(&mut app, saved, 600.);
+        let mods = gpui_kit::Modifiers::default();
+        assert_eq!(row_width(cx), 600.0, "the column fills a pane narrower than it");
+
+        let left = cx.debug_bounds("chat-grip-left").expect("the left grip is drawn");
+        let right = cx.debug_bounds("chat-grip-right").expect("the right grip is drawn");
+        for (name, grip) in [("left", left), ("right", right)] {
+            assert!(f32::from(grip.left()) >= 0.0 && f32::from(grip.right()) <= 600.0, "the {name} grip {grip:?} is inside the pane");
+        }
+        assert_eq!(f32::from(left.center().x), transcript::GRIP_INSET, "the left grip sits GRIP_INSET in from the pane's edge");
+        assert_eq!(f32::from(right.center().x), 600.0 - transcript::GRIP_INSET);
+
+        let at = left.center();
+        let to = point(at.x + px(20.), at.y);
+        cx.simulate_mouse_down(at, MouseButton::Left, mods);
+        cx.simulate_mouse_move(to, Some(MouseButton::Left), mods);
+        assert_eq!(row_width(cx), 560.0, "the drag starts from the width drawn, not the 1322 saved");
+        cx.simulate_mouse_up(to, MouseButton::Left, mods);
+        assert_eq!(*sent.lock().unwrap(), vec![AppCommand::SetChatColumnWidth(Some(560.0))]);
+
+        frame(cx);
+        let at = cx.debug_bounds("chat-grip-left").unwrap().center();
+        cx.simulate_event(MouseDownEvent { button: MouseButton::Left, position: at, modifiers: mods, click_count: 2, first_mouse: false });
+        cx.simulate_mouse_up(at, MouseButton::Left, mods);
+        assert_eq!(row_width(cx), 600.0, "the 880 default fills this pane too");
+        let at = cx.debug_bounds("chat-grip-left").unwrap().center();
+        let to = point(px(1.), at.y);
+        cx.simulate_mouse_down(at, MouseButton::Left, mods);
+        cx.simulate_mouse_move(to, Some(MouseButton::Left), mods);
+        cx.simulate_mouse_up(to, MouseButton::Left, mods);
+        assert_eq!(state.read_with(cx, |s, _| s.chat_column_width), Some(600.0), "a drag outward stops at the pane");
+    }
+
+    #[test]
+    fn the_last_row_alone_keeps_the_column_bottom_padding() {
+        let mut app = TestAppContext::single();
+        const ROWS: [&str; 2] = ["chat-row-0", "chat-row-1"];
+        let (_sent, _state, chat, cx) = wide_chat(&mut app, sd_protocol::Settings::default());
+        let height = |cx: &mut gpui_test::VisualTestContext, ix: usize| {
+            frame(cx);
+            f32::from(cx.debug_bounds(ROWS[ix]).expect("the row is drawn").size.height)
+        };
+        let outer = |cx: &mut gpui_test::VisualTestContext, ix: usize, next: usize| {
+            frame(cx);
+            let this = cx.debug_bounds(ROWS[ix]).unwrap();
+            let below = cx.debug_bounds(ROWS[next]).unwrap();
+            f32::from(below.top() - this.bottom())
+        };
+        let alone = height(cx, 0);
+        chat.update(cx, |chat, cx| with_notes(chat, 1, cx));
+        assert_eq!(height(cx, 0), alone, "the note's own box is unchanged");
+        assert_eq!(
+            outer(cx, 0, 1),
+            transcript::BLOCK_GAP,
+            "once a row follows it, the former last row gives up its bottom padding"
+        );
     }
 
     fn frame(cx: &mut gpui_test::VisualTestContext) {

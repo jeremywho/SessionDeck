@@ -26,7 +26,7 @@ use sd_chat_core::wire::{Attachment, AttachmentKind, ClientMessage, EFFORTS, Wir
 use serde_json::{Map, Value, json};
 
 use super::blocks::{diff_box, small_button};
-use super::transcript::{ago, chat_body};
+use super::transcript::{CHAT_SIDE_PADDING, COMPOSER_BOTTOM_PAD, COMPOSER_TOP_PAD, ago, chat_body};
 use super::{ChatView, keep_draft, now_ms};
 use crate::theme::{DeckPalette, mono_font};
 
@@ -877,10 +877,14 @@ impl ChatView {
 
     pub(super) fn render_composer(&mut self, p: &DeckPalette, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let width = self.column();
-        div().w_full().flex().justify_center().px_4().pb_3().pt_1().child(
+        let zoom = self.zoom;
+        div().w_full().flex().justify_center().child(
             div()
                 .w(px(width))
                 .max_w_full()
+                .px(px(CHAT_SIDE_PADDING * zoom))
+                .pt(px(COMPOSER_TOP_PAD * zoom))
+                .pb(px(COMPOSER_BOTTOM_PAD * zoom))
                 .flex()
                 .flex_col()
                 .gap_2()
@@ -1271,6 +1275,8 @@ impl ChatView {
             self.composer.input.update(cx, |s, cx| s.set_placeholder(placeholder, window, cx));
         }
         let textarea = Textarea::new(&self.composer.input).appearance(false).disabled(ended);
+        let focused = self.composer_focused(window, cx) && window.is_window_active();
+        let zoom = self.zoom;
 
         div()
             .debug_selector(|| "chat-composer-box".into())
@@ -1279,11 +1285,13 @@ impl ChatView {
             .flex()
             .flex_col()
             .gap_1()
-            .px_3()
-            .py_2()
-            .rounded_lg()
+            .pt(px(12. * zoom))
+            .pr(px(12. * zoom))
+            .pb(px(8. * zoom))
+            .pl(px(16. * zoom))
+            .rounded(px(16. * zoom))
             .border_1()
-            .border_color(p.chat_edge)
+            .border_color(if focused { p.chat_accent } else { p.chat_edge })
             .bg(p.input_bg)
             .on_mouse_down(
                 MouseButton::Left,
