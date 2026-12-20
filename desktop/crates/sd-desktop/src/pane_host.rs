@@ -168,7 +168,7 @@ pub struct PaneHost {
     msgs: async_channel::Sender<PaneMsg>,
     next_request: u64,
     /// The front tab and focus request last acted on, so a pane is focused once per request, not on every change.
-    focus_seen: (Option<String>, u64),
+    focus_seen: u64,
     pending_focus: Option<String>,
     _pump: Task<()>,
     _subscriptions: Vec<Subscription>,
@@ -233,7 +233,7 @@ impl PaneHost {
             mcp,
             msgs,
             next_request: 0,
-            focus_seen: (None, 0),
+            focus_seen: 0,
             pending_focus: None,
             _pump: pump,
             _subscriptions: subscriptions,
@@ -279,12 +279,15 @@ impl PaneHost {
 
     fn follow_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let state = self.state.read(cx);
-        let wanted = (state.active_host_id().map(str::to_string), state.focus_request);
-        if wanted == self.focus_seen || state.overlay != ActiveOverlay::None || self.overlay.is_some() {
+        if state.focus_request == self.focus_seen {
             return;
         }
-        self.focus_seen = wanted.clone();
-        if let Some(host_id) = wanted.0 {
+        self.focus_seen = state.focus_request;
+        self.pending_focus = None;
+        if state.overlay != ActiveOverlay::None || self.overlay.is_some() {
+            return;
+        }
+        if let Some(host_id) = state.active_host_id().map(str::to_string) {
             self.pending_focus = Some(host_id);
             cx.defer_in(window, |this, window, cx| this.focus_pending(window, cx));
         }
@@ -744,16 +747,22 @@ mod tests {
         frame(cx);
     }
 
-    #[test]
-    fn the_chat_brought_to_the_front_takes_the_keyboard_unless_a_page_is_over_the_deck() {
+    fn term_entry(host: &str, port: u16) -> DesktopSessionEntry {
+        DesktopSessionEntry { kind: "terminal".into(), ..chat_entry(host, port) }
+    }
+
+    /// The bridge's runtime is never driven, so no pane connects to anything.
+    fn front_window(
+        app: &mut TestAppContext,
+        sessions: Vec<DesktopSessionEntry>,
+    ) -> (tokio::runtime::Runtime, Entity<AppState>, Entity<PaneHost>, &mut VisualTestContext) {
         let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
         let bridge = LiveBridgeHandle::new(runtime.handle().clone());
-        let mut app = TestAppContext::single();
         app.update(gpui_kit::init);
         let (front, cx) = app.add_window_view(|window, cx| {
             let state = cx.new(|_| {
                 let mut s = AppState::default();
-                s.apply_snapshot(DesktopSnapshot { sessions: vec![chat_entry("h1", 4101), chat_entry("h2", 4102)], ..Default::default() });
+                s.apply_snapshot(DesktopSnapshot { sessions, ..Default::default() });
                 s
             });
             let sink: AppActionSink = Arc::new(|_| {});
@@ -763,6 +772,40 @@ mod tests {
         });
         let (state, host) = front.read_with(cx, |f, _| (f.state.clone(), f.host.clone()));
         frame(cx);
+        (runtime, state, host, cx)
+    }
+
+    fn snapshot(state: &Entity<AppState>, sessions: Vec<DesktopSessionEntry>, cx: &mut VisualTestContext) {
+        state.update(cx, |s, cx| {
+            s.apply_snapshot(DesktopSnapshot { sessions, ..Default::default() });
+            cx.notify();
+        });
+        frame(cx);
+        frame(cx);
+    }
+
+    fn set_pane_overlay(host: &Entity<PaneHost>, overlay: Option<PaneOverlay>, cx: &mut VisualTestContext) {
+        host.update(cx, |h, cx| {
+            h.overlay = overlay;
+            cx.notify();
+        });
+    }
+
+    fn paste_with_nothing_focused(host: &Entity<PaneHost>, cx: &mut VisualTestContext) -> bool {
+        cx.update(|window, cx| {
+            window.blur(cx);
+            host.update(cx, |h, cx| h.paste_into_active_chat(window, cx))
+        })
+    }
+
+    fn box_text(chat: &Entity<ChatView>, cx: &mut VisualTestContext) -> String {
+        chat.read_with(cx, |chat, cx| chat.composer_text(cx))
+    }
+
+    #[test]
+    fn the_chat_brought_to_the_front_takes_the_keyboard_unless_a_page_is_over_the_deck() {
+        let mut app = TestAppContext::single();
+        let (_runtime, state, host, cx) = front_window(&mut app, vec![chat_entry("h1", 4101), chat_entry("h2", 4102)]);
 
         open(&state, "h1", cx);
         let first = chat_of(&host, "h1", cx);
@@ -786,6 +829,77 @@ mod tests {
         cx.update(|window, cx| window.blur(cx));
         open(&state, "h2", cx);
         assert!(!box_focused(&second, cx), "an open settings page keeps the keyboard");
+    }
+
+    #[test]
+    fn a_snapshot_or_a_request_made_under_a_pane_overlay_never_moves_the_keyboard_later() {
+        let mut app = TestAppContext::single();
+        let sessions = vec![chat_entry("h1", 4101), chat_entry("h2", 4102)];
+        let (_runtime, state, host, cx) = front_window(&mut app, sessions.clone());
+        open(&state, "h1", cx);
+        let first = chat_of(&host, "h1", cx);
+        assert!(box_focused(&first, cx), "positive control: an open moves the keyboard");
+
+        cx.update(|window, cx| window.blur(cx));
+        snapshot(&state, sessions.clone(), cx);
+        assert!(!box_focused(&first, cx), "the daemon's next snapshot leaves the keyboard where the person put it");
+        snapshot(&state, vec![chat_entry("h2", 4102)], cx);
+        let second = chat_of(&host, "h2", cx);
+        assert!(!box_focused(&second, cx), "nor when the front tab goes away under it");
+
+        snapshot(&state, sessions.clone(), cx);
+        open(&state, "h1", cx);
+        set_pane_overlay(&host, Some(PaneOverlay::Swarm { host_id: "h1".into() }), cx);
+        cx.update(|window, cx| window.blur(cx));
+        open(&state, "h2", cx);
+        assert!(!box_focused(&second, cx), "a swarm board over the deck keeps the keyboard");
+        set_pane_overlay(&host, None, cx);
+        snapshot(&state, sessions, cx);
+        assert!(!box_focused(&second, cx), "and the request it swallowed does not come back with the next snapshot");
+    }
+
+    #[test]
+    fn a_terminal_brought_to_the_front_takes_the_keyboard() {
+        let mut app = TestAppContext::single();
+        let (_runtime, state, host, cx) = front_window(&mut app, vec![term_entry("t1", 4201), chat_entry("h1", 4101)]);
+        open(&state, "h1", cx);
+        open(&state, "t1", cx);
+        let Some(LivePane::Terminal(term)) = host.read_with(cx, |h, _| h.pane("t1").cloned()) else { panic!("t1 is a terminal") };
+        assert!(cx.update(|window, cx| term.read(cx).focus_handle().is_focused(window)));
+    }
+
+    #[test]
+    fn a_ctrl_v_with_nothing_focused_goes_to_the_front_chat_and_nowhere_else() {
+        let mut app = TestAppContext::single();
+        let (_runtime, state, host, cx) = front_window(&mut app, vec![chat_entry("h1", 4101), term_entry("t1", 4201)]);
+        open(&state, "h1", cx);
+        let chat = chat_of(&host, "h1", cx);
+        cx.update(|_, cx| cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("spoken".into())));
+
+        state.update(cx, |s, cx| {
+            s.overlay = ActiveOverlay::Settings;
+            cx.notify();
+        });
+        assert!(!paste_with_nothing_focused(&host, cx), "not into a chat hidden behind the settings page");
+        state.update(cx, |s, cx| {
+            s.overlay = ActiveOverlay::None;
+            cx.notify();
+        });
+        set_pane_overlay(&host, Some(PaneOverlay::Mcp { host_id: "h1".into() }), cx);
+        assert!(!paste_with_nothing_focused(&host, cx), "not behind the MCP panel");
+        set_pane_overlay(&host, None, cx);
+        cx.update(|window, cx| chat.update(cx, |chat, cx| chat.open_find(window, cx)));
+        assert!(!paste_with_nothing_focused(&host, cx), "not while the chat's find bar is open");
+        cx.update(|window, cx| chat.update(cx, |chat, cx| chat.close_find(window, cx)));
+        assert_eq!(box_text(&chat, cx), "");
+
+        assert!(paste_with_nothing_focused(&host, cx));
+        assert_eq!(box_text(&chat, cx), "spoken");
+        assert!(box_focused(&chat, cx), "the box takes the keyboard with the paste");
+
+        open(&state, "t1", cx);
+        assert!(!paste_with_nothing_focused(&host, cx), "a terminal in front takes no chat paste");
+        assert_eq!(box_text(&chat, cx), "spoken");
     }
 
     #[test]

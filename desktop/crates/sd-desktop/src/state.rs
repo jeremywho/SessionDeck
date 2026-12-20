@@ -431,6 +431,9 @@ impl AppState {
         let hosts: Vec<TabItem> =
             self.sessions.iter().filter(|s| !s.is_background_agent).map(TabItem::from_entry).collect();
         self.deck.restore(&deck, &hosts, |h| h);
+        if !self.has_snapshot {
+            self.focus_request += 1;
+        }
         self.has_snapshot = true;
         self.sync_tabs();
     }
@@ -489,6 +492,7 @@ impl AppState {
                         }
                         None => self.deck.add(TabItem::from_launch(&result), true),
                     }
+                    self.focus_request += 1;
                     self.deck.activate(&result.host_id);
                     return self.persist_layout().into_iter().collect();
                 }
@@ -1563,6 +1567,37 @@ mod tests {
         assert_eq!(state.focus_request, before + 3);
         state.handle(AppCommand::SetChatZoom(1.2));
         assert_eq!(state.focus_request, before + 3, "nothing else moves it");
+    }
+
+    #[test]
+    fn only_the_first_snapshot_and_a_launch_ask_for_focus_and_a_hovered_slide_out_does_not() {
+        let mut state = AppState::default();
+        let sessions = vec![entry("h1", "s1", "a"), entry("h2", "s2", "b")];
+        state.apply_snapshot(DesktopSnapshot { sessions: sessions.clone(), ..Default::default() });
+        assert_eq!(state.focus_request, 1, "the deck's first layout puts the front pane in front of the keyboard");
+        state.apply_snapshot(DesktopSnapshot { sessions: sessions.clone(), ..Default::default() });
+        state.apply_snapshot(DesktopSnapshot { sessions: vec![entry("h2", "s2", "b")], ..Default::default() });
+        assert_eq!(state.focus_request, 1, "later snapshots move nothing, even when the front tab changes under them");
+
+        state.apply_inbound(DaemonInbound::Launched(HostLaunchResult {
+            host_id: "h7".into(),
+            port: 4200,
+            token: "t".into(),
+            kind: "chat".into(),
+            provider: "Claude".into(),
+        }));
+        assert_eq!(state.focus_request, 2, "a session this app launched is opened for typing");
+
+        let mut state = state_with(vec![entry("h1", "s1", "a"), entry("h2", "s2", "b")]);
+        state.handle(AppCommand::SplitTabRight("h2".into()));
+        state.handle(AppCommand::UnpinGroup(1));
+        state.handle(AppCommand::OpenFlyout(None));
+        let (front, asked) = (state.active_host_id().map(str::to_string), state.focus_request);
+        state.handle(AppCommand::OpenFlyout(Some(1)));
+        assert_eq!((state.active_host_id().map(str::to_string), state.focus_request), (front, asked), "hovering opens it without the keyboard");
+        state.handle(AppCommand::ActivateTab("h2".into()));
+        assert_eq!(state.active_flyout, Some(1), "its tab taken by a click keeps it open");
+        assert_eq!((state.active_host_id(), state.focus_request), (Some("h2"), asked + 1));
     }
 
     fn state_with_sessions_for_focus() -> AppState {

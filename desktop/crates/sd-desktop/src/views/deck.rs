@@ -724,6 +724,9 @@ impl DeckView {
         let open = self.open_flyout(cx);
         let command = self.flyout.click_tab(gi, open);
         self.send_flyout(command, cx);
+        if let Some(front) = self.state.read(cx).deck.group(gi).and_then(|g| g.active_id()).map(str::to_string) {
+            (self.sink)(AppCommand::ActivateTab(front));
+        }
     }
 
     fn set_edge_hover(&mut self, hovered: bool, cx: &mut Context<Self>) {

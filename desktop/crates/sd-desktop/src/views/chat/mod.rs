@@ -246,6 +246,11 @@ impl ChatView {
         &self.sink
     }
 
+    #[cfg(test)]
+    pub(crate) fn composer_text(&self, cx: &App) -> String {
+        self.composer.input.read(cx).value().to_string()
+    }
+
     pub fn host_id(&self) -> &str {
         &self.host_id
     }
@@ -907,6 +912,36 @@ mod tests {
         cx.simulate_keystrokes("ctrl-v");
         assert!(composer_focused(&chat, cx), "the box takes the keyboard");
         assert_eq!(composer_text(&chat, cx), "dictated words");
+    }
+
+    #[test]
+    fn a_ctrl_v_on_the_pane_leaves_the_box_alone_while_find_is_open_or_after_the_session_ended() {
+        let mut app = TestAppContext::single();
+        let (chat, cx) = chat_window(&mut app);
+        copy(cx, ClipboardItem::new_string("dictated words".into()));
+        let focus_pane = |chat: &Entity<ChatView>, cx: &mut gpui_test::VisualTestContext| {
+            cx.update(|window, cx| {
+                let pane = chat.read(cx).focus.clone();
+                window.focus(&pane, cx);
+            })
+        };
+
+        cx.update(|window, cx| chat.update(cx, |chat, cx| chat.open_find(window, cx)));
+        frame(cx);
+        focus_pane(&chat, cx);
+        cx.simulate_keystrokes("ctrl-v");
+        assert_eq!(composer_text(&chat, cx), "", "an open find bar is where a search would be typed");
+        assert!(!composer_focused(&chat, cx));
+
+        cx.update(|window, cx| chat.update(cx, |chat, cx| chat.close_find(window, cx)));
+        chat.update(cx, |chat, cx| {
+            chat.model.exited(None);
+            cx.notify();
+        });
+        frame(cx);
+        focus_pane(&chat, cx);
+        cx.simulate_keystrokes("ctrl-v");
+        assert_eq!(composer_text(&chat, cx), "", "an ended session takes no message");
     }
 
     #[test]
