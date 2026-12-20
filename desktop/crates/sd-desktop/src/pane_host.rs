@@ -2083,4 +2083,27 @@ mod tests {
         frame(cx);
         assert!(box_focused(&chat, cx), "positive control: a click on the conversation itself gives the box the caret");
     }
+
+    #[test]
+    fn a_control_pressed_in_a_chat_without_the_keyboard_takes_it_from_the_box_elsewhere() {
+        let mut app = TestAppContext::single();
+        let (_runtime, state, host, cx) = front_window(&mut app, vec![chat_entry("ac-h1", 4101)]);
+        open(&state, "ac-h1", cx);
+        let chat = chat_of(&host, "ac-h1", cx);
+        chat.update(cx, |chat, cx| chat.ask_question("ac-r1", "ac-t1", cx));
+        frame(cx);
+        let other_box = front(cx).read_with(cx, |f, _| f.other_box.clone());
+        cx.update(|window, cx| other_box.update(cx, |b, cx| b.focus(window, cx)));
+        frame(cx);
+        let other_focused = |cx: &mut VisualTestContext| cx.update(|window, cx| other_box.read(cx).focus_handle(cx).is_focused(window));
+        assert!(other_focused(cx), "control: the box outside the chat has the keyboard");
+
+        let option = cx.debug_bounds("chat-ask-option-ac-t1-0-0").expect("the card shows its options");
+        cx.simulate_click(option.center(), Modifiers::default());
+        frame(cx);
+        assert!(!other_focused(cx), "typing no longer goes to the box elsewhere");
+        let pane = chat.read_with(cx, |chat, cx| chat.focus_handle(cx));
+        assert!(cx.update(|window, cx| pane.contains_focused(window, cx)), "the chat pressed in has the keyboard");
+        assert!(!box_focused(&chat, cx), "and no caret: a press on a control is not \"type here\"");
+    }
 }

@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     App, ClickEvent, ClipboardItem, Entity, ExternalPaths, FocusHandle, Focusable, FollowMode, Image, ImageFormat, KeyDownEvent, ListAlignment,
-    ListScrollEvent, ListState, MouseButton, MouseMoveEvent, Subscription, Task, Window, div, px,
+    ListScrollEvent, ListState, MouseButton, MouseDownEvent, MouseMoveEvent, Subscription, Task, Window, div, px,
 };
 use sd_chat_core::model::{ChatModel, ChatState, FrameOutcome, ItemKey, Tone};
 use sd_chat_core::slash::McpAsk;
@@ -393,6 +393,14 @@ impl ChatView {
         } else if self.can_type() {
             self.focus_composer(window, cx);
         } else {
+            window.focus(&self.focus, cx);
+        }
+    }
+
+    /// A press anywhere in a pane that does not hold the keyboard takes it, as a press on one of the page's buttons
+    /// does, before a control that owns the press can stop it; a press in the pane that has it leaves it where it is.
+    fn pressed_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.focus.contains_focused(window, cx) {
             window.focus(&self.focus, cx);
         }
     }
@@ -794,6 +802,7 @@ impl Render for ChatView {
             .id("chat-pane")
             .group("chat-pane")
             .track_focus(&self.focus)
+            .capture_any_mouse_down(cx.listener(|this, _: &MouseDownEvent, window, cx| this.pressed_pane(window, cx)))
             .key_context("ChatView")
             .capture_key_down(cx.listener(Self::on_root_key))
             .on_drop(cx.listener(|this, paths: &ExternalPaths, _window, cx| this.attach_paths(paths.paths().to_vec(), cx)))
@@ -817,7 +826,7 @@ impl Render for ChatView {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui_kit::{MouseButton, MouseDownEvent, Pixels, Point, ScrollDelta, ScrollEvent, list, point, size};
+    use gpui_kit::{MouseButton, Pixels, Point, ScrollDelta, ScrollEvent, list, point, size};
     use gpui_test::TestAppContext;
 
     struct ListOnly(Entity<ChatView>);
