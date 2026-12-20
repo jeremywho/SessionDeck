@@ -1185,6 +1185,15 @@ mod tests {
         assert!(cx.update(|window, cx| chat.read(cx).has_text_input_focused(window, cx)), "it went to the find box");
         cx.update(|window, cx| chat.update(cx, |chat, cx| chat.close_find(window, cx)));
 
+        chat.update(cx, |chat, cx| chat.ask_question("af-r1", "af-t1", cx));
+        frame(cx);
+        let card_box = chat.read_with(cx, |chat, _| chat.question_box("af-t1")).expect("the question card has a box to type in");
+        cx.update(|window, cx| card_box.update(cx, |b, cx| b.focus(window, cx)));
+        frame(cx);
+        bring_forward(cx);
+        assert!(cx.update(|window, cx| card_box.read(cx).focus_handle(cx).is_focused(window)), "a question card's box keeps the caret");
+        assert!(!box_focused(&chat, cx));
+
         let other_box = front(cx).read_with(cx, |f, _| f.other_box.clone());
         cx.update(|window, cx| other_box.update(cx, |b, cx| b.focus(window, cx)));
         frame(cx);

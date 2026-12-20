@@ -245,6 +245,26 @@ impl ChatView {
         self.composer.input.read(cx).value().to_string()
     }
 
+    #[cfg(test)]
+    pub(crate) fn ask_question(&mut self, request_id: &str, tool_use_id: &str, cx: &mut Context<Self>) {
+        self.model.ingest_durable_line(&serde_json::json!({
+            "type": "control_request",
+            "request_id": request_id,
+            "request": {
+                "subtype": "can_use_tool",
+                "tool_name": "AskUserQuestion",
+                "tool_use_id": tool_use_id,
+                "input": { "questions": [{ "question": "Which one?", "options": [{ "label": "This one" }] }] }
+            }
+        }));
+        self.after_model_change(cx);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn question_box(&self, tool_use_id: &str) -> Option<Entity<gpui_kit::component::input::InputState>> {
+        self.asks.others.get(&(tool_use_id.to_string(), 0)).cloned()
+    }
+
     pub fn host_id(&self) -> &str {
         &self.host_id
     }
@@ -1101,21 +1121,9 @@ mod tests {
     fn a_question_card_waiting_for_its_answer_holds_the_caret_and_a_spent_one_does_not() {
         let mut app = TestAppContext::single();
         let (chat, cx) = chat_window(&mut app);
-        chat.update(cx, |chat, cx| {
-            chat.model.ingest_durable_line(&serde_json::json!({
-                "type": "control_request",
-                "request_id": "q-r1",
-                "request": {
-                    "subtype": "can_use_tool",
-                    "tool_name": "AskUserQuestion",
-                    "tool_use_id": "q-t1",
-                    "input": { "questions": [{ "question": "Which one?", "options": [{ "label": "This one" }] }] }
-                }
-            }));
-            chat.after_model_change(cx);
-        });
+        chat.update(cx, |chat, cx| chat.ask_question("q-r1", "q-t1", cx));
         frame(cx);
-        let other = chat.read_with(cx, |chat, _| chat.asks.others.get(&("q-t1".to_string(), 0)).cloned()).expect("the card has a box to type in");
+        let other = chat.read_with(cx, |chat, _| chat.question_box("q-t1")).expect("the card has a box to type in");
         let typing = |cx: &mut gpui_test::VisualTestContext| cx.update(|window, cx| chat.read(cx).has_text_input_focused(window, cx));
 
         cx.update(|window, cx| window.blur(cx));

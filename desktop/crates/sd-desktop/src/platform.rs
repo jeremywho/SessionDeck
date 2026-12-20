@@ -494,14 +494,17 @@ pub(crate) fn is_protected_foreground_class(class: &str) -> bool {
 }
 
 /// Brings the deck forward because the pointer is over it. Never shows a hidden or minimized deck, never takes the
-/// foreground mid-drag or from a shell popup, and never when another window covers the pointer.
+/// foreground mid-drag, from a shell popup or from another window of this process, and never when another window
+/// covers the pointer.
 pub fn activate_main_window_on_hover(title: &str) -> bool {
     #[cfg(windows)]
     {
         use windows::Win32::Foundation::POINT;
+        use windows::Win32::System::Threading::GetCurrentProcessId;
         use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_MBUTTON, VK_RBUTTON};
         use windows::Win32::UI::WindowsAndMessaging::{
-            GA_ROOT, GetAncestor, GetClassNameW, GetCursorPos, GetForegroundWindow, IsIconic, IsWindowVisible, WindowFromPoint,
+            GA_ROOT, GetAncestor, GetClassNameW, GetCursorPos, GetForegroundWindow, GetWindowThreadProcessId, IsIconic,
+            IsWindowVisible, WindowFromPoint,
         };
         let Some(hwnd) = win::find_main_hwnd(title) else { return false };
         unsafe {
@@ -516,6 +519,12 @@ pub fn activate_main_window_on_hover(title: &str) -> bool {
                 return false;
             }
             if !fg.0.is_null() {
+                // The attach dialog has no owner, so the deck stays enabled behind it and would cover it.
+                let mut fg_pid = 0u32;
+                GetWindowThreadProcessId(fg, Some(&mut fg_pid));
+                if fg_pid == GetCurrentProcessId() {
+                    return false;
+                }
                 let mut class = [0u16; 64];
                 let len = GetClassNameW(fg, &mut class);
                 if len > 0 && is_protected_foreground_class(&String::from_utf16_lossy(&class[..len as usize])) {
