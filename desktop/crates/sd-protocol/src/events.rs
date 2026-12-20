@@ -64,11 +64,16 @@ pub enum DesktopEvent {
         #[serde(default)]
         host: Option<DesktopSessionEntry>,
     },
+    /// The paired phones, whole, after one paired or was revoked.
+    Devices {
+        #[serde(default)]
+        devices: Vec<DeviceInfo>,
+    },
 }
 
 impl DesktopEvent {
-    pub const KNOWN_TYPES: [&'static str; 8] =
-        ["sessions", "usage", "prs", "prsFetched", "machine", "relay", "settings", "hostReplaced"];
+    pub const KNOWN_TYPES: [&'static str; 9] =
+        ["sessions", "usage", "prs", "prsFetched", "machine", "relay", "settings", "hostReplaced", "devices"];
 }
 
 /// A frame read off `WS /desktop/events`.
@@ -205,6 +210,19 @@ mod tests {
     }
 
     #[test]
+    fn devices_event_lists_every_paired_phone() {
+        let text = r#"{"type":"devices","devices":[{"id":"abc123def456","name":"iPhone","pairedAtUtc":"2026-12-01T00:00:00Z","lastSeenUtc":"2026-12-18T08:00:00Z"}]}"#;
+        match known(text) {
+            DesktopEvent::Devices { devices } => {
+                assert_eq!(devices.len(), 1);
+                assert_eq!((devices[0].id.as_str(), devices[0].name.as_str()), ("abc123def456", "iPhone"));
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(known(r#"{"type":"devices","devices":[]}"#), DesktopEvent::Devices { devices: Vec::new() });
+    }
+
+    #[test]
     fn unknown_type_is_returned_not_failed() {
         let text = r#"{"type":"toast","message":"Update ready","level":2}"#;
         match parse_desktop_event(text).unwrap() {
@@ -236,7 +254,9 @@ mod tests {
             r#"{"type":"relay","relay":null}"#.to_string(),
             format!(r#"{{"type":"settings","settings":{SETTINGS_JSON}}}"#),
             r#"{"type":"hostReplaced","oldHostId":"a","newHostId":"b","host":null}"#.to_string(),
+            r#"{"type":"devices","devices":[]}"#.to_string(),
         ];
+        assert_eq!(samples.len(), DesktopEvent::KNOWN_TYPES.len());
         for (sample, ty) in samples.iter().zip(DesktopEvent::KNOWN_TYPES) {
             let e = known(sample);
             assert_eq!(serde_json::to_value(&e).unwrap()["type"], ty);

@@ -40,7 +40,7 @@ pub(crate) fn overlay_card(p: &DeckPalette) -> Div {
         .shadow_lg()
 }
 
-pub(crate) fn overlay_close(id: &'static str, p: &DeckPalette, on_close: impl Fn() + 'static) -> impl IntoElement {
+pub(crate) fn overlay_close(id: &'static str, p: &DeckPalette, on_close: impl Fn(&mut gpui_kit::App) + 'static) -> impl IntoElement {
     div()
         .id(id)
         .self_end()
@@ -52,5 +52,5 @@ pub(crate) fn overlay_close(id: &'static str, p: &DeckPalette, on_close: impl Fn
         .text_sm()
         .hover(|s| s.bg(p.row_hover))
         .child("Close")
-        .on_click(move |_, _, _| on_close())
+        .on_click(move |_, _, cx| on_close(cx))
 }

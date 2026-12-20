@@ -34,6 +34,13 @@ pub struct DeviceInfo {
     pub last_seen_utc: String,
 }
 
+/// `GET /desktop/devices`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DevicesEnvelope {
+    pub devices: Vec<DeviceInfo>,
+}
+
 /// `POST /desktop/pair-code`. The QR payload and LAN base are null while the phone listener is off
 /// or only reachable on loopback.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -118,6 +125,12 @@ mod tests {
             r#"{"id":"a1b2c3d4e5f6","name":"Jeremy's iPhone","pairedAtUtc":"2026-12-01T18:22:05.1234567Z","lastSeenUtc":"2026-12-18T09:00:00Z"}"#,
         );
         assert_eq!(d.name, "Jeremy's iPhone");
+
+        let listed: DevicesEnvelope = round_trip(
+            r#"{"devices":[{"id":"a1b2c3d4e5f6","name":"iPad","pairedAtUtc":"2026-12-01T18:22:05Z","lastSeenUtc":"2026-12-18T09:00:00Z"}]}"#,
+        );
+        assert_eq!(listed.devices[0].name, "iPad");
+        assert!(serde_json::from_str::<DevicesEnvelope>("{}").unwrap().devices.is_empty());
 
         let p: PairCodeResponse = round_trip(
             r#"{"code":"ABCD2345","expiresAtUtc":"2026-12-18T09:05:00Z","qrPayload":"sessiondeck://pair?host=192.168.0.10&port=7420&code=ABCD2345","lanBase":"http://192.168.0.10:7420"}"#,

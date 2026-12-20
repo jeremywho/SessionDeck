@@ -170,6 +170,7 @@ impl ModalsView {
         self.input.update(cx, |input, cx| {
             input.set_value(initial, window, cx);
             input.focus(window, cx);
+            input.select_all(window, cx);
         });
         self.error = None;
         self.shown = Some(prompt);
@@ -320,5 +321,70 @@ mod tests {
         assert_eq!(gone, vec![groups[0].clone(), group("Focus", &[], false)], "a row that has gone leaves the group empty");
         assert_eq!(commit_prompt(&groups, &[row], &prompt, "Work"), Err(GroupPromptError::Duplicate("Work".into())));
         assert_eq!(commit_prompt(&groups, &[], &NEW, "Home").unwrap(), commit_group(&groups, &NEW, "Home").unwrap());
+    }
+
+    mod window {
+        use super::*;
+        use gpui_kit::Focusable as _;
+        use gpui_test::{TestAppContext, VisualTestContext};
+        use std::sync::{Arc, Mutex};
+
+        fn frame(cx: &mut VisualTestContext) {
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+        }
+
+        type Sent = Arc<Mutex<Vec<AppCommand>>>;
+
+        fn prompt_window(app: &mut TestAppContext) -> (Entity<ModalsView>, Sent, &mut VisualTestContext) {
+            app.update(gpui_kit::init);
+            let sent: Sent = Arc::default();
+            let into = sent.clone();
+            let sink: AppActionSink = Arc::new(move |cmd| into.lock().unwrap().push(cmd));
+            let (view, cx) = app.add_window_view(move |window, cx| {
+                let state = cx.new(|_| AppState { groups: vec![group("Work", &["s1"], false)], ..AppState::default() });
+                ModalsView::new(state, sink, window, cx)
+            });
+            frame(cx);
+            (view, sent, cx)
+        }
+
+        fn show(view: &Entity<ModalsView>, prompt: GroupPrompt, cx: &mut VisualTestContext) -> (String, std::ops::Range<usize>, bool) {
+            let state = view.read_with(cx, |v, _| v.state().clone());
+            state.update(cx, |s, cx| {
+                s.overlay = ActiveOverlay::GroupPrompt(prompt);
+                cx.notify();
+            });
+            frame(cx);
+            let input = view.read_with(cx, |v, _| v.input.clone());
+            let focused = cx.update(|window, cx| input.read(cx).focus_handle(cx).is_focused(window));
+            input.read_with(cx, |i, _| (i.value().to_string(), i.selected_range(), focused))
+        }
+
+        #[test]
+        fn renaming_selects_the_whole_name_so_typing_replaces_it() {
+            let mut app = TestAppContext::single();
+            let (view, sent, cx) = prompt_window(&mut app);
+            let (text, selected, focused) = show(&view, GroupPrompt::Rename { current: "Work".into() }, cx);
+            assert_eq!(text, "Work");
+            assert!(focused, "the box has the keyboard");
+            assert_eq!(selected, 0..4, "the whole name is selected, as TextPromptWindow's SelectAll did");
+
+            cx.simulate_input("Office");
+            frame(cx);
+            cx.simulate_keystrokes("enter");
+            frame(cx);
+            assert_eq!(*sent.lock().unwrap(), vec![AppCommand::UpdateGroups(vec![group("Office", &["s1"], false)])]);
+        }
+
+        #[test]
+        fn a_new_group_starts_empty() {
+            let mut app = TestAppContext::single();
+            let (view, _sent, cx) = prompt_window(&mut app);
+            let (text, selected, focused) = show(&view, NEW, cx);
+            assert_eq!((text.as_str(), selected, focused), ("", 0..0, true));
+        }
     }
 }

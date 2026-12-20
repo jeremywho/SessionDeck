@@ -27,6 +27,7 @@ internal interface IDesktopApi
     IEnumerable<string> InitialFrames();
     string SessionsFrame();
     string SettingsFrame();
+    string DevicesFrame();
     Task<DesktopResponse> HandleAsync(string method, string path, byte[] body);
 }
 
@@ -52,6 +53,10 @@ internal static class DesktopFrames
     public static string Machine(MachineLoad? machine) => Frame("machine", "machine", machine);
     public static string Relay(RelayStatus? relay) => Frame("relay", "relay", relay);
     public static string Settings(Settings settings) => Frame("settings", "settings", settings);
+    public static string Devices(IEnumerable<PairedDevice> devices) => Frame("devices", "devices", DeviceList(devices));
+
+    public static object DeviceList(IEnumerable<PairedDevice> devices) =>
+        devices.Select(d => new { d.Id, d.Name, d.PairedAtUtc, d.LastSeenUtc }).ToList();
 
     public static string HostReplaced(string oldHostId, string newHostId, DesktopSessionEntry? host) =>
         DesktopJson.ToJson(new { type = "hostReplaced", oldHostId, newHostId, host });
@@ -72,7 +77,7 @@ internal sealed class DesktopDaemonContext : IDesktopApi
         "/desktop/snapshot", "/desktop/sessions", "/desktop/sessions/adopt", "/desktop/sessions/mcp-auth", "/desktop/read",
         "/desktop/read-all", "/desktop/groups", "/desktop/layout", "/desktop/settings", "/desktop/visibility", "/desktop/prs/refresh",
         "/desktop/prs/toggle-section", "/desktop/prs/toggle-series", "/desktop/open-link", "/desktop/focus-external",
-        "/desktop/profiles", "/desktop/pair-code", "/desktop/firewall",
+        "/desktop/profiles", "/desktop/pair-code", "/desktop/firewall", "/desktop/devices",
     };
 
     readonly DesktopStateService _state;
@@ -140,6 +145,7 @@ internal sealed class DesktopDaemonContext : IDesktopApi
 
     public string SessionsFrame() => DesktopFrames.Sessions(_state.DesktopSessions);
     public string SettingsFrame() => DesktopFrames.Settings(_state.SettingsSnapshot());
+    public string DevicesFrame() => DesktopFrames.Devices(_devices.Devices);
 
     public string SnapshotJson()
     {
@@ -163,7 +169,7 @@ internal sealed class DesktopDaemonContext : IDesktopApi
         });
     }
 
-    object Devices() => _devices.Devices.Select(d => new { d.Id, d.Name, d.PairedAtUtc, d.LastSeenUtc }).ToList();
+    object Devices() => DesktopFrames.DeviceList(_devices.Devices);
 
     public async Task<DesktopResponse> HandleAsync(string method, string path, byte[] body)
     {
@@ -211,6 +217,7 @@ internal sealed class DesktopDaemonContext : IDesktopApi
         ("POST", "/desktop/focus-external") => () => FocusExternalAsync(body),
         ("GET", "/desktop/profiles") => Now(() => DesktopResponse.Of(200, _actions.ListProfiles())),
         ("POST", "/desktop/pair-code") => Now(PairCode),
+        ("GET", "/desktop/devices") => Now(() => DesktopResponse.Of(200, new { devices = Devices() })),
         ("POST", "/desktop/firewall") => Now(() => Firewall(body)),
         _ => null,
     };

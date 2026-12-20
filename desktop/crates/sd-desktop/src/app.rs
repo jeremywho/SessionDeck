@@ -694,9 +694,13 @@ impl SessionDeckApp {
                         .map_err(|e| e.to_string())
                         .and_then(|exe| platform::set_run_on_login(enabled, &exe))
                 };
-                if let Err(message) = outcome {
-                    self.set_status(message, cx);
-                }
+                self.state.update(cx, |s, cx| {
+                    match outcome {
+                        Ok(()) => s.settings_succeeded(state::SettingsAction::RunOnLogin),
+                        Err(message) => s.settings_failed(state::SettingsAction::RunOnLogin, message),
+                    }
+                    cx.notify();
+                });
             }
             PlatformEffect::ApplyTheme { dark } => {
                 theme::apply_theme(dark, Some(window), cx);

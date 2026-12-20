@@ -811,6 +811,49 @@ public class DesktopDaemonIntegrationTests : IAsyncDisposable
     }
 
     [Fact]
+    public async Task Paired_devices_are_listed_and_each_pairing_and_revocation_reaches_desktop_subscribers()
+    {
+        var rig = NewRig();
+        Standard(rig);
+        using var desktop = rig.Desktop();
+        Assert.Equal(0, (await JsonOf(await desktop.GetAsync("/desktop/devices"))).GetProperty("devices").GetArrayLength());
+        Assert.Equal(HttpStatusCode.MethodNotAllowed, (await desktop.PostAsync("/desktop/devices", new StringContent(""))).StatusCode);
+        using (var anon = rig.Desktop(token: null))
+            Assert.Equal(HttpStatusCode.Unauthorized, (await anon.GetAsync("/desktop/devices")).StatusCode);
+        using (var phoneAdmin = rig.Mobile(adminToken: Admin))
+            Assert.Equal(HttpStatusCode.NotFound, (await phoneAdmin.GetAsync("/desktop/devices")).StatusCode);
+
+        using var ws = await rig.EventsAsync();
+        var initial = new List<string>();
+        for (int i = 0; i < 6; i++) initial.Add((await NextFrame(ws)).GetProperty("type").GetString()!);
+        Assert.DoesNotContain("devices", initial);
+
+        using (var phone = rig.Mobile())
+            Assert.Equal(HttpStatusCode.Forbidden, (await phone.PostAsync("/pair", Json(new { code = "WRONGCODE", deviceName = "Intruder" }))).StatusCode);
+        await rig.PairAsync();
+        var paired = await FrameOf(ws, "devices");
+        var device = paired.GetProperty("devices").EnumerateArray().Single();
+        Assert.Equal("Test phone", device.GetProperty("name").GetString());
+        Assert.True(device.TryGetProperty("pairedAtUtc", out _));
+        Assert.True(device.TryGetProperty("lastSeenUtc", out _));
+        Assert.False(device.TryGetProperty("tokenHash", out _));
+        string id = device.GetProperty("id").GetString()!;
+
+        var listed = (await JsonOf(await desktop.GetAsync("/desktop/devices"))).GetProperty("devices");
+        Assert.Equal(id, listed.EnumerateArray().Single().GetProperty("id").GetString());
+
+        Assert.Equal(HttpStatusCode.NoContent, (await desktop.DeleteAsync($"/devices/{id}")).StatusCode);
+        Assert.Equal(0, (await FrameOf(ws, "devices")).GetProperty("devices").GetArrayLength());
+        Assert.Equal(0, (await JsonOf(await desktop.GetAsync("/desktop/devices"))).GetProperty("devices").GetArrayLength());
+
+        Assert.Equal(HttpStatusCode.NotFound, (await desktop.DeleteAsync($"/devices/{id}")).StatusCode);
+        Assert.Equal(HttpStatusCode.OK, (await desktop.PatchAsync("/desktop/settings", Json(new { theme = "Light" }))).StatusCode);
+        var seen = new List<string>();
+        while (seen.LastOrDefault() != "settings") seen.Add((await NextFrame(ws)).GetProperty("type").GetString()!);
+        Assert.DoesNotContain("devices", seen);
+    }
+
+    [Fact]
     public async Task A_second_restart_of_a_host_mid_restart_is_a_conflict()
     {
         var rig = NewRig();

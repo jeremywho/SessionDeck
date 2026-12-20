@@ -336,7 +336,7 @@ async fn pump_requests(requests: async_channel::Receiver<DaemonRequest>, inbound
         let label = request_label(&request);
         let quiet = is_quiet(&request);
         let Some(client) = bridge.client() else {
-            if !quiet && inbound.send(failed(label, &not_connected())).await.is_err() {
+            if !quiet && inbound.send(unanswered(request, &not_connected())).await.is_err() {
                 return;
             }
             continue;
@@ -358,6 +358,23 @@ async fn pump_requests(requests: async_channel::Receiver<DaemonRequest>, inbound
 
 fn failed(label: &str, error: &ClientError) -> DaemonInbound {
     DaemonInbound::Failed { request: label.to_string(), error: error.to_string() }
+}
+
+/// A request that never reached the daemon. A revoke says which device, so the app can put it back.
+fn unanswered(request: DaemonRequest, error: &ClientError) -> DaemonInbound {
+    match request {
+        DaemonRequest::RevokeDevice(device_id) => DaemonInbound::Revoked { device_id, error: Some(error.to_string()) },
+        other => failed(request_label(&other), error),
+    }
+}
+
+/// A 404 means the device is already gone, which is what was asked for.
+fn revoked(device_id: String, result: Result<(), ClientError>) -> DaemonInbound {
+    let error = match result {
+        Err(e) if e.status() != Some(404) => Some(e.to_string()),
+        _ => None,
+    };
+    DaemonInbound::Revoked { device_id, error }
 }
 
 fn outcome(label: &str, quiet: bool, result: Result<Option<DaemonInbound>, ClientError>) -> Option<DaemonInbound> {
@@ -389,6 +406,7 @@ pub fn request_label(request: &DaemonRequest) -> &'static str {
         DaemonRequest::OpenLink(_) => "Open link",
         DaemonRequest::FocusExternal(_) => "Focus terminal",
         DaemonRequest::IssuePairCode => "Pairing code",
+        DaemonRequest::ListDevices => "Paired devices",
         DaemonRequest::RevokeDevice(_) => "Revoke device",
         DaemonRequest::AllowFirewall(_) => "Firewall rule",
     }
@@ -410,9 +428,10 @@ pub fn is_slow(request: &DaemonRequest) -> bool {
     )
 }
 
-/// Background reports whose failure is not the person's business.
+/// Background reports whose failure is not the person's business. A device list that cannot be read leaves the one
+/// the snapshot and the event stream keep.
 pub fn is_quiet(request: &DaemonRequest) -> bool {
-    matches!(request, DaemonRequest::Visibility(_))
+    matches!(request, DaemonRequest::Visibility(_) | DaemonRequest::ListDevices)
 }
 
 /// One request against the daemon, and what the app should hear back.
@@ -445,7 +464,11 @@ pub async fn dispatch(client: &DaemonClient, request: DaemonRequest) -> Result<O
         R::FocusExternal(session_id) => (!client.focus_external(&session_id).await?)
             .then(|| In::Failed { request: "Focus terminal".into(), error: "its terminal window was not found".into() }),
         R::IssuePairCode => Some(In::PairCode(client.issue_pair_code().await?)),
-        R::RevokeDevice(device_id) => client.revoke_device(&device_id).await.map(|()| None)?,
+        R::ListDevices => Some(In::Devices(client.devices().await?)),
+        R::RevokeDevice(device_id) => {
+            let result = client.revoke_device(&device_id).await;
+            Some(revoked(device_id, result))
+        }
         R::AllowFirewall(port) => Some(In::Firewall(client.allow_firewall(port).await?)),
     })
 }
@@ -549,6 +572,7 @@ mod tests {
             DaemonRequest::OpenLink("u".into()),
             DaemonRequest::FocusExternal("s".into()),
             DaemonRequest::IssuePairCode,
+            DaemonRequest::ListDevices,
             DaemonRequest::RevokeDevice("d".into()),
             DaemonRequest::AllowFirewall(None),
         ];
@@ -559,7 +583,57 @@ mod tests {
         assert!(is_slow(&DaemonRequest::AllowFirewall(None)), "a UAC prompt must not hold up the rest");
         assert!(is_slow(&DaemonRequest::RestartSession { host_id: "h".into(), force: true }));
         assert!(is_quiet(&DaemonRequest::Visibility(VisibilityRequest::default())));
+        assert!(is_quiet(&DaemonRequest::ListDevices), "a refresh that fails keeps the list there is");
         assert!(!is_quiet(&DaemonRequest::EndSession("h".into())));
+        assert!(!is_quiet(&DaemonRequest::RevokeDevice("d".into())));
+    }
+
+    #[test]
+    fn devices_are_listed_and_a_revoke_always_says_which_device_and_how_it_went() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let (port, seen) = mock(|s| match (s.method.as_str(), s.path.as_str()) {
+                ("GET", "/desktop/devices") => {
+                    (200, r#"{"devices":[{"id":"d1","name":"iPhone","pairedAtUtc":"2026-12-01T00:00:00Z","lastSeenUtc":"2026-12-18T08:00:00Z"}]}"#.into())
+                }
+                ("DELETE", "/devices/d1") => (204, String::new()),
+                ("DELETE", "/devices/gone") => (404, String::new()),
+                ("DELETE", "/devices/d2") => (500, r#"{"error":"disk full"}"#.into()),
+                _ => (418, String::new()),
+            })
+            .await;
+            let client = DaemonClient::new(endpoint(port)).unwrap();
+
+            match dispatch(&client, DaemonRequest::ListDevices).await.unwrap() {
+                Some(DaemonInbound::Devices(devices)) => assert_eq!((devices[0].id.as_str(), devices[0].name.as_str()), ("d1", "iPhone")),
+                other => panic!("devices: {other:?}"),
+            }
+            assert_eq!(
+                dispatch(&client, DaemonRequest::RevokeDevice("d1".into())).await.unwrap(),
+                Some(DaemonInbound::Revoked { device_id: "d1".into(), error: None })
+            );
+            assert_eq!(
+                dispatch(&client, DaemonRequest::RevokeDevice("gone".into())).await.unwrap(),
+                Some(DaemonInbound::Revoked { device_id: "gone".into(), error: None }),
+                "a device already gone is what was asked for"
+            );
+            assert_eq!(
+                dispatch(&client, DaemonRequest::RevokeDevice("d2".into())).await.unwrap(),
+                Some(DaemonInbound::Revoked { device_id: "d2".into(), error: Some("daemon answered 500: disk full".into()) })
+            );
+            let paths: Vec<String> = seen.lock().unwrap().iter().map(|s| format!("{} {}", s.method, s.path)).collect();
+            assert_eq!(paths, ["GET /desktop/devices", "DELETE /devices/d1", "DELETE /devices/gone", "DELETE /devices/d2"]);
+        });
+
+        assert_eq!(
+            unanswered(DaemonRequest::RevokeDevice("d3".into()), &not_connected()),
+            DaemonInbound::Revoked { device_id: "d3".into(), error: Some(not_connected().to_string()) },
+            "with no daemon the device is still named, so it can be put back"
+        );
+        assert_eq!(
+            unanswered(DaemonRequest::IssuePairCode, &not_connected()),
+            DaemonInbound::Failed { request: "Pairing code".into(), error: not_connected().to_string() }
+        );
     }
 
     #[test]

@@ -4,7 +4,8 @@ use std::time::Duration;
 
 use reqwest::{Method, StatusCode};
 use sd_protocol::{
-    AdoptRequest, Board, DeckLayout, DesktopSnapshot, DesktopStartRequest, ErrorResponse, FirewallRequest, FirewallResult,
+    AdoptRequest, Board, DeckLayout, DesktopSnapshot, DesktopStartRequest, DeviceInfo, DevicesEnvelope, ErrorResponse,
+    FirewallRequest, FirewallResult,
     FocusExternalRequest, FocusExternalResponse, GroupsEnvelope, HostLaunchResult, HostRestartResult, McpAuthRequest,
     McpMutateRequest, McpSnapshot, OpenLinkRequest, OpenLinkResult, PairCodeResponse, PrBoardResponse, ProfilesResult,
     ReadAllResponse, ReadRequest, SessionGroup, Settings, SettingsPatch, SwarmBoardSnapshot, SwarmMemberTranscript,
@@ -140,6 +141,11 @@ impl DaemonClient {
 
     pub async fn issue_pair_code(&self) -> Result<PairCodeResponse> {
         self.json(Method::POST, &["desktop", "pair-code"], &[], NO_BODY, None).await
+    }
+
+    pub async fn devices(&self) -> Result<Vec<DeviceInfo>> {
+        let answer: DevicesEnvelope = self.json(Method::GET, &["desktop", "devices"], &[], NO_BODY, None).await?;
+        Ok(answer.devices)
     }
 
     pub async fn allow_firewall(&self, port: Option<u16>) -> Result<FirewallResult> {

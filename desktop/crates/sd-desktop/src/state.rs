@@ -174,6 +174,8 @@ pub enum AppCommand {
     CloseOverlay,
     PatchSettings(Box<SettingsPatch>),
     IssuePairCode,
+    /// The pairing code that has run out; a newer one stays.
+    ExpirePairCode(String),
     RevokeDevice(String),
     AllowFirewall(Option<u16>),
     OpenLink(String),
@@ -211,6 +213,7 @@ pub enum DaemonRequest {
     OpenLink(String),
     FocusExternal(String),
     IssuePairCode,
+    ListDevices,
     RevokeDevice(String),
     AllowFirewall(Option<u16>),
 }
@@ -223,6 +226,9 @@ pub enum DaemonInbound {
     Launched(HostLaunchResult),
     Restarted(HostRestartResult),
     PairCode(PairCodeResponse),
+    Devices(Vec<DeviceInfo>),
+    /// `error` is `None` when the device is gone, revoked now or before.
+    Revoked { device_id: String, error: Option<String> },
     Firewall(FirewallResult),
     PrBoard(Board),
     Groups(Vec<SessionGroup>),
@@ -247,6 +253,37 @@ pub enum PlatformEffect {
 pub enum Effect {
     Daemon(DaemonRequest),
     Platform(PlatformEffect),
+}
+
+/// The Settings action a notice is about, so that action succeeding takes its error away.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SettingsAction {
+    PairCode,
+    Revoke,
+    Save,
+    Firewall,
+    RunOnLogin,
+}
+
+impl SettingsAction {
+    /// The action behind a failed request, by the label `daemon_bridge::request_label` gives it.
+    fn of_request(label: &str) -> Option<Self> {
+        match label {
+            "Pairing code" => Some(Self::PairCode),
+            "Revoke device" => Some(Self::Revoke),
+            "Save settings" => Some(Self::Save),
+            "Firewall rule" => Some(Self::Firewall),
+            _ => None,
+        }
+    }
+}
+
+/// What the Settings modal says about the last thing done in it, shown inside it rather than behind its backdrop.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SettingsNotice {
+    pub action: SettingsAction,
+    pub text: String,
+    pub error: bool,
 }
 
 /// A section of the session list: one named group, or the sessions in none (`name` empty).
@@ -289,6 +326,9 @@ pub struct AppState {
     pub update_ready_tag: Option<String>,
     pub window_visible: bool,
     pub pair_code: Option<PairCodeResponse>,
+    pub settings_notice: Option<SettingsNotice>,
+    /// Devices taken off the list while their revocation is in flight, with where they stood, to put back if it fails.
+    pub revoking: BTreeMap<String, (usize, DeviceInfo)>,
     /// Titles hosts reported over their sockets (a terminal's OSC title), by host id; they win over the scan's.
     pub live_titles: BTreeMap<String, String>,
     /// Hosts whose socket said they exited; a scan from before that would otherwise show them running again.
@@ -327,6 +367,8 @@ impl Default for AppState {
             update_ready_tag: None,
             window_visible: false,
             pair_code: None,
+            settings_notice: None,
+            revoking: BTreeMap::new(),
             live_titles: BTreeMap::new(),
             exited_tabs: BTreeSet::new(),
             ending: BTreeSet::new(),
@@ -463,7 +505,9 @@ impl AppState {
         self.external = external;
         self.external_count = external_count.max(0) as usize;
         self.groups = groups;
+        let gateway = gateway_key(&self.settings);
         self.settings = settings;
+        self.follow_gateway(gateway);
         self.take_view_sizes();
         self.usage = usage;
         self.prs = prs;
@@ -471,7 +515,7 @@ impl AppState {
         self.relay = relay;
         self.profiles = profiles;
         self.folders = folders;
-        self.devices = devices;
+        self.take_devices(devices);
         let hosts: Vec<TabItem> =
             self.sessions.iter().filter(|s| !s.is_background_agent).map(TabItem::from_entry).collect();
         self.deck.restore(&deck, &hosts, |h| h);
@@ -505,6 +549,7 @@ impl AppState {
             DesktopEvent::HostReplaced { old_host_id, new_host_id, host } => {
                 self.replace_host(&old_host_id, &new_host_id, host);
             }
+            DesktopEvent::Devices { devices } => self.take_devices(devices),
         }
     }
 
@@ -571,29 +616,92 @@ impl AppState {
                     self.deck.replace_host(&result.new_host_id, tab, |h| h);
                 }
             }
-            DaemonInbound::PairCode(code) => self.pair_code = Some(code),
+            DaemonInbound::PairCode(code) => {
+                if self.overlay == ActiveOverlay::Settings {
+                    self.pair_code = Some(code);
+                    self.settings_succeeded(SettingsAction::PairCode);
+                }
+            }
+            DaemonInbound::Devices(devices) => self.take_devices(devices),
+            DaemonInbound::Revoked { device_id, error } => {
+                let pending = self.revoking.remove(&device_id);
+                match error {
+                    Some(error) => {
+                        if let Some((at, device)) = pending
+                            && !self.devices.iter().any(|d| d.id == device_id)
+                        {
+                            self.devices.insert(at.min(self.devices.len()), device);
+                        }
+                        self.settings_failed(SettingsAction::Revoke, format!("Revoke device: {error}"));
+                    }
+                    None => self.settings_succeeded(SettingsAction::Revoke),
+                }
+                return vec![Effect::Daemon(DaemonRequest::ListDevices)];
+            }
             DaemonInbound::Firewall(result) => {
-                self.set_status(if result.ok {
-                    "Firewall rule added".to_string()
-                } else {
-                    format!("Firewall rule failed: {}", result.error)
-                });
+                let text =
+                    if result.ok { "Firewall rule added".to_string() } else { format!("Firewall rule failed: {}", result.error) };
+                self.tell_settings(SettingsAction::Firewall, text.clone(), !result.ok);
+                self.set_status(text);
             }
             DaemonInbound::PrBoard(board) => self.prs = board,
             DaemonInbound::Groups(groups) => {
                 self.settings.session_groups = groups.clone();
                 self.groups = groups;
             }
-            DaemonInbound::Settings(settings) => self.replace_settings(*settings),
+            DaemonInbound::Settings(settings) => {
+                self.replace_settings(*settings);
+                self.settings_succeeded(SettingsAction::Save);
+            }
             DaemonInbound::Failed { request, error } => {
                 if request == "End session" || request == "Remove session" {
                     self.ending.clear();
                 }
-                self.set_status(if error.is_empty() { format!("{request} failed") } else { format!("{request}: {error}") });
+                let text = if error.is_empty() { format!("{request} failed") } else { format!("{request}: {error}") };
+                match SettingsAction::of_request(&request) {
+                    Some(action) => self.settings_failed(action, text),
+                    None => self.set_status(text),
+                }
             }
         }
         Vec::new()
     }
+
+    /// Says `message` in the title bar, and inside the Settings modal while it is open, where the title bar is behind its backdrop.
+    pub fn settings_failed(&mut self, action: SettingsAction, message: impl Into<String>) {
+        let message = message.into();
+        self.tell_settings(action, message.clone(), true);
+        self.set_status(message);
+    }
+
+    fn tell_settings(&mut self, action: SettingsAction, text: String, error: bool) {
+        if self.overlay == ActiveOverlay::Settings {
+            self.settings_notice = Some(SettingsNotice { action, text, error });
+        }
+    }
+
+    pub fn settings_succeeded(&mut self, action: SettingsAction) {
+        if self.settings_notice.as_ref().is_some_and(|n| n.action == action && n.error) {
+            self.settings_notice = None;
+        }
+    }
+
+    /// A list from the daemon, less any device whose revocation is still in flight.
+    fn take_devices(&mut self, mut devices: Vec<DeviceInfo>) {
+        devices.retain(|d| !self.revoking.contains_key(&d.id));
+        self.devices = devices;
+    }
+
+    /// A pairing code names the listener it was issued for, so one shown for another port or a stopped gateway is wrong.
+    fn follow_gateway(&mut self, before: (bool, u16)) {
+        if gateway_key(&self.settings) != before {
+            self.pair_code = None;
+        }
+    }
+}
+
+fn gateway_key(s: &Settings) -> (bool, u16) {
+    (s.gateway.enabled, s.gateway.port)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -630,7 +738,9 @@ impl WindowLook {
 impl AppState {
     fn replace_settings(&mut self, settings: Settings) {
         self.groups = settings.session_groups.clone();
+        let gateway = gateway_key(&self.settings);
         self.settings = settings;
+        self.follow_gateway(gateway);
         self.take_view_sizes();
     }
 
@@ -835,7 +945,9 @@ impl AppState {
         if let Some(theme) = &patch.theme {
             effects.push(Effect::Platform(PlatformEffect::ApplyTheme { dark: crate::theme::is_dark_theme(theme) }));
         }
+        let gateway = gateway_key(&self.settings);
         apply_settings_patch(&mut self.settings, &patch);
+        self.follow_gateway(gateway);
         self.take_view_sizes();
         effects.push(Effect::Daemon(DaemonRequest::PatchSettings(Box::new(patch))));
         effects
@@ -1081,17 +1193,32 @@ impl AppState {
             }
 
             C::OpenSettings => {
+                if self.overlay != ActiveOverlay::Settings {
+                    self.settings_notice = None;
+                    self.pair_code = None;
+                }
                 self.overlay = ActiveOverlay::Settings;
-                vec![Effect::Platform(PlatformEffect::ShowWindow)]
+                vec![Effect::Platform(PlatformEffect::ShowWindow), Effect::Daemon(D::ListDevices)]
             }
             C::CloseOverlay => {
                 self.overlay = ActiveOverlay::None;
+                self.pair_code = None;
+                self.settings_notice = None;
                 Vec::new()
             }
             C::PatchSettings(patch) => self.patch(*patch),
             C::IssuePairCode => daemon(D::IssuePairCode),
+            C::ExpirePairCode(code) => {
+                if self.pair_code.as_ref().is_some_and(|p| p.code == code) {
+                    self.pair_code = None;
+                }
+                Vec::new()
+            }
             C::RevokeDevice(id) => {
-                self.devices.retain(|d| d.id != id);
+                if let Some(at) = self.devices.iter().position(|d| d.id == id) {
+                    let device = self.devices.remove(at);
+                    self.revoking.insert(id.clone(), (at, device));
+                }
                 daemon(D::RevokeDevice(id))
             }
             C::AllowFirewall(port) => daemon(D::AllowFirewall(port)),
@@ -2212,6 +2339,176 @@ mod tests {
         assert!(state.handle(AppCommand::StepTerminalFont(-1)).is_empty(), "8 is as small as Settings allows");
         state.settings.terminal_font_size = 28.0;
         assert!(state.handle(AppCommand::StepTerminalFont(1)).is_empty(), "28 is as large");
+    }
+
+    fn device(id: &str) -> DeviceInfo {
+        DeviceInfo { id: id.into(), name: format!("phone {id}"), ..DeviceInfo::default() }
+    }
+
+    fn ids(state: &AppState) -> Vec<&str> {
+        state.devices.iter().map(|d| d.id.as_str()).collect()
+    }
+
+    fn code(code: &str) -> PairCodeResponse {
+        PairCodeResponse { code: code.into(), expires_at_utc: Some("2026-12-18T10:05:00Z".into()), ..PairCodeResponse::default() }
+    }
+
+    #[test]
+    fn opening_settings_asks_for_the_devices_and_every_list_or_frame_replaces_them() {
+        let mut state = AppState::default();
+        let effects = state.handle(AppCommand::OpenSettings);
+        assert_eq!(effects, vec![Effect::Platform(PlatformEffect::ShowWindow), Effect::Daemon(DaemonRequest::ListDevices)]);
+        state.apply_inbound(DaemonInbound::Devices(vec![device("a"), device("b")]));
+        assert_eq!(ids(&state), ["a", "b"]);
+        state.apply_inbound(DaemonInbound::Event(Box::new(DesktopEvent::Devices { devices: vec![device("c")] })));
+        assert_eq!(ids(&state), ["c"], "a phone paired or revoked elsewhere shows at once");
+        state.apply_inbound(DaemonInbound::Snapshot(Box::new(DesktopSnapshot { devices: vec![device("d")], ..Default::default() })));
+        assert_eq!(ids(&state), ["d"]);
+    }
+
+    #[test]
+    fn a_failed_revoke_puts_the_device_back_where_it_was_and_says_why_inside_settings() {
+        let mut state = AppState::default();
+        state.handle(AppCommand::OpenSettings);
+        state.apply_inbound(DaemonInbound::Devices(vec![device("a"), device("b"), device("c")]));
+
+        assert_eq!(state.handle(AppCommand::RevokeDevice("b".into())), vec![Effect::Daemon(DaemonRequest::RevokeDevice("b".into()))]);
+        assert_eq!(ids(&state), ["a", "c"], "the row goes at once");
+        state.apply_inbound(DaemonInbound::Event(Box::new(DesktopEvent::Devices { devices: vec![device("a"), device("b"), device("c")] })));
+        assert_eq!(ids(&state), ["a", "c"], "a list read before the revoke landed does not bring the row back");
+
+        let effects = state.apply_inbound(DaemonInbound::Revoked { device_id: "b".into(), error: Some("daemon answered 500: boom".into()) });
+        assert_eq!(effects, vec![Effect::Daemon(DaemonRequest::ListDevices)], "the list is read again either way");
+        assert_eq!(ids(&state), ["a", "b", "c"]);
+        let notice = state.settings_notice.clone().expect("the failure is said inside Settings");
+        assert_eq!((notice.action, notice.error), (SettingsAction::Revoke, true));
+        assert_eq!(notice.text, "Revoke device: daemon answered 500: boom");
+        assert_eq!(state.status_message.as_deref(), Some("Revoke device: daemon answered 500: boom"));
+        assert!(state.revoking.is_empty());
+
+        state.handle(AppCommand::RevokeDevice("a".into()));
+        let effects = state.apply_inbound(DaemonInbound::Revoked { device_id: "a".into(), error: None });
+        assert_eq!(effects, vec![Effect::Daemon(DaemonRequest::ListDevices)]);
+        assert_eq!(ids(&state), ["b", "c"], "a device that is gone stays gone");
+        assert_eq!(state.settings_notice, None, "a revoke that worked takes the last revoke error away");
+        state.apply_inbound(DaemonInbound::Devices(vec![device("b"), device("c")]));
+        assert_eq!(ids(&state), ["b", "c"]);
+    }
+
+    #[test]
+    fn a_failed_revoke_of_a_device_already_back_in_the_list_is_not_doubled() {
+        let mut state = AppState::default();
+        state.apply_inbound(DaemonInbound::Devices(vec![device("a")]));
+        state.handle(AppCommand::RevokeDevice("a".into()));
+        state.devices.push(device("a"));
+        state.apply_inbound(DaemonInbound::Revoked { device_id: "a".into(), error: Some("refused".into()) });
+        assert_eq!(ids(&state), ["a"]);
+    }
+
+    #[test]
+    fn the_pairing_code_goes_when_settings_close_the_gateway_moves_or_it_runs_out() {
+        let mut state = AppState::default();
+        state.settings.gateway.enabled = true;
+        state.settings.gateway.port = 7420;
+        state.handle(AppCommand::OpenSettings);
+        state.apply_inbound(DaemonInbound::PairCode(code("AAAA")));
+        assert_eq!(state.pair_code.as_ref().map(|c| c.code.as_str()), Some("AAAA"));
+        state.handle(AppCommand::CloseOverlay);
+        assert_eq!(state.pair_code, None, "closing Settings takes the code away");
+        state.apply_inbound(DaemonInbound::PairCode(code("LATE")));
+        assert_eq!(state.pair_code, None, "a code that answers after Settings closed is not kept for the next open");
+
+        state.handle(AppCommand::OpenSettings);
+        state.apply_inbound(DaemonInbound::PairCode(code("BBBB")));
+        state.handle(AppCommand::PatchSettings(Box::new(SettingsPatch { theme: Some("Light".into()), ..SettingsPatch::default() })));
+        assert!(state.pair_code.is_some(), "a change that leaves the listener alone keeps the code");
+        state.handle(AppCommand::PatchSettings(Box::new(SettingsPatch {
+            gateway: Some(GatewayPatch { port: Some(7500), ..GatewayPatch::default() }),
+            ..SettingsPatch::default()
+        })));
+        assert_eq!(state.pair_code, None, "a code for the old port is wrong");
+
+        state.apply_inbound(DaemonInbound::PairCode(code("CCCC")));
+        let mut off = state.settings.clone();
+        off.gateway.enabled = false;
+        state.apply_inbound(DaemonInbound::Settings(Box::new(off.clone())));
+        assert_eq!(state.pair_code, None, "a gateway turned off from elsewhere takes the code too");
+
+        state.apply_inbound(DaemonInbound::PairCode(code("DDDD")));
+        state.apply_inbound(DaemonInbound::Event(Box::new(DesktopEvent::Settings { settings: off.clone() })));
+        assert!(state.pair_code.is_some(), "the same gateway settings again keep it");
+        state.handle(AppCommand::ExpirePairCode("OLD".into()));
+        assert!(state.pair_code.is_some(), "an older code's timer leaves a newer code");
+        state.handle(AppCommand::ExpirePairCode("DDDD".into()));
+        assert_eq!(state.pair_code, None);
+
+        state.apply_inbound(DaemonInbound::PairCode(code("EEEE")));
+        let mut moved = off;
+        moved.gateway.port = 7600;
+        state.apply_inbound(DaemonInbound::Snapshot(Box::new(DesktopSnapshot { settings: moved, ..Default::default() })));
+        assert_eq!(state.pair_code, None, "a reconnect that finds the gateway moved drops it");
+
+        state.apply_inbound(DaemonInbound::PairCode(code("FFFF")));
+        assert!(state.pair_code.is_some());
+        state.handle(AppCommand::OpenRenameGroupPrompt("Work".into()));
+        state.handle(AppCommand::OpenSettings);
+        assert_eq!(state.pair_code, None, "Settings left for another overlay opens again without the old code");
+        state.apply_inbound(DaemonInbound::PairCode(code("GGGG")));
+        state.handle(AppCommand::OpenSettings);
+        assert!(state.pair_code.is_some(), "opening Settings while it is open keeps the code");
+    }
+
+    #[test]
+    fn settings_failures_are_said_inside_settings_and_go_when_that_action_works() {
+        let mut state = AppState::default();
+        state.apply_inbound(DaemonInbound::Failed { request: "Pairing code".into(), error: "down".into() });
+        assert_eq!(state.settings_notice, None, "with Settings closed only the title bar says it");
+        assert_eq!(state.status_message.as_deref(), Some("Pairing code: down"));
+
+        state.handle(AppCommand::OpenSettings);
+        for (request, action) in [
+            ("Pairing code", SettingsAction::PairCode),
+            ("Save settings", SettingsAction::Save),
+            ("Firewall rule", SettingsAction::Firewall),
+        ] {
+            state.apply_inbound(DaemonInbound::Failed { request: request.into(), error: "refused".into() });
+            assert_eq!(
+                state.settings_notice,
+                Some(SettingsNotice { action, text: format!("{request}: refused"), error: true }),
+                "{request}"
+            );
+            assert_eq!(state.status_message.as_deref(), Some(format!("{request}: refused").as_str()));
+        }
+        state.apply_inbound(DaemonInbound::Failed { request: "Restart session".into(), error: "busy".into() });
+        assert_eq!(state.settings_notice.as_ref().map(|n| n.action), Some(SettingsAction::Firewall), "not a Settings action");
+
+        state.apply_inbound(DaemonInbound::Firewall(FirewallResult { ok: true, ..Default::default() }));
+        assert_eq!(state.settings_notice, Some(SettingsNotice { action: SettingsAction::Firewall, text: "Firewall rule added".into(), error: false }));
+
+        state.apply_inbound(DaemonInbound::Failed { request: "Save settings".into(), error: "bad port".into() });
+        state.apply_inbound(DaemonInbound::PairCode(code("AAAA")));
+        assert!(state.settings_notice.is_some(), "a pairing code says nothing about a failed save");
+        state.apply_inbound(DaemonInbound::Settings(Box::new(state.settings.clone())));
+        assert_eq!(state.settings_notice, None, "a save that worked takes the save error away");
+
+        state.apply_inbound(DaemonInbound::Failed { request: "Pairing code".into(), error: "down".into() });
+        state.apply_inbound(DaemonInbound::PairCode(code("BBBB")));
+        assert_eq!(state.settings_notice, None);
+
+        state.settings_failed(SettingsAction::RunOnLogin, "Run on login stays with the WPF deck until cutover");
+        assert_eq!(state.settings_notice.as_ref().map(|n| (n.action, n.error)), Some((SettingsAction::RunOnLogin, true)));
+        assert_eq!(state.status_message.as_deref(), Some("Run on login stays with the WPF deck until cutover"));
+        state.handle(AppCommand::OpenSettings);
+        assert!(state.settings_notice.is_some(), "opening Settings again while it is open keeps what it says");
+        state.settings_succeeded(SettingsAction::Save);
+        assert!(state.settings_notice.is_some(), "another action working leaves the run-on-login error");
+        state.settings_succeeded(SettingsAction::RunOnLogin);
+        assert_eq!(state.settings_notice, None, "run on login working takes its own error away");
+        state.settings_failed(SettingsAction::RunOnLogin, "denied");
+        state.handle(AppCommand::CloseOverlay);
+        assert_eq!(state.settings_notice, None);
+        state.handle(AppCommand::OpenSettings);
+        assert_eq!(state.settings_notice, None);
     }
 
     fn state_with_sessions_for_focus() -> AppState {

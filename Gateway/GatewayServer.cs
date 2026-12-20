@@ -207,6 +207,7 @@ internal sealed class GatewayServer : IAsyncDisposable
 
     public void DesktopSessionsChanged() { if (Desktop is { } d) BroadcastDesktop(d.SessionsFrame); }
     public void SettingsChanged() { if (Desktop is { } d) BroadcastDesktop(d.SettingsFrame); }
+    public void DevicesChanged() { if (Desktop is { } d) BroadcastDesktop(d.DevicesFrame); }
     public void UsageChanged(UsageSnapshot usage) => BroadcastDesktop(() => DesktopFrames.Usage(usage));
     public void PrBoardChanged(PrBoardUpdate update) => BroadcastDesktop(() => DesktopFrames.Prs(update));
     public void MachineChanged() => BroadcastDesktop(() => DesktopFrames.Machine(Machine()));
@@ -224,6 +225,7 @@ internal sealed class GatewayServer : IAsyncDisposable
             _ = CloseAsync(c.Socket, (WebSocketCloseStatus)RevokedClose, "revoked");
             c.Cancel.Cancel();
         }
+        if (removed) DevicesChanged();
         return removed;
     }
 
@@ -669,6 +671,7 @@ internal sealed class GatewayServer : IAsyncDisposable
         catch (JsonException) { }
         var paired = _devices.Redeem(code, name, now);
         if (paired == null) { await MiniHttp.WriteJson(s, 403, "Forbidden", "{\"error\":\"bad code\"}"); return; }
+        DevicesChanged();
         await MiniHttp.WriteJson(s, 200, "OK", JsonSerializer.Serialize(new { token = paired.Value.Token, deviceId = paired.Value.Device.Id }, Json));
     }
 

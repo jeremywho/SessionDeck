@@ -1,10 +1,11 @@
-use chrono::{DateTime, Local, Utc};
+use chrono::{DateTime, Local, TimeZone, Utc};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::scroll::Scrollbar;
 use gpui_kit::component::switch::Switch;
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, App, Context, Div, Entity, FocusHandle, FontWeight, KeyDownEvent, MouseButton, SharedString,
-    Subscription, Window, canvas, div, fill, point, px, size,
+    AnyElement, App, Context, Div, Entity, FocusHandle, FontWeight, KeyDownEvent, MouseButton, MouseDownEvent,
+    ScrollHandle, SharedString, Subscription, Task, Window, canvas, div, fill, point, px, size,
 };
 use sd_protocol::{
     DeviceInfo, GatewayPatch, PairCodeResponse, ROW_ORDER_NAME, ROW_ORDER_STATE, RelayPatch, RelaySettings,
@@ -12,7 +13,7 @@ use sd_protocol::{
 };
 
 use super::modals::{Tone, button, is_escape, pill, section_title, tip};
-use crate::state::{ActiveOverlay, AppActionSink, AppCommand, AppState};
+use crate::state::{ActiveOverlay, AppActionSink, AppCommand, AppState, SettingsNotice};
 use crate::theme::DeckPalette;
 
 pub const DEFAULT_TERMINAL_FONT: &str = "CaskaydiaCove NF";
@@ -31,6 +32,13 @@ enum Field {
     RelayKey,
     ClaudeFlags,
     CodexFlags,
+}
+
+const FIELDS: [Field; 7] =
+    [Field::Font, Field::FontSize, Field::Port, Field::RelayUrl, Field::RelayKey, Field::ClaudeFlags, Field::CodexFlags];
+
+pub fn version_label() -> String {
+    format!("v{}", env!("CARGO_PKG_VERSION"))
 }
 
 pub fn font_value(typed: &str) -> String {
@@ -224,8 +232,21 @@ pub fn device_line(d: &DeviceInfo, now: DateTime<Utc>) -> String {
     format!("paired {} · last seen {}", device_ago(&d.paired_at_utc, now), device_ago(&d.last_seen_utc, now))
 }
 
+/// A short 12-hour time, "2:15 PM", as WPF's `:t` writes it in an en-US locale.
+pub fn short_time<Tz: TimeZone>(t: &DateTime<Tz>) -> String
+where
+    Tz::Offset: std::fmt::Display,
+{
+    t.format("%-I:%M %p").to_string()
+}
+
 fn local_clock(iso: &str) -> Option<String> {
-    super::pr_pane::parse_time(iso).map(|t| t.with_timezone(&Local).format("%H:%M").to_string())
+    super::pr_pane::parse_time(iso).map(|t| short_time(&t.with_timezone(&Local)))
+}
+
+/// A code with no expiry is taken as live; the daemon always sends one.
+pub fn pair_code_live(code: &PairCodeResponse, now: DateTime<Utc>) -> bool {
+    code.expires_at_utc.as_deref().and_then(super::pr_pane::parse_time).is_none_or(|until| until > now)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -236,10 +257,14 @@ pub enum RelayTone {
     Down,
 }
 
-/// What `ShowRelayStatus` said about the tunnel, and the colour of its pill.
-pub fn relay_status(enabled: bool, status: Option<&RelayStatus>) -> (RelayTone, String) {
+/// What `ShowRelayStatus` said about the tunnel, and the colour of its pill. The relay runs only beside the phone
+/// listener, so with the gateway off that is what it says.
+pub fn relay_status(enabled: bool, gateway_on: bool, status: Option<&RelayStatus>) -> (RelayTone, String) {
     if !enabled {
         return (RelayTone::Off, "Off.".into());
+    }
+    if !gateway_on {
+        return (RelayTone::Pending, "Turn on the Phone gateway above to start the remote relay.".into());
     }
     let Some(s) = status else { return (RelayTone::Pending, "No status yet.".into()) };
     match (s.state.as_str(), s.connected_since_utc.as_deref().and_then(local_clock), &s.reason) {
@@ -260,13 +285,22 @@ pub fn pair_text(code: &PairCodeResponse) -> String {
     if host.is_empty() { format!("code {}", code.code) } else { format!("{host}   code {}", code.code) }
 }
 
+struct TextBox {
+    field: Field,
+    input: Entity<InputState>,
+    /// The text last put in the box or committed from it; anything else in it is an edit not yet sent.
+    committed: String,
+}
+
 pub struct SettingsView {
     state: Entity<AppState>,
     sink: AppActionSink,
     focus: FocusHandle,
-    inputs: Vec<(Field, Entity<InputState>)>,
+    scroll: ScrollHandle,
+    boxes: Vec<TextBox>,
     shown: bool,
     key_revealed: bool,
+    expiry: Option<(String, Task<()>)>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -282,7 +316,7 @@ impl SettingsView {
             (Field::CodexFlags, "e.g. --dangerously-bypass-approvals-and-sandbox", false),
         ];
         let mut subscriptions = Vec::new();
-        let mut inputs = Vec::new();
+        let mut boxes = Vec::new();
         for (field, placeholder, masked) in specs {
             let input = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder).masked(masked));
             subscriptions.push(cx.subscribe_in(&input, window, move |this, _, ev: &InputEvent, window, cx| {
@@ -290,7 +324,7 @@ impl SettingsView {
                     this.commit(field, window, cx);
                 }
             }));
-            inputs.push((field, input));
+            boxes.push(TextBox { field, input, committed: String::new() });
         }
         subscriptions.push(cx.observe_in(&state, window, |this, state, window, cx| {
             let open = state.read(cx).overlay == ActiveOverlay::Settings;
@@ -299,15 +333,18 @@ impl SettingsView {
                 this.focus.focus(window, cx);
             }
             this.shown = open;
+            this.watch_expiry(cx);
             cx.notify();
         }));
         Self {
             state,
             sink,
             focus: cx.focus_handle(),
-            inputs,
+            scroll: ScrollHandle::new(),
+            boxes,
             shown: false,
             key_revealed: false,
+            expiry: None,
             _subscriptions: subscriptions,
         }
     }
@@ -320,31 +357,87 @@ impl SettingsView {
         &self.sink
     }
 
+    fn text_box(&self, field: Field) -> &TextBox {
+        self.boxes.iter().find(|b| b.field == field).expect("every field has an input")
+    }
+
     fn input(&self, field: Field) -> &Entity<InputState> {
-        &self.inputs.iter().find(|(f, _)| *f == field).expect("every field has an input").1
+        &self.text_box(field).input
+    }
+
+    fn show(&mut self, field: Field, text: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.input(field).update(cx, |i, cx| i.set_value(text.clone(), window, cx));
+        if let Some(b) = self.boxes.iter_mut().find(|b| b.field == field) {
+            b.committed = text;
+        }
     }
 
     fn seed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let settings = self.state.read(cx).settings.clone();
-        for (field, input) in &self.inputs {
-            let text = saved_text(*field, &settings);
-            input.update(cx, |i, cx| i.set_value(text, window, cx));
+        for field in FIELDS {
+            self.show(field, saved_text(field, &settings), window, cx);
         }
         self.key_revealed = false;
         self.input(Field::RelayKey).update(cx, |i, cx| i.set_masked(true, window, cx));
     }
 
-    fn commit(&mut self, field: Field, window: &mut Window, cx: &mut Context<Self>) {
+    /// Sends what was typed in `field` since it was last filled or committed. `Err` when the text is not a value the
+    /// setting can take.
+    fn commit_field(&mut self, field: Field, cx: &mut Context<Self>) -> Result<(), ()> {
         let typed = self.input(field).read(cx).value().to_string();
-        let settings = self.state.read(cx).settings.clone();
-        match field_patch(field, &typed, &settings) {
-            Ok(Some(patch)) => (self.sink)(AppCommand::PatchSettings(Box::new(patch))),
-            Ok(None) => {}
-            Err(()) => {
-                let text = saved_text(field, &settings);
-                self.input(field).update(cx, |i, cx| i.set_value(text, window, cx));
-            }
+        if typed == self.text_box(field).committed {
+            return Ok(());
         }
+        let patch = field_patch(field, &typed, &self.state.read(cx).settings)?;
+        if let Some(b) = self.boxes.iter_mut().find(|b| b.field == field) {
+            b.committed = typed;
+        }
+        if let Some(patch) = patch {
+            self.patch(patch);
+        }
+        Ok(())
+    }
+
+    fn commit(&mut self, field: Field, window: &mut Window, cx: &mut Context<Self>) {
+        if self.commit_field(field, cx).is_err() {
+            let text = saved_text(field, &self.state.read(cx).settings);
+            self.show(field, text, window, cx);
+        }
+    }
+
+    /// Every box's unsent edit, so closing by Esc, the backdrop or Close keeps what was typed. A box whose text cannot
+    /// be saved is left out; it is filled from the settings again on the next open.
+    fn commit_all(&mut self, cx: &mut Context<Self>) {
+        for field in FIELDS {
+            let _ = self.commit_field(field, cx);
+        }
+    }
+
+    fn close(&mut self, cx: &mut Context<Self>) {
+        self.commit_all(cx);
+        (self.sink)(AppCommand::CloseOverlay);
+    }
+
+    /// A timer for the shown code's expiry, so a QR code never stays on screen once it can no longer pair anything.
+    fn watch_expiry(&mut self, cx: &mut Context<Self>) {
+        let Some(code) = self.state.read(cx).pair_code.clone() else {
+            self.expiry = None;
+            return;
+        };
+        if self.expiry.as_ref().is_some_and(|(watched, _)| *watched == code.code) {
+            return;
+        }
+        let Some(until) = code.expires_at_utc.as_deref().and_then(super::pr_pane::parse_time) else {
+            self.expiry = None;
+            return;
+        };
+        let wait = cx.background_executor().timer((until - Utc::now()).to_std().unwrap_or_default());
+        let (sink, expired) = (self.sink.clone(), code.code.clone());
+        let task = cx.spawn(async move |_, _| {
+            wait.await;
+            sink(AppCommand::ExpirePairCode(expired));
+        });
+        self.expiry = Some((code.code, task));
     }
 
     fn patch(&self, patch: SettingsPatch) {
@@ -354,7 +447,7 @@ impl SettingsView {
     fn step_font_size(&mut self, delta: f64, window: &mut Window, cx: &mut Context<Self>) {
         let current = self.state.read(cx).settings.terminal_font_size;
         let next = (current + delta).round().clamp(FONT_SIZE_MIN, FONT_SIZE_MAX);
-        self.input(Field::FontSize).update(cx, |i, cx| i.set_value(format!("{next}"), window, cx));
+        self.show(Field::FontSize, format!("{next}"), window, cx);
         if next != current {
             self.patch(SettingsPatch { terminal_font_size: Some(next), ..SettingsPatch::default() });
         }
@@ -362,7 +455,7 @@ impl SettingsView {
 
     fn generate_key(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(key) = generate_relay_key() else { return };
-        self.input(Field::RelayKey).update(cx, |i, cx| i.set_value(key.clone(), window, cx));
+        self.show(Field::RelayKey, key.clone(), window, cx);
         self.patch(relay(RelayPatch { key: Some(key), ..RelayPatch::default() }));
     }
 
@@ -583,15 +676,12 @@ impl SettingsView {
                             )),
                     ),
             );
-        if let Some(message) = state.status_message.as_ref().filter(|m| m.starts_with("Firewall")) {
-            section = section.child(div().pt_1().text_xs().text_color(p.fg3).child(message.clone()));
-        }
 
         let mut pair = div().flex().flex_col().gap_1().min_w_0().child(
             div().child(button("sd-set-pair", "Show pairing code", Tone::Plain, true, self.send(AppCommand::IssuePairCode))),
         );
         let mut qr = None;
-        match &state.pair_code {
+        match state.pair_code.as_ref().filter(|code| pair_code_live(code, now)) {
             Some(code) => {
                 pair = pair.child(div().text_sm().font_family(crate::theme::mono_font()).child(pair_text(code)));
                 let until = code.expires_at_utc.as_deref().and_then(local_clock);
@@ -636,7 +726,7 @@ impl SettingsView {
 
     fn remote(&self, state: &Shown, p: &DeckPalette, cx: &mut Context<Self>) -> Div {
         let r = &state.settings.gateway.relay;
-        let (tone, text) = relay_status(r.enabled, state.relay.as_ref());
+        let (tone, text) = relay_status(r.enabled, state.settings.gateway.enabled, state.relay.as_ref());
         let (fg, bg) = match tone {
             RelayTone::Off => (p.fg3, p.badge_bg),
             RelayTone::Good => (p.green, p.badge_bg),
@@ -699,7 +789,7 @@ impl SettingsView {
 
 struct Shown {
     settings: Settings,
-    status_message: Option<String>,
+    notice: Option<SettingsNotice>,
     pair_code: Option<PairCodeResponse>,
     devices: Vec<DeviceInfo>,
     relay: Option<RelayStatus>,
@@ -709,7 +799,7 @@ impl Shown {
     fn of(state: &AppState) -> Self {
         Self {
             settings: state.settings.clone(),
-            status_message: state.status_message.clone(),
+            notice: state.settings_notice.clone(),
             pair_code: state.pair_code.clone(),
             devices: state.devices.clone(),
             relay: state.relay.clone(),
@@ -721,14 +811,23 @@ impl Render for SettingsView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = DeckPalette::get(cx);
         let shown = Shown::of(self.state.read(cx));
-        let close = self.sink.clone();
-        let backdrop = self.sink.clone();
         let appearance = self.appearance(&shown.settings, &p);
         let terminal = self.terminal(&shown.settings, &p, cx);
         let typed_port = port_value(&self.input(Field::Port).read(cx).value());
         let phone = self.phone(&shown, typed_port, &p);
         let remote = self.remote(&shown, &p, cx);
         let flags = self.flags(&p);
+        let notice = shown.notice.map(|n| {
+            div()
+                .debug_selector(|| "sd-settings-notice".into())
+                .px_4()
+                .py_2()
+                .border_b_1()
+                .border_color(p.border)
+                .text_xs()
+                .text_color(if n.error { p.red } else { p.fg2 })
+                .child(n.text)
+        });
         div()
             .id("sd-settings-root")
             .size_full()
@@ -736,19 +835,21 @@ impl Render for SettingsView {
             .items_center()
             .justify_center()
             .track_focus(&self.focus)
-            .capture_key_down(move |ev: &KeyDownEvent, _, cx| {
+            .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
                 if is_escape(ev) {
-                    close(AppCommand::CloseOverlay);
+                    this.close(cx);
                     cx.stop_propagation();
                 }
-            })
-            .on_mouse_down(MouseButton::Left, move |_, _, _| backdrop(AppCommand::CloseOverlay))
+            }))
+            .on_mouse_down(MouseButton::Left, cx.listener(|this, _: &MouseDownEvent, _, cx| this.close(cx)))
             .child(
                 super::overlay_card(&p)
+                    .debug_selector(|| "sd-settings-card".into())
                     .w(px(520.))
                     .max_h(gpui_kit::relative(0.9))
                     .gap_0()
                     .p_0()
+                    .bg(p.sidebar_bg)
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .child(
                         div()
@@ -759,24 +860,47 @@ impl Render for SettingsView {
                             .border_b_1()
                             .border_color(p.border)
                             .child(div().flex_1().text_base().font_weight(FontWeight::SEMIBOLD).child("Settings"))
-                            .child({
-                                let sink = self.sink.clone();
-                                super::overlay_close("sd-settings-close", &p, move || sink(AppCommand::CloseOverlay))
-                            }),
+                            .child(
+                                div().debug_selector(|| "sd-settings-close".into()).child({
+                                    let this = cx.entity().downgrade();
+                                    super::overlay_close("sd-settings-close", &p, move |cx| {
+                                        let _ = this.update(cx, |this, cx| this.close(cx));
+                                    })
+                                }),
+                            ),
                     )
+                    .children(notice)
                     .child(
                         div()
-                            .id("sd-settings-scroll")
+                            .relative()
                             .flex_1()
                             .min_h_0()
-                            .overflow_y_scroll()
-                            .px_4()
-                            .pb_4()
-                            .child(appearance)
-                            .child(terminal)
-                            .child(phone)
-                            .child(remote)
-                            .child(flags),
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .id("sd-settings-scroll")
+                                    .flex_1()
+                                    .min_h_0()
+                                    .overflow_y_scroll()
+                                    .track_scroll(&self.scroll)
+                                    .px_4()
+                                    .pb_4()
+                                    .child(appearance)
+                                    .child(terminal)
+                                    .child(phone)
+                                    .child(remote)
+                                    .child(flags)
+                                    .child(
+                                        div()
+                                            .debug_selector(|| "sd-settings-version".into())
+                                            .pt(px(22.))
+                                            .text_xs()
+                                            .text_color(p.fg3)
+                                            .child(version_label()),
+                                    ),
+                            )
+                            .child(Scrollbar::vertical(&self.scroll)),
                     ),
             )
     }
@@ -877,21 +1001,264 @@ mod tests {
         let d = DeviceInfo { paired_at_utc: "2026-12-01T10:00:00Z".into(), last_seen_utc: "2026-12-18T09:59:30Z".into(), ..DeviceInfo::default() };
         assert_eq!(device_line(&d, now), "paired 17 d ago · last seen just now");
 
-        assert_eq!(relay_status(false, None), (RelayTone::Off, "Off.".into()));
-        assert_eq!(relay_status(true, None).0, RelayTone::Pending);
+        assert_eq!(relay_status(false, true, None), (RelayTone::Off, "Off.".into()));
+        assert_eq!(relay_status(true, true, None), (RelayTone::Pending, "No status yet.".into()));
         let s = |state: &str, reason: Option<&str>, since: Option<&str>| RelayStatus {
             state: state.into(),
             reason: reason.map(str::to_string),
             connected_since_utc: since.map(str::to_string),
             last_probe_utc: None,
         };
-        assert_eq!(relay_status(true, Some(&s("connected", None, None))), (RelayTone::Good, "Connected.".into()));
-        let (tone, text) = relay_status(true, Some(&s("connected", None, Some("2026-12-18T08:00:00Z"))));
+        assert_eq!(relay_status(true, true, Some(&s("connected", None, None))), (RelayTone::Good, "Connected.".into()));
+        let (tone, text) = relay_status(true, true, Some(&s("connected", None, Some("2026-12-18T08:00:00Z"))));
         assert_eq!(tone, RelayTone::Good);
-        assert!(text.starts_with("Connected since "), "{text}");
-        assert_eq!(relay_status(true, Some(&s("connecting", None, None))), (RelayTone::Pending, "Connecting…".into()));
-        assert_eq!(relay_status(true, Some(&s("retrying", Some("ssh exited 255"), None))), (RelayTone::Down, "Down: ssh exited 255".into()));
-        assert_eq!(relay_status(true, Some(&s("retrying", None, None))), (RelayTone::Down, "Down.".into()));
+        let since = super::super::pr_pane::parse_time("2026-12-18T08:00:00Z").unwrap().with_timezone(&Local);
+        assert_eq!(text, format!("Connected since {}.", short_time(&since)));
+        assert_eq!(relay_status(true, true, Some(&s("connecting", None, None))), (RelayTone::Pending, "Connecting…".into()));
+        assert_eq!(relay_status(true, true, Some(&s("retrying", Some("ssh exited 255"), None))), (RelayTone::Down, "Down: ssh exited 255".into()));
+        assert_eq!(relay_status(true, true, Some(&s("retrying", None, None))), (RelayTone::Down, "Down.".into()));
+    }
+
+    #[test]
+    fn with_the_gateway_off_the_relay_says_to_turn_it_on_whatever_it_last_said() {
+        let hint = (RelayTone::Pending, "Turn on the Phone gateway above to start the remote relay.".to_string());
+        assert_eq!(relay_status(true, false, None), hint);
+        let stale = RelayStatus { state: "connected".into(), ..RelayStatus::default() };
+        assert_eq!(relay_status(true, false, Some(&stale)), hint, "a status from before the gateway stopped is not current");
+        assert_eq!(relay_status(false, false, None), (RelayTone::Off, "Off.".into()), "a relay that is off is just off");
+    }
+
+    #[test]
+    fn times_are_twelve_hour_as_wpf_wrote_them() {
+        let at = |h: u32, m: u32| Utc.with_ymd_and_hms(2026, 12, 18, h, m, 0).unwrap();
+        assert_eq!(short_time(&at(14, 15)), "2:15 PM");
+        assert_eq!(short_time(&at(9, 5)), "9:05 AM");
+        assert_eq!(short_time(&at(0, 0)), "12:00 AM");
+        assert_eq!(short_time(&at(12, 30)), "12:30 PM");
+        let offset = chrono::FixedOffset::west_opt(8 * 3600).unwrap();
+        assert_eq!(short_time(&at(22, 45).with_timezone(&offset)), "2:45 PM", "in the zone it is given");
+    }
+
+    #[test]
+    fn a_pairing_code_is_live_only_until_it_expires() {
+        let now = super::super::pr_pane::parse_time("2026-12-18T10:00:00Z").unwrap();
+        let until = |at: Option<&str>| PairCodeResponse { code: "ABCD2345".into(), expires_at_utc: at.map(str::to_string), ..PairCodeResponse::default() };
+        assert!(pair_code_live(&until(Some("2026-12-18T10:04:59Z")), now));
+        assert!(pair_code_live(&until(Some("2026-12-18T10:04:59.1234567Z")), now));
+        assert!(!pair_code_live(&until(Some("2026-12-18T10:00:00Z")), now), "a code is dead at its expiry");
+        assert!(!pair_code_live(&until(Some("2026-12-18T09:55:00Z")), now));
+        assert!(pair_code_live(&until(None), now));
+    }
+
+    mod window {
+        use super::*;
+        use crate::state::SettingsAction;
+        use gpui_kit::{Modifiers, Pixels};
+        use gpui_test::{TestAppContext, VisualTestContext};
+        use std::sync::{Arc, Mutex};
+        use std::time::Duration;
+
+        type Sent = Arc<Mutex<Vec<AppCommand>>>;
+
+        struct Frame {
+            settings: Entity<SettingsView>,
+            height: f32,
+        }
+
+        impl Render for Frame {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().w(px(900.)).h(px(self.height)).child(self.settings.clone())
+            }
+        }
+
+        fn frame(cx: &mut VisualTestContext) {
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+        }
+
+        fn saved() -> Settings {
+            let mut s = Settings::default();
+            s.gateway.enabled = true;
+            s.gateway.port = 7420;
+            s.terminal_font_size = 12.0;
+            s.resume_flags = "--a".into();
+            s
+        }
+
+        fn open_settings(app: &mut TestAppContext, height: f32) -> (Entity<AppState>, Entity<SettingsView>, Sent, &mut VisualTestContext) {
+            app.update(gpui_kit::init);
+            let sent: Sent = Arc::default();
+            let into = sent.clone();
+            let sink: AppActionSink = Arc::new(move |cmd| into.lock().unwrap().push(cmd));
+            let (root, cx) = app.add_window_view(move |window, cx| {
+                let state = cx.new(|_| AppState::new(saved()));
+                let settings = cx.new(|cx| SettingsView::new(state, sink, window, cx));
+                Frame { settings, height }
+            });
+            let view = root.read_with(cx, |f, _| f.settings.clone());
+            let state = view.read_with(cx, |v, _| v.state().clone());
+            state.update(cx, |s, cx| {
+                s.handle(AppCommand::OpenSettings);
+                cx.notify();
+            });
+            frame(cx);
+            sent.lock().unwrap().clear();
+            (state, view, sent, cx)
+        }
+
+        fn type_into(view: &Entity<SettingsView>, field: Field, text: &str, cx: &mut VisualTestContext) {
+            let input = view.read_with(cx, |v, _| v.input(field).clone());
+            cx.update(|window, cx| {
+                input.update(cx, |i, cx| {
+                    i.set_value(text.to_string(), window, cx);
+                    i.focus(window, cx);
+                })
+            });
+            frame(cx);
+        }
+
+        fn patches(sent: &Sent) -> Vec<SettingsPatch> {
+            sent.lock().unwrap().iter().filter_map(|c| if let AppCommand::PatchSettings(p) = c { Some((**p).clone()) } else { None }).collect()
+        }
+
+        fn port_patch(port: u16) -> AppCommand {
+            AppCommand::PatchSettings(Box::new(gateway(GatewayPatch { port: Some(port), ..GatewayPatch::default() })))
+        }
+
+        #[test]
+        fn esc_sends_the_edit_in_the_focused_box_before_closing_and_leaves_untouched_boxes_alone() {
+            let mut app = TestAppContext::single();
+            let (state, view, sent, cx) = open_settings(&mut app, 800.);
+            state.update(cx, |s, cx| {
+                s.settings.terminal_font_size = 15.0;
+                cx.notify();
+            });
+            type_into(&view, Field::Port, "7500", cx);
+            assert!(sent.lock().unwrap().is_empty(), "control: typing alone sends nothing");
+
+            cx.simulate_keystrokes("escape");
+            frame(cx);
+            assert_eq!(
+                *sent.lock().unwrap(),
+                vec![port_patch(7500), AppCommand::CloseOverlay],
+                "the port is saved, first; the font box, stale since the size moved under it, is not sent back"
+            );
+        }
+
+        #[test]
+        fn a_backdrop_click_keeps_what_was_typed_and_a_click_on_the_card_closes_nothing() {
+            let mut app = TestAppContext::single();
+            let (_state, view, sent, cx) = open_settings(&mut app, 800.);
+            let card = cx.debug_bounds("sd-settings-card").expect("the card is drawn");
+            let inside = point(card.left() + px(12.), card.top() + px(12.));
+            cx.simulate_mouse_down(inside, MouseButton::Left, Modifiers::default());
+            cx.simulate_mouse_up(inside, MouseButton::Left, Modifiers::default());
+            frame(cx);
+            assert!(sent.lock().unwrap().is_empty(), "a press on the card is not a press on the backdrop");
+
+            type_into(&view, Field::ClaudeFlags, " --b ", cx);
+            let outside = point(px(5.), px(5.));
+            assert!(!card.contains(&outside));
+            cx.simulate_mouse_down(outside, MouseButton::Left, Modifiers::default());
+            cx.simulate_mouse_up(outside, MouseButton::Left, Modifiers::default());
+            frame(cx);
+            let sent_now = sent.lock().unwrap().clone();
+            assert_eq!(sent_now.last(), Some(&AppCommand::CloseOverlay));
+            assert_eq!(patches(&sent), vec![SettingsPatch { resume_flags: Some("--b".into()), ..SettingsPatch::default() }], "sent once, even if the box also loses the keyboard");
+            assert!(matches!(sent_now.first(), Some(AppCommand::PatchSettings(_))), "the edit goes before the close");
+        }
+
+        #[test]
+        fn the_close_button_keeps_what_was_typed_and_sends_it_once() {
+            let mut app = TestAppContext::single();
+            let (_state, view, sent, cx) = open_settings(&mut app, 800.);
+            type_into(&view, Field::Font, "Cascadia Mono", cx);
+            let close = cx.debug_bounds("sd-settings-close").expect("the close button is drawn").center();
+            cx.simulate_mouse_down(close, MouseButton::Left, Modifiers::default());
+            cx.simulate_mouse_up(close, MouseButton::Left, Modifiers::default());
+            frame(cx);
+            assert_eq!(
+                *sent.lock().unwrap(),
+                vec![
+                    AppCommand::PatchSettings(Box::new(SettingsPatch { terminal_font: Some("Cascadia Mono".into()), ..SettingsPatch::default() })),
+                    AppCommand::CloseOverlay,
+                ]
+            );
+        }
+
+        #[test]
+        fn a_box_committed_by_enter_is_not_sent_again_on_close_and_bad_text_is_put_back() {
+            let mut app = TestAppContext::single();
+            let (_state, view, sent, cx) = open_settings(&mut app, 800.);
+            type_into(&view, Field::Port, "7600", cx);
+            cx.simulate_keystrokes("enter");
+            frame(cx);
+            assert_eq!(*sent.lock().unwrap(), vec![port_patch(7600)]);
+
+            type_into(&view, Field::FontSize, "huge", cx);
+            cx.simulate_keystrokes("enter");
+            frame(cx);
+            let shown = view.read_with(cx, |v, cx| v.input(Field::FontSize).read(cx).value().to_string());
+            assert_eq!(shown, "12", "text that is no font size shows the saved one again");
+
+            cx.simulate_keystrokes("escape");
+            frame(cx);
+            assert_eq!(*sent.lock().unwrap(), vec![port_patch(7600), AppCommand::CloseOverlay]);
+        }
+
+        #[test]
+        fn the_body_scrolls_to_the_version_under_the_last_section_and_a_notice_shows_above_it() {
+            let mut app = TestAppContext::single();
+            let (state, view, _sent, cx) = open_settings(&mut app, 400.);
+            let card = cx.debug_bounds("sd-settings-card").expect("the card is drawn");
+            assert!(card.size.height <= px(400. * 0.9 + 1.), "the card fits the window: {card:?}");
+            let scroll = view.read_with(cx, |v, _| v.scroll.clone());
+            let max: Pixels = scroll.max_offset().y;
+            assert!(max > px(100.), "the body is taller than the card, so it scrolls: {max:?}");
+            scroll.set_offset(point(px(0.), -max));
+            frame(cx);
+            let version = cx.debug_bounds("sd-settings-version").expect("the version is drawn");
+            assert!(version.bottom() <= card.bottom() && version.top() >= card.top(), "scrolled to the end it is in the card: {version:?} {card:?}");
+            assert!(cx.debug_bounds("sd-settings-notice").is_none(), "control: nothing to say yet");
+
+            state.update(cx, |s, cx| {
+                s.settings_failed(SettingsAction::Save, "Save settings: refused");
+                cx.notify();
+            });
+            frame(cx);
+            let notice = cx.debug_bounds("sd-settings-notice").expect("the failure is said inside the card");
+            assert!(card.contains(&notice.center()));
+        }
+
+        #[test]
+        fn a_shown_pairing_code_is_dropped_when_it_runs_out() {
+            let mut app = TestAppContext::single();
+            let (state, _view, sent, cx) = open_settings(&mut app, 800.);
+            let until = (Utc::now() + chrono::Duration::minutes(5)).to_rfc3339();
+            state.update(cx, |s, cx| {
+                s.apply_inbound(crate::state::DaemonInbound::PairCode(PairCodeResponse {
+                    code: "ABCD2345".into(),
+                    expires_at_utc: Some(until),
+                    ..PairCodeResponse::default()
+                }));
+                cx.notify();
+            });
+            frame(cx);
+            cx.executor().advance_clock(Duration::from_secs(4 * 60));
+            frame(cx);
+            assert!(sent.lock().unwrap().is_empty(), "still good a minute before it runs out");
+            cx.executor().advance_clock(Duration::from_secs(2 * 60));
+            frame(cx);
+            assert_eq!(*sent.lock().unwrap(), vec![AppCommand::ExpirePairCode("ABCD2345".into())]);
+        }
+    }
+
+    #[test]
+    fn the_footer_names_this_build() {
+        assert_eq!(version_label(), format!("v{}", env!("CARGO_PKG_VERSION")));
+        assert!(version_label().starts_with('v') && version_label().matches('.').count() == 2);
     }
 
     #[test]
