@@ -46,6 +46,7 @@ pub fn flush_drafts() {
     drafts::flush();
 }
 
+use blocks::MarkdownEntry;
 use composer::Composer;
 use interactive::AskState;
 use transcript::FindState;
@@ -163,13 +164,16 @@ pub struct ChatView {
     /// The last item and its revision as last synced: new words in it count as news below, like a new item.
     tail_mark: Option<(ItemKey, u64)>,
     head_sig: String,
+    head_shown: bool,
     tail_sig: String,
+    tail_shown: bool,
     follow_bottom: bool,
     has_unread_below: bool,
     far_from_bottom: bool,
 
     expanded: HashSet<String>,
     collapsed: HashSet<String>,
+    markdown: HashMap<ItemKey, Vec<MarkdownEntry>>,
     rewind: Option<RewindArm>,
     previews: HashMap<String, Arc<Image>>,
     next_preview: u64,
@@ -208,6 +212,10 @@ impl ChatView {
                 let _ = weak.update(cx, |this, cx| this.scrolled(cx));
             });
         });
+        let ready_weak = cx.entity().downgrade();
+        list.set_item_measurement_readiness(move |list_ix, cx| {
+            ready_weak.read_with(cx, |this, cx| this.is_list_row_ready(list_ix, cx)).unwrap_or(true)
+        });
 
         let (composer, composer_subs) = Composer::new(&host_id, window, cx);
         let (find, find_subs) = FindState::new(window, cx);
@@ -244,12 +252,15 @@ impl ChatView {
             row_keys: Vec::new(),
             tail_mark: None,
             head_sig: String::new(),
+            head_shown: false,
             tail_sig: String::new(),
+            tail_shown: false,
             follow_bottom: true,
             has_unread_below: false,
             far_from_bottom: false,
             expanded: HashSet::new(),
             collapsed: HashSet::new(),
+            markdown: HashMap::new(),
             rewind: None,
             previews: HashMap::new(),
             next_preview: 1,
@@ -493,6 +504,7 @@ impl ChatView {
     fn started_over(&mut self) {
         self.expanded.clear();
         self.collapsed.clear();
+        self.markdown.clear();
         self.rewind = None;
         self.rewind_timer = None;
         self.asks = AskState::default();
@@ -571,6 +583,10 @@ impl ChatView {
         if let Some(splice) = transcript::key_splice(&self.row_keys, &keys) {
             let at = transcript::item_list_ix(splice.old.start)..transcript::item_list_ix(splice.old.end);
             self.list.splice(at, splice.count);
+            if splice.old.start < splice.old.end && !self.markdown.is_empty() {
+                let live: HashSet<ItemKey> = keys.iter().copied().collect();
+                self.markdown.retain(|key, _| live.contains(key));
+            }
             let after = splice.old.start + splice.count;
             if after < keys.len() {
                 self.remeasure_row(after);
@@ -601,18 +617,26 @@ impl ChatView {
     /// when what they say changes, and the rows beside them whose room depends on them.
     fn sync_edges(&mut self) {
         let head = self.head_signature();
+        let head_shown = self.head_shows();
         if head != self.head_sig {
             self.head_sig = head;
             self.list.remeasure_items(0..transcript::HEAD_ROWS);
-            self.remeasure_row(0);
+            if head_shown != self.head_shown {
+                self.head_shown = head_shown;
+                self.remeasure_row(0);
+            }
         }
         let tail = self.tail_signature();
+        let tail_shown = !tail.is_empty();
         if tail != self.tail_sig {
             self.tail_sig = tail;
             let end = transcript::item_list_ix(self.row_keys.len());
             self.list.remeasure_items(end..end + 1);
-            if let Some(last) = self.row_keys.len().checked_sub(1) {
-                self.remeasure_row(last);
+            if tail_shown != self.tail_shown {
+                self.tail_shown = tail_shown;
+                if let Some(last) = self.row_keys.len().checked_sub(1) {
+                    self.remeasure_row(last);
+                }
             }
         }
     }
@@ -721,6 +745,22 @@ impl ChatView {
             let ix = transcript::item_list_ix(row);
             self.list.remeasure_items(ix..ix + 1);
         }
+    }
+
+    pub(super) fn remeasure_item_key(&self, key: ItemKey) {
+        if let Some(ix) = self.row_keys.iter().position(|&k| k == key) {
+            self.remeasure_row(ix);
+        }
+    }
+
+    fn is_list_row_ready(&self, list_ix: usize, cx: &App) -> bool {
+        let transcript::ListRow::Item(ix) = transcript::list_row(list_ix, self.row_keys.len()) else {
+            return true;
+        };
+        let Some(&key) = self.row_keys.get(ix) else {
+            return true;
+        };
+        self.markdown.get(&key).is_none_or(|entries| entries.iter().all(|entry| entry.is_ready(cx)))
     }
 
     fn add_preview(&mut self, png: Vec<u8>) -> String {
@@ -2127,5 +2167,264 @@ mod tests {
 
         cx.update(|window, cx| chat.update(cx, |chat, cx| chat.focus_composer(window, cx)));
         assert!(typing(cx), "the message box does");
+    }
+
+    fn long_markdown_body(sections: usize) -> String {
+        let mut out = String::new();
+        for i in 0..sections {
+            out.push_str(&format!(
+                "## Section {i}\n\nParagraph {i} compares trend breakouts, position sizing, volatility scaling, and exit rules across multiple market regimes so each block exceeds the 4 KB synchronous parser cutoff.\n\n| Metric | Value | Notes |\n| --- | --- | --- |\n| Sharpe {i} | 1.42 | Net of slippage and fees |\n| Drawdown {i} | 18.4% | Peak to trough |\n\n"
+            ));
+        }
+        assert!(out.len() > 4 * 1024, "control: must exceed GPUI's 4 KB sync-parse threshold");
+        out
+    }
+
+    fn ingest_assistant_text(chat: &mut ChatView, uuid: &str, text: &str) {
+        chat.model.ingest_durable_line(&serde_json::json!({
+            "type": "assistant",
+            "uuid": uuid,
+            "message": { "role": "assistant", "content": [{ "type": "text", "text": text }] },
+            "parent_tool_use_id": null
+        }));
+    }
+
+    fn ingest_user_text(chat: &mut ChatView, uuid: &str, text: &str) {
+        chat.model.ingest_durable_line(&serde_json::json!({
+            "type": "user",
+            "isReplay": true,
+            "uuid": uuid,
+            "message": { "role": "user", "content": text }
+        }));
+    }
+
+    fn settle_chat_window(cx: &mut gpui_test::VisualTestContext) {
+        cx.run_until_parked();
+        let _ = cx.refresh();
+        cx.run_until_parked();
+        let _ = cx.refresh();
+    }
+
+    #[test]
+    fn scrolling_up_past_a_long_message_after_returning_to_the_bottom_never_snaps_back_to_bottom() {
+        let mut app = TestAppContext::single();
+        app.update(gpui_kit::init);
+        let (chat, cx) = app.add_window_view(|window, cx| {
+            let state = cx.new(|_| AppState::default());
+            let sink: AppActionSink = Arc::new(|_| {});
+            ChatView::new(state, sink, window, cx)
+        });
+        cx.simulate_window_resize(cx.window_handle(), size(px(1200.), px(900.)));
+
+        let long_earlier = long_markdown_body(28);
+        let long_latest = long_markdown_body(16);
+        chat.update(cx, |chat, cx| {
+            ingest_assistant_text(chat, "a-long-1", &long_earlier);
+            ingest_user_text(chat, "u-last", "How should we evaluate these concrete paths?");
+            ingest_assistant_text(chat, "a-long-2", &long_latest);
+            chat.after_model_change(cx);
+        });
+        settle_chat_window(cx);
+
+        // Measure the earlier >4 KB assistant message (list_ix 1) first, then jump to the bottom where
+        // the trailing >4 KB assistant message (list_ix 3) fills the viewport so list_ix 1 scrolls off-screen.
+        let earlier_list_ix = transcript::item_list_ix(0);
+        let user_list_ix = transcript::item_list_ix(1);
+        chat.update(cx, |c, cx| {
+            c.list.pause_following_tail();
+            c.list.scroll_to(gpui_kit::ListOffset { item_ix: earlier_list_ix, offset_in_item: px(0.) });
+            cx.notify();
+        });
+        settle_chat_window(cx);
+        cx.update(|window, cx| chat.update(cx, |c, cx| c.jump_to_latest(window, cx)));
+        settle_chat_window(cx);
+
+        let initial_max = chat.read_with(cx, |c, _| f32::from(c.list.max_offset_for_scrollbar().y));
+        assert!(initial_max > 4000.0, "control: both long messages should contribute to total scroll height (got {initial_max})");
+        assert!(chat.read_with(cx, |c, _| c.list.is_following_tail()), "control: starts at bottom");
+
+        let mut entered_earlier_at: Option<f32> = None;
+        let mut prev_cur = chat.read_with(cx, |c, _| -f32::from(c.list.scroll_px_offset_for_scrollbar().y));
+        for step in 1..=80 {
+            cx.simulate_event(ScrollEvent {
+                position: point(px(600.), px(450.)),
+                delta: ScrollDelta::Lines(point(0., 3.)),
+                ..Default::default()
+            });
+            let _ = cx.refresh();
+            let (top_pre, follow_pre, max_pre) = chat.read_with(cx, |c, _| {
+                (c.list.logical_scroll_top(), c.list.is_following_tail(), f32::from(c.list.max_offset_for_scrollbar().y))
+            });
+            cx.run_until_parked();
+            let _ = cx.refresh();
+            let (top, follow, max_y, cur_y) = chat.read_with(cx, |c, _| {
+                (
+                    c.list.logical_scroll_top(),
+                    c.list.is_following_tail(),
+                    f32::from(c.list.max_offset_for_scrollbar().y),
+                    -f32::from(c.list.scroll_px_offset_for_scrollbar().y),
+                )
+            });
+
+            assert!(!follow_pre && !follow, "step {step}: scrolling up snapped back to bottom (pre={top_pre:?}, post={top:?})");
+            assert!(
+                (max_pre - initial_max).abs() < 2.0 && (max_y - initial_max).abs() < 2.0,
+                "step {step}: off-screen >4 KB message collapsed height (initial={initial_max}, pre={max_pre}, post={max_y})"
+            );
+            assert!(cur_y < prev_cur, "step {step}: scroll offset must move monotonically upward (prev={prev_cur}, cur={cur_y})");
+            prev_cur = cur_y;
+
+            if top.item_ix == earlier_list_ix && entered_earlier_at.is_none() {
+                entered_earlier_at = Some(f32::from(top.offset_in_item));
+            }
+            if top.item_ix == earlier_list_ix && f32::from(top.offset_in_item) < 500.0 {
+                break;
+            }
+        }
+        let entry_offset = entered_earlier_at.expect("scrolling up past the last user message must enter the earlier assistant message");
+        assert!(
+            entry_offset > 1500.0,
+            "entering a tall message from below must land near its bottom, not skip to its top (offset={entry_offset})"
+        );
+        assert!(chat.read_with(cx, |c, _| c.list.logical_scroll_top().item_ix < user_list_ix));
+
+        // Scrolling back down through the trailing >4 KB message must also keep its height stable.
+        for step in 1..=20 {
+            cx.simulate_event(ScrollEvent {
+                position: point(px(600.), px(450.)),
+                delta: ScrollDelta::Lines(point(0., -3.)),
+                ..Default::default()
+            });
+            settle_chat_window(cx);
+            let max_y = chat.read_with(cx, |c, _| f32::from(c.list.max_offset_for_scrollbar().y));
+            assert!((max_y - initial_max).abs() < 2.0, "down step {step}: height collapsed (initial={initial_max}, got={max_y})");
+        }
+    }
+
+    #[test]
+    fn scrolling_up_into_an_unvisited_long_message_measures_it_in_overdraw_without_jumping() {
+        let mut app = TestAppContext::single();
+        app.update(gpui_kit::init);
+        let (chat, cx) = app.add_window_view(|window, cx| {
+            let state = cx.new(|_| AppState::default());
+            let sink: AppActionSink = Arc::new(|_| {});
+            ChatView::new(state, sink, window, cx)
+        });
+        cx.simulate_window_resize(cx.window_handle(), size(px(1200.), px(900.)));
+
+        let long_earlier = long_markdown_body(24);
+        let long_latest = long_markdown_body(16);
+        chat.update(cx, |chat, cx| {
+            ingest_assistant_text(chat, "a-unvisited", &long_earlier);
+            for i in 0..20 {
+                ingest_user_text(chat, &format!("u-sep-{i}"), &format!("Short separator message {i}"));
+            }
+            ingest_assistant_text(chat, "a-tail", &long_latest);
+            chat.after_model_change(cx);
+        });
+        settle_chat_window(cx);
+
+        let earlier_key = chat.read_with(cx, |c, _| c.model.items()[0].key);
+        let earlier_list_ix = transcript::item_list_ix(0);
+        assert!(
+            !chat.read_with(cx, |c, _| c.markdown.contains_key(&earlier_key)),
+            "control: earlier >4 KB message starts off-screen and unparsed"
+        );
+
+        let mut entered_at: Option<f32> = None;
+        for step in 1..=140 {
+            cx.simulate_event(ScrollEvent {
+                position: point(px(600.), px(450.)),
+                delta: ScrollDelta::Lines(point(0., 3.)),
+                ..Default::default()
+            });
+            settle_chat_window(cx);
+            let (top, follow) = chat.read_with(cx, |c, _| (c.list.logical_scroll_top(), c.list.is_following_tail()));
+            assert!(!follow, "step {step}: scrolling up snapped to bottom");
+            if top.item_ix == earlier_list_ix {
+                entered_at = Some(f32::from(top.offset_in_item));
+                break;
+            }
+        }
+        let entry_offset = entered_at.expect("must reach the earlier long message");
+        assert!(
+            entry_offset > 1500.0,
+            "overdraw readiness must measure the unvisited >4 KB message before entry so scrolling lands near its bottom (offset={entry_offset})"
+        );
+    }
+
+    #[test]
+    fn fast_scroll_into_unready_long_message_preserves_anchor_without_snapping_to_bottom() {
+        let mut app = TestAppContext::single();
+        app.update(gpui_kit::init);
+        let (chat, cx) = app.add_window_view(|window, cx| {
+            let state = cx.new(|_| AppState::default());
+            let sink: AppActionSink = Arc::new(|_| {});
+            ChatView::new(state, sink, window, cx)
+        });
+        cx.simulate_window_resize(cx.window_handle(), size(px(1200.), px(900.)));
+
+        let long_earlier = long_markdown_body(24);
+        let long_latest = long_markdown_body(16);
+        chat.update(cx, |chat, cx| {
+            ingest_assistant_text(chat, "a-fast-1", &long_earlier);
+            for i in 0..20 {
+                ingest_user_text(chat, &format!("u-fast-{i}"), &format!("Separator {i}"));
+            }
+            ingest_assistant_text(chat, "a-fast-2", &long_latest);
+            chat.after_model_change(cx);
+        });
+        settle_chat_window(cx);
+
+        let earlier_key = chat.read_with(cx, |c, _| c.model.items()[0].key);
+        let earlier_list_ix = transcript::item_list_ix(0);
+        assert!(
+            !chat.read_with(cx, |c, _| c.markdown.contains_key(&earlier_key)),
+            "control: target >4 KB message starts unparsed"
+        );
+        // Jump straight onto the unparsed >4 KB item and render ONE frame before background parsing settles.
+        chat.update(cx, |c, cx| {
+            c.list.pause_following_tail();
+            c.list.scroll_to(gpui_kit::ListOffset { item_ix: earlier_list_ix, offset_in_item: px(0.) });
+            cx.notify();
+        });
+        let _ = cx.refresh();
+        assert!(
+            !chat.read_with(cx, |c, _| c.list.is_following_tail()),
+            "an unready >4 KB row must stay provisional and never snap to bottom"
+        );
+        assert_eq!(chat.read_with(cx, |c, _| c.list.logical_scroll_top().item_ix), earlier_list_ix);
+
+        settle_chat_window(cx);
+        assert!(!chat.read_with(cx, |c, _| c.list.is_following_tail()));
+        assert_eq!(chat.read_with(cx, |c, _| c.list.logical_scroll_top().item_ix), earlier_list_ix);
+        assert!(chat.read_with(cx, |c, _| f32::from(c.list.max_offset_for_scrollbar().y)) > 4000.0);
+    }
+
+    #[test]
+    fn markdown_cache_prunes_on_reset_and_removed_rows() {
+        let mut app = TestAppContext::single();
+        app.update(gpui_kit::init);
+        let (chat, cx) = app.add_window_view(|window, cx| {
+            let state = cx.new(|_| AppState::default());
+            let sink: AppActionSink = Arc::new(|_| {});
+            ChatView::new(state, sink, window, cx)
+        });
+        cx.simulate_window_resize(cx.window_handle(), size(px(1200.), px(900.)));
+
+        chat.update(cx, |chat, cx| {
+            ingest_assistant_text(chat, "a-keep", "First message");
+            ingest_assistant_text(chat, "a-drop", "Second message");
+            chat.after_model_change(cx);
+        });
+        settle_chat_window(cx);
+        assert_eq!(chat.read_with(cx, |c, _| c.markdown.len()), 2);
+
+        chat.update(cx, |chat, cx| {
+            chat.started_over();
+            chat.model.reset();
+            chat.after_model_change(cx);
+        });
+        assert!(chat.read_with(cx, |c, _| c.markdown.is_empty()), "starting over drops cached markdown states");
     }
 }

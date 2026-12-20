@@ -1,13 +1,13 @@
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
-use gpui_kit::base::text::{MarkdownExtensions, TextView, TextViewStyle};
+use gpui_kit::base::text::{MarkdownExtensions, RenderedText, TextView, TextViewState, TextViewStyle};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, Div, FontWeight, HighlightStyle, Hsla, Image, ImageSource, ObjectFit, Overflow, SharedString, Stateful, StyleRefinement, Window,
-    div, img, px, relative, rems,
+    AnyElement, App, Div, Entity, FontWeight, HighlightStyle, Hsla, Image, ImageSource, ObjectFit, Overflow, SharedString, Stateful,
+    StyleRefinement, Subscription, Window, div, img, px, relative, rems,
 };
 use sd_chat_core::diff::{DiffKind, DiffLine};
 use sd_chat_core::display::{DisplayBlock, Interaction, RunOverview, SubView, ToolDetail, ToolOutput, ToolState, ToolView};
@@ -325,18 +325,126 @@ fn chevron(open: bool) -> &'static str {
     if open { "▾" } else { "▸" }
 }
 
+static NO_RAW_HTML: LazyLock<MarkdownExtensions> = LazyLock::new(|| MarkdownExtensions::default().raw_html(false));
+
+/// Cached markdown view state owned by `ChatView` so off-screen messages over 4 KB keep their
+/// parsed document instead of resetting to 0 px height whenever they scroll out of the list window.
+pub(super) struct MarkdownEntry {
+    pub(super) id: String,
+    raw: String,
+    prepared: SharedString,
+    state: Entity<TextViewState>,
+    last_rendered: RenderedText,
+    _sub: Subscription,
+}
+
+impl MarkdownEntry {
+    pub(super) fn is_ready(&self, cx: &App) -> bool {
+        self.state.read(cx).rendered_text().source() == self.prepared.as_str()
+    }
+}
+
 impl ChatView {
-    pub(super) fn markdown_view(&self, id: String, text: &str, p: &DeckPalette) -> TextView {
-        self.markdown_view_on(id, text, p, false)
+    fn collect_tool_markdown(&self, tool: &ToolView, out: &mut Vec<(String, String)>) {
+        if let Interaction::Plan { text, .. } = &tool.interaction {
+            if !text.is_empty() {
+                out.push((format!("plan-{}", tool.id), text.clone()));
+            }
+            return;
+        }
+        if !tool.subagents.is_empty() && self.is_open(&format!("tool:{}", tool.id), tool.opens) {
+            for step in &tool.subagents {
+                if let SubView::Tool(child) = step {
+                    self.collect_tool_markdown(child, out);
+                }
+            }
+        }
     }
 
-    pub(super) fn markdown_view_on(&self, id: String, text: &str, p: &DeckPalette, on_raised: bool) -> TextView {
+    fn collect_markdown_specs(&self, ix: usize) -> Option<(ItemKey, Vec<(String, String)>)> {
+        let item = self.model.items().get(ix)?;
+        let key = item.key;
+        let block = self.model.display_block(item);
+        let mut specs = Vec::new();
+        match block {
+            DisplayBlock::AssistantText { key, block, .. } => {
+                specs.push((format!("md-{key}"), block.text.clone()));
+            }
+            DisplayBlock::SwarmPost { key, post, folds, .. } if !folds || self.is_open(&format!("post:{key}"), false) => {
+                specs.push((format!("post-{key}"), post.text.clone()));
+            }
+            DisplayBlock::Tool { tool, .. } => {
+                self.collect_tool_markdown(&tool, &mut specs);
+            }
+            DisplayBlock::ToolRun { key, tools, overview, .. } if self.is_open(&format!("run:{key}"), overview.asking) => {
+                for tool in &tools {
+                    self.collect_tool_markdown(tool, &mut specs);
+                }
+            }
+            _ => {}
+        }
+        Some((key, specs))
+    }
+
+    /// Creates or updates persistent `TextViewState` entities for markdown blocks in row `ix` before
+    /// `render_block` borrows `self.model`.
+    pub(super) fn prepare_markdown_row(&mut self, ix: usize, cx: &mut Context<Self>) {
+        let Some((item_key, specs)) = self.collect_markdown_specs(ix) else { return };
+        if specs.is_empty() {
+            return;
+        }
+        let entries = self.markdown.entry(item_key).or_default();
+        for (id, raw) in specs {
+            if let Some(entry) = entries.iter_mut().find(|e| e.id == id) {
+                if entry.raw != raw {
+                    let prepared = SharedString::from(prepare_markdown(&raw));
+                    entry.raw = raw;
+                    entry.prepared = prepared.clone();
+                    entry.state.update(cx, |state, cx| state.set_text(prepared.as_str(), cx));
+                    entry.last_rendered = entry.state.read(cx).rendered_text();
+                }
+                continue;
+            }
+            let prepared = SharedString::from(prepare_markdown(&raw));
+            let state = cx.new(|cx| TextViewState::markdown(prepared.as_str(), cx));
+            let last_rendered = state.read(cx).rendered_text();
+            let weak = cx.entity().downgrade();
+            let id_for_sub = id.clone();
+            let sub = cx.observe(&state, move |this, state, cx| {
+                let rendered = state.read(cx).rendered_text();
+                let Some(entry) = this.markdown.get_mut(&item_key).and_then(|list| list.iter_mut().find(|e| e.id == id_for_sub)) else {
+                    return;
+                };
+                if entry.last_rendered == rendered {
+                    return;
+                }
+                entry.last_rendered = rendered;
+                let weak = weak.clone();
+                cx.defer(move |cx| {
+                    let _ = weak.update(cx, |this, cx| {
+                        this.remeasure_item_key(item_key);
+                        cx.notify();
+                    });
+                });
+            });
+            entries.push(MarkdownEntry { id, raw, prepared, state, last_rendered, _sub: sub });
+        }
+    }
+
+    pub(super) fn markdown_view(&self, key: Option<ItemKey>, id: String, text: &str, p: &DeckPalette) -> TextView {
+        self.markdown_view_on(key, id, text, p, false)
+    }
+
+    pub(super) fn markdown_view_on(&self, key: Option<ItemKey>, id: String, text: &str, p: &DeckPalette, on_raised: bool) -> TextView {
         let sink = self.sink.clone();
         let palette = *p;
-        TextView::markdown(SharedString::from(id), SharedString::from(prepare_markdown(text)))
-            .style(chat_markdown_style(p, on_raised))
+        let view = match key.and_then(|k| self.markdown.get(&k)).and_then(|list| list.iter().find(|e| e.id == id)) {
+            Some(entry) => TextView::new(&entry.state),
+            None => TextView::markdown(SharedString::from(id), SharedString::from(prepare_markdown(text))),
+        };
+        view.style(chat_markdown_style(p, on_raised))
             .selectable(true)
-            .markdown_extensions(MarkdownExtensions::default().raw_html(false))
+            .markdown_extensions(NO_RAW_HTML.clone())
             .image_source(|_| ImageSource::from(Arc::new(Image::empty())))
             .link(|link, _| safe_link(&link.url).then(|| link.clone()))
             .link_tooltip(|url, window, cx| Tooltip::new(url.clone()).build(window, cx))
@@ -520,7 +628,7 @@ impl ChatView {
                     .w_full()
                     .when(capped, |d| d.max_w(rems(PROSE_MOST_REMS)))
                     .line_height(relative(CHAT_LINE_HEIGHT))
-                    .child(self.markdown_view(format!("md-{key}"), &block.text, p)),
+                    .child(self.markdown_view(Some(key), format!("md-{key}"), &block.text, p)),
             )
             .when(hint, |d| {
                 d.child(div().flex().child(small_button(SharedString::from(format!("asst-{key}-board")), "Open board", p).on_click(move |_, _, _| open_board(None))))
@@ -957,7 +1065,7 @@ impl ChatView {
                         .on_click(cx.listener(move |this, _, _, cx| this.toggle_open(fold_key.clone(), false, row, cx))),
                 )
             })
-            .when(open, |d| d.child(div().min_w_0().child(self.markdown_view(format!("post-{key}"), &post.text, p))))
+            .when(open, |d| d.child(div().min_w_0().child(self.markdown_view(Some(key), format!("post-{key}"), &post.text, p))))
             .when(!channels.is_empty(), |d| {
                 d.child(div().flex().flex_wrap().gap_1().children(channels.into_iter().enumerate().map(|(i, ch)| {
                     let open_board = open_board.clone();

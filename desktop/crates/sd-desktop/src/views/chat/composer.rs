@@ -1100,7 +1100,7 @@ impl ChatView {
         for (i, e) in self.model.btw.entries.iter().enumerate() {
             list = list.child(div().text_xs().font_weight(FontWeight::MEDIUM).text_color(p.chat_fg2).child(format!("/btw {}", e.question)));
             list = if e.error.is_empty() {
-                list.child(div().text_sm().child(self.markdown_view(format!("btw-{i}-{}", super::blocks::hash_key("q", &e.question)), &e.response, p)))
+                list.child(div().text_sm().child(self.markdown_view(None, format!("btw-{i}-{}", super::blocks::hash_key("q", &e.question)), &e.response, p)))
             } else {
                 list.child(div().text_sm().text_color(p.chat_red).child(e.error.clone()))
             };

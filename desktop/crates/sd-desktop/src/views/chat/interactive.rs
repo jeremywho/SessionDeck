@@ -124,8 +124,9 @@ fn mode_label(model: &ChatModel, mode: &str) -> String {
 }
 
 impl ChatView {
-    /// Makes the free-text boxes an open question card needs before its row is drawn.
+    /// Makes the free-text boxes and persistent markdown states a row needs before it is drawn.
     pub(super) fn prepare_row(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.prepare_markdown_row(ix, cx);
         let Some(&ItemBody::Tool(idx)) = self.model.items().get(ix).map(|i| &i.body) else { return };
         let tool = self.model.tool(idx);
         if tool.name != "AskUserQuestion" || !self.model.request_of(idx).is_some_and(|r| r.open) {
@@ -281,10 +282,10 @@ impl ChatView {
     }
 
     /// `AskUserQuestion`, an elicitation and `ExitPlanMode` are cards to read and answer, drawn whole.
-    pub(super) fn render_card_tool(&self, _row: usize, tool: &ToolView, p: &DeckPalette, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn render_card_tool(&self, row: usize, tool: &ToolView, p: &DeckPalette, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         match &tool.interaction {
             Interaction::Question { request, .. } => self.render_question(tool, *request, p, cx),
-            Interaction::Plan { request, text, exits } => self.render_plan(tool, *request, text, exits, p, cx),
+            Interaction::Plan { request, text, exits } => self.render_plan(row, tool, *request, text, exits, p, cx),
             _ => div().into_any_element(),
         }
     }
@@ -421,7 +422,8 @@ impl ChatView {
         card.into_any_element()
     }
 
-    fn render_plan(&self, tool: &ToolView, request: Option<ReqIdx>, text: &str, exits: &[String], p: &DeckPalette, cx: &mut Context<Self>) -> AnyElement {
+    #[allow(clippy::too_many_arguments)]
+    fn render_plan(&self, row: usize, tool: &ToolView, request: Option<ReqIdx>, text: &str, exits: &[String], p: &DeckPalette, cx: &mut Context<Self>) -> AnyElement {
         let req = request.map(|r| self.model.request(r));
         let waiting = req.is_some_and(|r| r.open);
         let open = req.is_some_and(|r| r.open && !self.asks.sent.contains(&r.id));
@@ -456,7 +458,8 @@ impl ChatView {
                     .when(!verdict.is_empty(), |d| d.child(div().text_size(rems(0.875)).text_color(if waiting { p.chat_amber } else { p.chat_fg3 }).child(verdict))),
             );
         if !text.is_empty() {
-            card = card.child(div().min_w_0().child(self.markdown_view_on(format!("plan-{}", tool.id), text, p, true)));
+            let item_key = self.model.items().get(row).map(|i| i.key);
+            card = card.child(div().min_w_0().child(self.markdown_view_on(item_key, format!("plan-{}", tool.id), text, p, true)));
         }
         if open {
             let mut modes = div().flex().flex_wrap().items_center().gap_1().child(div().text_size(rems(0.875)).text_color(p.chat_fg2).mr_1().child("After approval"));
