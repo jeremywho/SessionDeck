@@ -239,6 +239,114 @@ public class OrphanRestoreTests : IDisposable
     }
 
     [Fact]
+    public void A_session_a_phone_ended_after_it_was_last_seen_stays_ended()
+    {
+        var saved = new[] { Saved(ClaudeId, ageMs: 10 * 60_000), Saved(CodexId, SessionProvider.Codex, ageMs: 10 * 60_000), Saved(AgyId, SessionProvider.Agy) };
+        var ended = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase)
+        {
+            [ClaudeId.ToUpperInvariant()] = Now - 5 * 60_000,
+            [CodexId] = Now - 10 * 60_000,
+            [AgyId] = Now - 2 * 60_000,
+        };
+
+        var orphans = OrphanRestore.ComputeOrphaned(saved, None(), NoCodexLive, Now, ended);
+
+        Assert.Equal(new[] { AgyId }, orphans.Select(s => s.Id));
+        Assert.Equal(3, OrphanRestore.ComputeOrphaned(saved, None(), NoCodexLive, Now).Count);
+    }
+
+    [Fact]
+    public void The_phone_end_file_gives_each_session_its_latest_end()
+    {
+        var ended = OrphanRestore.EndedByPhone(new Dictionary<string, SessionDeck.Gateway.PhoneEndStore.Ended>
+        {
+            ["host-a"] = new(ClaudeId, 100),
+            ["host-b"] = new(ClaudeId.ToUpperInvariant(), 300),
+            ["host-c"] = new(CodexId, 200),
+            ["host-d"] = new("", 900),
+        });
+
+        Assert.Equal(2, ended.Count);
+        Assert.Equal(300, ended[ClaudeId]);
+        Assert.Equal(200, ended[CodexId]);
+    }
+
+    [Fact]
+    public void Each_look_and_start_happens_inside_the_shared_lock_and_a_lock_that_fails_skips_only_its_session()
+    {
+        var steps = new List<string>();
+        var failed = new List<string>();
+        int locks = 0;
+        var orphans = new[] { Saved(ClaudeId), Saved(CodexId, SessionProvider.Codex), Saved(AgyId, SessionProvider.Agy) };
+
+        var hosts = OrphanRestore.ResumeAll(orphans,
+            s => new StartPlan(s.Id, s.Provider.ToString(), "cmd", @"C:\work", s.Name, ""),
+            plan => { steps.Add("spawn " + plan.SessionId[0]); return new HostRecord { SessionId = plan.SessionId }; },
+            id => { steps.Add("look " + id[0]); return false; },
+            _ => { }, (s, _) => failed.Add(s.Id),
+            () =>
+            {
+                if (++locks == 2) throw new TimeoutException("another Session Deck has been resuming sessions for 30 s");
+                steps.Add("lock");
+                return new Released(() => steps.Add("unlock"));
+            });
+
+        Assert.Equal(new[] { "lock", "look 1", "spawn 1", "unlock", "lock", "look 3", "spawn 3", "unlock" }, steps);
+        Assert.Equal(new[] { ClaudeId, AgyId }, hosts.Select(h => h.SessionId));
+        Assert.Equal(new[] { CodexId }, failed);
+    }
+
+    [Fact]
+    public void A_session_found_held_inside_the_lock_still_lets_the_lock_go()
+    {
+        var steps = new List<string>();
+        OrphanRestore.ResumeAll(new[] { Saved(ClaudeId) }, _ => throw new InvalidOperationException("never planned"),
+            _ => throw new InvalidOperationException("never spawned"), _ => true, _ => { },
+            (s, ex) => throw new Xunit.Sdk.XunitException($"{s.Id}: {ex}"),
+            () => { steps.Add("lock"); return new Released(() => steps.Add("unlock")); });
+
+        Assert.Equal(new[] { "lock", "unlock" }, steps);
+    }
+
+    [Fact]
+    public void The_resume_lock_waits_for_the_deck_holding_it_and_is_handed_on_when_that_deck_dies()
+    {
+        using var holding = new ManualResetEventSlim();
+        using var letGo = new ManualResetEventSlim();
+        var holder = new Thread(() =>
+        {
+            using (OrphanRestore.ResumeLock())
+            {
+                holding.Set();
+                letGo.Wait();
+            }
+        });
+        holder.Start();
+        Assert.True(holding.Wait(TimeSpan.FromSeconds(10)));
+
+        using var acquired = new ManualResetEventSlim();
+        var waiter = new Thread(() =>
+        {
+            using (OrphanRestore.ResumeLock()) acquired.Set();
+        });
+        waiter.Start();
+        Assert.False(acquired.Wait(TimeSpan.FromMilliseconds(300)), "a second deck went ahead while the first held the lock");
+        letGo.Set();
+        Assert.True(acquired.Wait(TimeSpan.FromSeconds(10)), "the lock was not handed on once released");
+        Assert.True(holder.Join(TimeSpan.FromSeconds(10)) && waiter.Join(TimeSpan.FromSeconds(10)));
+
+        var dying = new Thread(() => OrphanRestore.ResumeLock());
+        dying.Start();
+        Assert.True(dying.Join(TimeSpan.FromSeconds(10)));
+        using (OrphanRestore.ResumeLock()) { }
+    }
+
+    sealed class Released(Action onDispose) : IDisposable
+    {
+        public void Dispose() => onDispose();
+    }
+
+    [Fact]
     public void A_held_mutex_is_seen_and_a_released_one_is_not()
     {
         string name = "SessionDeck_OrphanRestoreTests_" + Guid.NewGuid().ToString("N");

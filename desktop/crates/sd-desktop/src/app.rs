@@ -549,8 +549,11 @@ impl SessionDeckApp {
             Self::pump(inbound_rx, window, cx, Self::take_inbound),
             Self::pump(shell_rx, window, cx, Self::take_shell),
         ];
+        if let Some(paths) = installed.then(updater::InstallPaths::of_running_instance).flatten() {
+            tasks.push(Self::confirm_startup(paths, cx));
+        }
         if let Some(updater) = &updater {
-            tasks.extend(Self::start_updater(updater.clone(), cx));
+            tasks.push(Self::start_updater(updater.clone(), cx));
         }
 
         let sidebar = cx.new(|cx| SidebarView::new(state.clone(), sink.clone(), window, cx));
@@ -646,15 +649,19 @@ impl SessionDeckApp {
 
     // ---------------- lifecycle: update and run at login ----------------
 
-    /// `App.StartUpdater`: confirm this build started once it has stayed up, then check now and every 30 minutes.
-    fn start_updater(updater: Arc<Updater>, cx: &mut Context<Self>) -> Vec<Task<()>> {
-        let paths = updater.paths().clone();
+    /// Any installed build, `SD_FAKE_UPDATE` or not, ends a pending update's boot count once it has stayed up; otherwise
+    /// the next start would count a second boot and roll back.
+    fn confirm_startup(paths: updater::InstallPaths, cx: &mut Context<Self>) -> Task<()> {
         let settle = cx.background_executor().timer(updater::CONFIRM_AFTER);
-        let confirm = cx.background_executor().spawn(async move {
+        cx.background_executor().spawn(async move {
             settle.await;
             updater::confirm_startup_ok(&paths);
-        });
-        let periodic = cx.spawn(async move |this, cx| {
+        })
+    }
+
+    /// `App.StartUpdater`: check now and every 30 minutes.
+    fn start_updater(updater: Arc<Updater>, cx: &mut Context<Self>) -> Task<()> {
+        cx.spawn(async move |this, cx| {
             loop {
                 let checking = updater.clone();
                 let outcome = cx.background_executor().spawn(async move { checking.check(false, Instant::now()) }).await;
@@ -663,8 +670,7 @@ impl SessionDeckApp {
                 }
                 cx.background_executor().timer(updater::CHECK_PERIOD).await;
             }
-        });
-        vec![confirm, periodic]
+        })
     }
 
     /// `force` is a check asked for by hand: past the debounce, and answered in the title bar and from the tray.

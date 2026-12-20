@@ -89,6 +89,9 @@ internal sealed class Settings
     /// <summary>The native deck's own lock while it runs beside the WPF one (<c>platform::instance_mutex_name</c>).</summary>
     internal static string NativeDeckMutexName => MutexNameFor("SessionDeckDesktop_SingleInstance");
 
+    /// <summary>Held around each check-and-start of a session resumed after a reboot, by whichever deck resumes it.</summary>
+    internal static string ResumeMutexName => MutexNameFor("SessionDeck_Resume");
+
     static string MutexNameFor(string baseName) =>
         Environment.GetEnvironmentVariable("SD_DATA_DIR") is { Length: > 0 }
             ? baseName + "_" + Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(Path.GetFullPath(DataDir).ToUpperInvariant())))[..16]

@@ -16,17 +16,30 @@ internal static class OrphanRestore
     public const string DisableVariable = "SD_NO_AUTO_RESUME";
 
     /// <summary>
-    /// The saved sessions to resume: seen since <paramref name="nowMs"/> less <see cref="Window"/> and in
-    /// neither <paramref name="liveIds"/> nor, for Codex, a thread some process holds open.
+    /// The saved sessions to resume: seen since <paramref name="nowMs"/> less <see cref="Window"/>, in neither
+    /// <paramref name="liveIds"/> nor, for Codex, a thread some process holds open, and not ended from a phone
+    /// (<paramref name="endedAt"/>, by session id) since they were last seen. The registry forgets a phone's end only
+    /// while a desktop client owns it, so the file can still hold one.
     /// </summary>
-    internal static List<SavedSession> ComputeOrphaned(IReadOnlyList<SavedSession> saved, IReadOnlySet<string> liveIds, Func<string, bool> codexThreadLive, long nowMs)
+    internal static List<SavedSession> ComputeOrphaned(IReadOnlyList<SavedSession> saved, IReadOnlySet<string> liveIds, Func<string, bool> codexThreadLive, long nowMs,
+        IReadOnlyDictionary<string, long>? endedAt = null)
     {
         long cutoff = nowMs - (long)Window.TotalMilliseconds;
         return saved
             .Where(s => s.Id.Length > 0 && s.LastSeen >= cutoff)
             .Where(s => !liveIds.Contains(s.Id))
+            .Where(s => endedAt == null || !endedAt.TryGetValue(s.Id, out long ended) || ended < s.LastSeen)
             .Where(s => s.Provider != SessionProvider.Codex || !codexThreadLive(s.Id))
             .ToList();
+    }
+
+    /// <summary>When a phone last ended each session, from <c>phone-ended.json</c>.</summary>
+    internal static Dictionary<string, long> EndedByPhone(IReadOnlyDictionary<string, Gateway.PhoneEndStore.Ended> ended)
+    {
+        var at = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
+        foreach (var e in ended.Values)
+            if (e.SessionId.Length > 0) at[e.SessionId] = Math.Max(at.GetValueOrDefault(e.SessionId), e.AtMs);
+        return at;
     }
 
     /// <summary>Every session id something running answers for: the scan, what each running host owns, and what a pane fanned out to.</summary>
@@ -47,8 +60,9 @@ internal static class OrphanRestore
         // case across every restart of the app itself and of the daemon.
         var running = RunningHosts();
         var live = LiveIds(SessionScanner.Scan().Select(s => s.SessionId), HostedConversations(running), ChildConversations(running));
+        var ended = EndedByPhone(Gateway.PhoneEndStore.Read(System.IO.Path.Combine(Settings.DataDir, Gateway.PhoneEndStore.FileName)));
         // Codex has no registry to scan, and the probe thread does not exist yet, so each saved thread is asked about alone.
-        return ComputeOrphaned(saved, live, CodexScanner.IsThreadLive, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+        return ComputeOrphaned(saved, live, CodexScanner.IsThreadLive, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), ended);
     }
 
     static List<HostRecord> RunningHosts() => HostManager.Discover().Where(h => !h.HasExited && HostManager.IsAlive(h)).ToList();
@@ -120,20 +134,28 @@ internal static class OrphanRestore
 
     /// <summary>
     /// Start a host for each orphan, skipping any a running host has taken meanwhile (another deck resuming at the same
-    /// moment). One that cannot be planned or started is logged and the rest still start. Returns the hosts started.
+    /// moment). The look and the start happen inside <paramref name="exclusive"/>, which the WPF window and the daemon
+    /// share, and a host's record is on disk before its spawn returns, so the two cannot both start one. One that cannot
+    /// be planned or started is logged and the rest still start. Returns the hosts started.
     /// </summary>
     internal static List<HostRecord> ResumeAll(IReadOnlyList<SavedSession> orphans, Func<SavedSession, StartPlan> plan, Func<StartPlan, HostRecord> spawn,
-        Func<string, bool> hostedNow, Action<string> log, Action<SavedSession, Exception> failed)
+        Func<string, bool> hostedNow, Action<string> log, Action<SavedSession, Exception> failed, Func<IDisposable?>? exclusive = null)
     {
         var started = new List<HostRecord>();
         foreach (var s in orphans)
         {
-            if (hostedNow(s.Id))
+            try
             {
-                log($"auto-resume skip session={s.Id}: a running host already holds it");
-                continue;
+                using (exclusive?.Invoke())
+                {
+                    if (hostedNow(s.Id))
+                    {
+                        log($"auto-resume skip session={s.Id}: a running host already holds it");
+                        continue;
+                    }
+                    started.Add(spawn(plan(s)));
+                }
             }
-            try { started.Add(spawn(plan(s))); }
             catch (Exception ex) { failed(s, ex); }
         }
         if (orphans.Count > 0)
@@ -157,6 +179,39 @@ internal static class OrphanRestore
     internal static bool WpfDeckRunning(Func<string, bool> exists) =>
         exists(Settings.WpfDeckMutexName)
         || (exists(Settings.InstanceMutexName) && exists(Settings.NativeDeckMutexName));
+
+    static readonly TimeSpan ResumeLockWait = TimeSpan.FromSeconds(30);
+
+    /// <summary>
+    /// Held around each look-then-start in <see cref="ResumeAll"/>. A holder that died leaves it abandoned, which still
+    /// hands it over; one that is stuck past <see cref="ResumeLockWait"/> is an error for that session alone.
+    /// </summary>
+    internal static IDisposable ResumeLock()
+    {
+        var mutex = new Mutex(false, Settings.ResumeMutexName);
+        try
+        {
+            bool held;
+            try { held = mutex.WaitOne(ResumeLockWait); }
+            catch (AbandonedMutexException) { held = true; }
+            if (!held) throw new TimeoutException("another Session Deck has been resuming sessions for 30 s");
+            return new Held(mutex);
+        }
+        catch
+        {
+            mutex.Dispose();
+            throw;
+        }
+    }
+
+    sealed class Held(Mutex mutex) : IDisposable
+    {
+        public void Dispose()
+        {
+            mutex.ReleaseMutex();
+            mutex.Dispose();
+        }
+    }
 
     internal static bool MutexExists(string name)
     {

@@ -855,7 +855,7 @@ internal partial class SessionsWindow : Wpf.Ui.Controls.FluentWindow
     void ReattachHosts()
     {
         Daemon.OrphanRestore.ResumeAll(_resumeOnAttach, s => Daemon.OrphanRestore.PlanResume(s, _app.Settings, HomeDir), SessionStarter.Start,
-            Daemon.OrphanRestore.HostedNow, PerformanceLog.Write, (_, ex) => SpawnFailed(ex));
+            Daemon.OrphanRestore.HostedNow, PerformanceLog.Write, (_, ex) => SpawnFailed(ex), Daemon.OrphanRestore.ResumeLock);
         _resumeOnAttach = new();
         var hosts = HostManager.Discover().OrderBy(h => h.StartedAt).ToList();
         PerformanceLog.Write($"reattach hosts={hosts.Count} ids={string.Join(",", hosts.Select(h => h.Id))} columns={_app.Settings.Deck.Columns.Count}");
