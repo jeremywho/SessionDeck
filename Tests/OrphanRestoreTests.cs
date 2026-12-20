@@ -229,7 +229,7 @@ public class OrphanRestoreTests : IDisposable
     public void The_wpf_window_is_told_from_the_native_deck_holding_the_shared_lock_after_cutover()
     {
         string wpf = Settings.WpfDeckMutexName, shared = Settings.InstanceMutexName, native = Settings.NativeDeckMutexName;
-        Assert.Equal(3, new HashSet<string> { wpf, shared, native }.Count);
+        Assert.Equal(4, new HashSet<string> { wpf, shared, native, Settings.ResumeMutexName }.Count);
 
         Assert.True(OrphanRestore.WpfDeckRunning(n => n == wpf), "a WPF window that holds its own lock");
         Assert.True(OrphanRestore.WpfDeckRunning(n => n == shared || n == native), "an older WPF window beside the native deck");
@@ -311,11 +311,12 @@ public class OrphanRestoreTests : IDisposable
     [Fact]
     public void The_resume_lock_waits_for_the_deck_holding_it_and_is_handed_on_when_that_deck_dies()
     {
+        string name = "SessionDeck_OrphanRestoreTests_" + Guid.NewGuid().ToString("N");
         using var holding = new ManualResetEventSlim();
         using var letGo = new ManualResetEventSlim();
         var holder = new Thread(() =>
         {
-            using (OrphanRestore.ResumeLock())
+            using (OrphanRestore.ResumeLock(name))
             {
                 holding.Set();
                 letGo.Wait();
@@ -327,7 +328,7 @@ public class OrphanRestoreTests : IDisposable
         using var acquired = new ManualResetEventSlim();
         var waiter = new Thread(() =>
         {
-            using (OrphanRestore.ResumeLock()) acquired.Set();
+            using (OrphanRestore.ResumeLock(name)) acquired.Set();
         });
         waiter.Start();
         Assert.False(acquired.Wait(TimeSpan.FromMilliseconds(300)), "a second deck went ahead while the first held the lock");
@@ -335,10 +336,10 @@ public class OrphanRestoreTests : IDisposable
         Assert.True(acquired.Wait(TimeSpan.FromSeconds(10)), "the lock was not handed on once released");
         Assert.True(holder.Join(TimeSpan.FromSeconds(10)) && waiter.Join(TimeSpan.FromSeconds(10)));
 
-        var dying = new Thread(() => OrphanRestore.ResumeLock());
+        var dying = new Thread(() => OrphanRestore.ResumeLock(name));
         dying.Start();
         Assert.True(dying.Join(TimeSpan.FromSeconds(10)));
-        using (OrphanRestore.ResumeLock()) { }
+        using (OrphanRestore.ResumeLock(name)) { }
     }
 
     sealed class Released(Action onDispose) : IDisposable

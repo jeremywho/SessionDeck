@@ -299,11 +299,15 @@ internal static class GatewayProcess
     static void ResumeOrphans(List<SavedSession> orphans, Settings settings)
     {
         if (orphans.Count == 0) return;
-        string home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
-        OrphanRestore.ResumeAll(orphans, s => OrphanRestore.PlanResume(s, settings, home), SessionStarter.Start, OrphanRestore.HostedNow,
-            line => { Log(line); PerformanceLog.Write(line); },
-            (s, ex) => { App.LogError(ex); Log($"auto-resume failed session={s.Id}: {ex.Message}"); },
-            OrphanRestore.ResumeLock);
+        try
+        {
+            string home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+            OrphanRestore.ResumeAll(orphans, s => OrphanRestore.PlanResume(s, settings, home), SessionStarter.Start, OrphanRestore.HostedNow,
+                line => { Log(line); PerformanceLog.Write(line); },
+                (s, ex) => { App.LogError(ex); Log($"auto-resume failed session={s.Id}: {ex.Message}"); },
+                OrphanRestore.ResumeLock);
+        }
+        catch (Exception ex) { App.LogError(ex); Log($"auto-resume failed: {ex.Message}"); }
     }
 
     /// <summary>What a phone can ask of the daemon beyond reading: mark read, end, start. Unchanged from the gateway's own.</summary>

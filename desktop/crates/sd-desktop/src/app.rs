@@ -438,9 +438,9 @@ pub fn title_bar(status: String, update_tag: Option<&str>, on_top: bool, sink: &
         )
 }
 
-/// Whether this process is the installed copy, and its updater when it is. A dev or test build has neither.
+/// The install's paths when this process is the installed copy, and its updater when it checks. A dev or test build has neither.
 struct Lifecycle {
-    installed: bool,
+    installed: Option<InstallPaths>,
     updater: Option<Arc<Updater>>,
     /// `SD_FAKE_UPDATE`: the update button shows for this tag and no `gh` runs, as in the WPF deck.
     fake_update: Option<String>,
@@ -448,9 +448,17 @@ struct Lifecycle {
 
 impl Lifecycle {
     fn of_process() -> Self {
-        let installed = InstallPaths::of_running_instance().is_some();
         let fake_update = std::env::var(updater::FAKE_UPDATE_ENV).ok().filter(|t| !t.trim().is_empty());
-        let updater = if installed && fake_update.is_none() { Updater::for_running_instance().map(Arc::new) } else { None };
+        Self::new(InstallPaths::of_running_instance(), fake_update, |paths| {
+            Updater::new(paths, updater::current_version(), Box::<updater::GhCli>::default())
+        })
+    }
+
+    fn new(installed: Option<InstallPaths>, fake_update: Option<String>, updater_for: impl FnOnce(InstallPaths) -> Updater) -> Self {
+        let updater = match (&installed, &fake_update) {
+            (Some(paths), None) => Some(Arc::new(updater_for(paths.clone()))),
+            _ => None,
+        };
         Self { installed, updater, fake_update }
     }
 }
@@ -501,7 +509,8 @@ pub struct SessionDeckApp {
 impl SessionDeckApp {
     fn new(init: AppInit, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let AppInit { settings, cutover, lifecycle, shell_status, shell_rx, shell_guard, instance, connect, live } = init;
-        let Lifecycle { installed, updater, fake_update } = lifecycle;
+        let Lifecycle { installed: install, updater, fake_update } = lifecycle;
+        let installed = install.is_some();
         let state = cx.new(|_| {
             let mut s = AppState::new(settings.clone());
             s.run_on_login_applies = platform::run_on_login_applies(installed, cutover);
@@ -549,7 +558,7 @@ impl SessionDeckApp {
             Self::pump(inbound_rx, window, cx, Self::take_inbound),
             Self::pump(shell_rx, window, cx, Self::take_shell),
         ];
-        if let Some(paths) = installed.then(updater::InstallPaths::of_running_instance).flatten() {
+        if let Some(paths) = install {
             tasks.push(Self::confirm_startup(paths, cx));
         }
         if let Some(updater) = &updater {
@@ -1007,6 +1016,30 @@ mod tests {
 
     fn mods(control: bool, shift: bool, alt: bool) -> Modifiers {
         Modifiers { control, shift, alt, ..Default::default() }
+    }
+
+    #[test]
+    fn an_installed_build_is_confirmed_whether_or_not_it_checks_for_updates() {
+        let paths = InstallPaths::new(r"C:\Users\me\AppData\Local\Programs\SessionDeck");
+        let made = Cell::new(0);
+        let updater_for = |p: InstallPaths| {
+            made.set(made.get() + 1);
+            Updater::new(p, "0.5.146", Box::<updater::GhCli>::default())
+        };
+
+        let faked = Lifecycle::new(Some(paths.clone()), Some("v9.9.9".into()), updater_for);
+        assert_eq!(faked.installed.as_ref(), Some(&paths), "SD_FAKE_UPDATE must not skip confirming a pending update's boot");
+        assert!(faked.updater.is_none());
+        assert_eq!(made.get(), 0);
+
+        let checking = Lifecycle::new(Some(paths.clone()), None, updater_for);
+        assert_eq!(checking.installed.as_ref(), Some(&paths));
+        assert_eq!(checking.updater.as_ref().map(|u| u.paths().clone()), Some(paths));
+        assert_eq!(made.get(), 1);
+
+        let dev = Lifecycle::new(None, None, updater_for);
+        assert!(dev.installed.is_none() && dev.updater.is_none());
+        assert_eq!(made.get(), 1);
     }
 
     #[test]

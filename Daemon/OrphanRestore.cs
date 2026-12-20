@@ -186,9 +186,11 @@ internal static class OrphanRestore
     /// Held around each look-then-start in <see cref="ResumeAll"/>. A holder that died leaves it abandoned, which still
     /// hands it over; one that is stuck past <see cref="ResumeLockWait"/> is an error for that session alone.
     /// </summary>
-    internal static IDisposable ResumeLock()
+    internal static IDisposable ResumeLock() => ResumeLock(Settings.ResumeMutexName);
+
+    internal static IDisposable ResumeLock(string name)
     {
-        var mutex = new Mutex(false, Settings.ResumeMutexName);
+        var mutex = new Mutex(false, name);
         try
         {
             bool held;
