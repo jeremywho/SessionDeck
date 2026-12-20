@@ -726,7 +726,8 @@ impl Render for ChatView {
             self.list.remeasure();
         }
         self.sync_edges();
-        self.composer.prepare(window, cx);
+        self.settle_marks();
+        self.composer.prepare(self.zoom, window, cx);
         let pane = div()
             .id("chat-pane")
             .group("chat-pane")
@@ -1258,6 +1259,226 @@ mod tests {
         assert!(chat.read_with(cx, |chat, _| chat.has_unread_below), "the last call's result arrived below");
     }
 
+    fn settings_known(chat: &Entity<ChatView>, cx: &mut gpui_test::VisualTestContext) {
+        chat.update(cx, |chat, cx| {
+            chat.model.apply_frame(sd_chat_core::wire::HostFrame::Settings(Default::default()));
+            cx.notify();
+        });
+        frame(cx);
+    }
+
+    fn click(cx: &mut gpui_test::VisualTestContext, what: &'static str) {
+        let at = cx.debug_bounds(what).unwrap_or_else(|| panic!("{what} is drawn"));
+        cx.simulate_click(at.center(), gpui_kit::Modifiers::default());
+        frame(cx);
+    }
+
+    fn type_into_box(chat: &Entity<ChatView>, cx: &mut gpui_test::VisualTestContext, text: &str) {
+        cx.update(|window, cx| chat.update(cx, |chat, cx| chat.composer.input.update(cx, |input, cx| input.set_value(text.to_string(), window, cx))));
+        frame(cx);
+    }
+
+    #[test]
+    fn the_send_button_is_a_34_px_square_that_answers_only_when_it_can_send() {
+        let mut app = TestAppContext::single();
+        let (chat, cx) = chat_window(&mut app);
+        let sent = host_lines(&chat, cx);
+        frame(cx);
+        let button = cx.debug_bounds("chat-send").expect("the send button is drawn");
+        assert_eq!((f32::from(button.size.width), f32::from(button.size.height)), (34.0, 34.0));
+
+        click(cx, "chat-send");
+        assert!(sent.lock().unwrap().is_empty(), "an empty box sends nothing");
+
+        type_into_box(&chat, cx, "hello");
+        chat.update(cx, |chat, _| chat.connected = false);
+        click(cx, "chat-send");
+        assert!(sent.lock().unwrap().is_empty(), "nothing goes to a closed socket");
+
+        chat.update(cx, |chat, cx| {
+            chat.connected = true;
+            cx.notify();
+        });
+        frame(cx);
+        click(cx, "chat-send");
+        assert_eq!(sent.lock().unwrap().len(), 1, "control: typed words are sent");
+        assert!(sent.lock().unwrap()[0].contains("hello"));
+
+        chat.update(cx, |chat, cx| {
+            chat.model.ingest_live_line(&serde_json::json!({ "type": "system", "subtype": "init" }));
+            cx.notify();
+        });
+        frame(cx);
+        click(cx, "chat-send");
+        assert_eq!(sent.lock().unwrap().len(), 2, "a running turn with nothing typed is stopped");
+        assert!(sent.lock().unwrap()[1].contains("interrupt"), "{:?}", sent.lock().unwrap());
+    }
+
+    #[test]
+    fn the_composer_says_reconnecting_while_the_socket_is_down() {
+        let mut app = TestAppContext::single();
+        let (chat, cx) = chat_window(&mut app);
+        frame(cx);
+        assert!(cx.debug_bounds("chat-composer-status").is_some(), "a pane not yet connected says so");
+        assert_eq!(chat.read_with(cx, |chat, _| chat.composer_status_text()).as_deref(), Some("Reconnecting…"));
+        let _sent = host_lines(&chat, cx);
+        chat.update(cx, |_, cx| cx.notify());
+        frame(cx);
+        assert!(cx.debug_bounds("chat-composer-status").is_none(), "an idle connected session has nothing to say");
+    }
+
+    #[test]
+    fn the_attach_button_and_the_pickers_wait_for_the_settings_and_a_picker_offers_what_is_in_force() {
+        let mut app = TestAppContext::single();
+        let (chat, cx) = chat_window(&mut app);
+        let _sent = host_lines(&chat, cx);
+        frame(cx);
+        for what in ["chat-attach", "chat-model", "chat-effort", "chat-mode"] {
+            assert!(cx.debug_bounds(what).is_none(), "{what} waits for the host to say what is in force");
+        }
+        chat.update(cx, |chat, cx| {
+            let settings = sd_chat_core::wire::Settings { model: "house-model".into(), ..Default::default() };
+            chat.model.apply_frame(sd_chat_core::wire::HostFrame::Settings(settings));
+            cx.notify();
+        });
+        frame(cx);
+        for what in ["chat-attach", "chat-model", "chat-effort", "chat-mode"] {
+            assert!(cx.debug_bounds(what).is_some(), "{what} shows once the settings are known");
+        }
+        click(cx, "chat-model");
+        assert!(cx.debug_bounds("chat-picker-0").is_some(), "the picker opens");
+        let rows = chat.read_with(cx, |chat, _| chat.picker_rows(composer::PickerKind::Model).0);
+        assert_eq!(rows.len(), 1, "a catalog with no models still offers the one in force: {rows:?}");
+        assert!(rows[0].on && rows[0].value == "house-model");
+    }
+
+    #[test]
+    fn the_resume_picker_closes_from_its_header() {
+        let mut app = TestAppContext::single();
+        let (chat, cx) = chat_window(&mut app);
+        chat.update(cx, |chat, cx| {
+            chat.composer.resume =
+                Some(composer::ResumePicker { request: "p1".into(), current: String::new(), sessions: Some(Vec::new()), selected: 0, resuming: None });
+            cx.notify();
+        });
+        frame(cx);
+        click(cx, "chat-resume-close");
+        assert!(chat.read_with(cx, |chat, _| chat.composer.resume.is_none()));
+    }
+
+    #[test]
+    fn a_skills_reload_that_is_never_answered_is_given_up_after_fifteen_seconds() {
+        let mut app = TestAppContext::single();
+        let (chat, cx) = chat_window(&mut app);
+        let sent = host_lines(&chat, cx);
+        chat.update(cx, |chat, _| {
+            chat.model.catalog.reload = true;
+            chat.model.stream.host_revision = 11;
+        });
+        type_into_box(&chat, cx, "/skills reload");
+        cx.update(|window, cx| {
+            chat.update(cx, |chat, cx| {
+                chat.composer.slash.items.clear();
+                chat.composer.slash.closed_for = Some("/skills reload".into());
+                chat.submit(window, cx);
+            })
+        });
+        frame(cx);
+        assert_eq!(sent.lock().unwrap().len(), 1, "the reload is asked for: {:?}", sent.lock().unwrap());
+        assert_eq!(chat.read_with(cx, |chat, _| chat.composer_status_text()).as_deref(), Some("Reloading skills…"));
+        let notes = |cx: &mut gpui_test::VisualTestContext| chat.read_with(cx, |chat, _| format!("{:?}", chat.model.items()).matches("Timed out reloading skills.").count());
+
+        cx.executor().advance_clock(composer::SKILLS_WAIT - std::time::Duration::from_secs(1));
+        frame(cx);
+        assert_eq!(notes(cx), 0, "control: still waiting before fifteen seconds");
+
+        cx.executor().advance_clock(std::time::Duration::from_secs(2));
+        frame(cx);
+        assert_eq!(notes(cx), 1);
+        assert_eq!(chat.read_with(cx, |chat, _| chat.composer_status_text()), None, "the status lets go of it");
+    }
+
+    #[test]
+    fn a_goal_change_on_its_way_takes_no_second_click_and_ends_when_the_status_moves() {
+        let mut app = TestAppContext::single();
+        let (chat, cx) = chat_window(&mut app);
+        let sent = host_lines(&chat, cx);
+        let goal = |status: &str| sd_chat_core::wire::Goal { objective: "ship it".into(), status: status.into(), ..Default::default() };
+        chat.update(cx, |chat, cx| {
+            chat.model.goal = Some(goal("active"));
+            cx.notify();
+        });
+        frame(cx);
+        chat.update(cx, |chat, _| chat.connected = false);
+        click(cx, "chat-goal-pause");
+        assert!(sent.lock().unwrap().is_empty(), "nothing goes to a closed socket");
+
+        chat.update(cx, |chat, cx| {
+            chat.connected = true;
+            cx.notify();
+        });
+        frame(cx);
+        click(cx, "chat-goal-pause");
+        assert_eq!(sent.lock().unwrap().len(), 1);
+        assert!(cx.debug_bounds("chat-goal-pause").is_none(), "Pausing… stands in for the button");
+        assert!(!chat.read_with(cx, |chat, _| chat.goal_usable()));
+
+        chat.update(cx, |chat, cx| {
+            chat.model.goal = Some(goal("paused"));
+            cx.notify();
+        });
+        frame(cx);
+        assert!(chat.read_with(cx, |chat, _| chat.composer.goal_busy.is_none()), "the status moved");
+        chat.update(cx, |chat, cx| {
+            chat.model.goal = Some(goal("active"));
+            cx.notify();
+        });
+        frame(cx);
+        assert!(cx.debug_bounds("chat-goal-pause").is_some(), "an old Pausing… does not come back with the status it was about");
+    }
+
+    #[test]
+    fn a_task_asked_to_stop_is_asked_once_and_forgotten_when_it_goes() {
+        let mut app = TestAppContext::single();
+        let (chat, cx) = chat_window(&mut app);
+        let sent = host_lines(&chat, cx);
+        chat.update(cx, |chat, cx| {
+            chat.model.bg_tasks = vec![sd_chat_core::wire::BgTask { id: "t1".into(), kind: "local_bash".into(), ..Default::default() }];
+            cx.notify();
+        });
+        frame(cx);
+        click(cx, "chat-task-stop-0");
+        click(cx, "chat-task-stop-0");
+        assert_eq!(sent.lock().unwrap().len(), 1, "the second click finds it stopping: {:?}", sent.lock().unwrap());
+        chat.update(cx, |chat, cx| {
+            chat.model.bg_tasks.clear();
+            cx.notify();
+        });
+        frame(cx);
+        assert!(chat.read_with(cx, |chat, _| chat.composer.stopping.is_empty()));
+    }
+
+    #[test]
+    fn up_inside_a_wrapped_line_moves_the_caret_rather_than_recalling() {
+        let mut app = TestAppContext::single();
+        let (chat, cx) = chat_window(&mut app);
+        let long = "word ".repeat(400);
+        type_into_box(&chat, cx, &long);
+        let edge = |cx: &mut gpui_test::VisualTestContext, at: usize, up: bool| {
+            cx.update(|_, cx| {
+                chat.update(cx, |chat, cx| {
+                    chat.composer.input.update(cx, |input, cx| input.set_selected_range(at..at, cx));
+                    composer::caret_on_edge_row(chat.composer.input.read(cx), up)
+                })
+            })
+        };
+        let end = long.len();
+        assert!(!edge(cx, end, true), "the end of a wrapped line is not on its first row");
+        assert!(edge(cx, end, false), "it is on the last");
+        assert!(edge(cx, 0, true), "control: the start is on the first row");
+        assert!(!edge(cx, 0, false));
+    }
+
     fn frame(cx: &mut gpui_test::VisualTestContext) {
         cx.run_until_parked();
         cx.update(|window, cx| {
@@ -1313,9 +1534,16 @@ mod tests {
             image::DynamicImage::new_rgba8(2, 2).write_to(&mut out, image::ImageFormat::Png).unwrap();
             out.into_inner()
         };
-        copy(cx, ClipboardItem { entries: vec![gpui_kit::ClipboardEntry::Image(Image::from_bytes(ImageFormat::Png, png))] });
+        let image = ClipboardItem { entries: vec![gpui_kit::ClipboardEntry::Image(Image::from_bytes(ImageFormat::Png, png))] };
+        copy(cx, image.clone());
         cx.simulate_keystrokes("ctrl-v");
         assert_eq!(composer_text(&chat, cx), "hello there", "an image is not text");
+        chat.read_with(cx, |chat, _| assert!(chat.composer.shelf.is_empty(), "a host that has not said what is in force takes nothing"));
+
+        settings_known(&chat, cx);
+        copy(cx, image);
+        cx.simulate_keystrokes("ctrl-v");
+        assert_eq!(composer_text(&chat, cx), "hello there");
         chat.read_with(cx, |chat, _| assert_eq!(chat.composer.shelf.len(), 1, "the image is attached"));
     }
 

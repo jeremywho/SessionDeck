@@ -4,17 +4,17 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
-use gpui_kit::component::input::{Escape, IndentInline, InputEvent, MoveDown, MoveUp, Paste, Textarea, TextareaState};
+use gpui_kit::component::input::{BufferPoint, Escape, IndentInline, InputEvent, MoveDown, MoveUp, Paste, Textarea, TextareaState};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, App, Entity, ExternalPaths, FontWeight, Hsla, Image, ImageFormat, MouseButton, ObjectFit, SharedString, Subscription,
-    Task, Window, div, img, px, relative,
+    ScrollHandle, Task, Window, div, img, px, relative, rems,
 };
 use sd_chat_core::bars::{
     BarTone, format_context_pill, format_goal_meta, format_rate_limits_pill, goal_status_info, steps_summary,
 };
-use sd_chat_core::diff::{diff_summary, parse_unified_diff};
+use sd_chat_core::diff::{DiffSummary, diff_summary, parse_unified_diff};
 use sd_chat_core::gist::{StepStatus, model_label, short_model, step_window};
 use sd_chat_core::model::{ChatState, Tone};
 use sd_chat_core::recall::Recall;
@@ -28,7 +28,7 @@ use serde_json::{Map, Value, json};
 use super::blocks::{diff_box, small_button};
 use super::transcript::{CHAT_SIDE_PADDING, COMPOSER_BOTTOM_PAD, COMPOSER_TOP_PAD, ago, chat_body};
 use super::{ChatView, keep_draft, now_ms};
-use crate::theme::{DeckPalette, mono_font};
+use crate::theme::{DeckPalette, mono_font, with_alpha};
 
 pub const MAX_FILE_BYTES: u64 = 20 * 1024 * 1024;
 /// The chat host revision that first took PDF documents.
@@ -36,7 +36,10 @@ pub const HOST_DOCUMENTS: u32 = 8;
 const STEPS_SHOWN: usize = 7;
 const GOAL_CLEAR_ARMED: Duration = Duration::from_secs(4);
 const BAR_MOST: f32 = 220.0;
-const LINE_PX: f32 = 20.0;
+/// `chat.css`: the message box's 16 px text at a 1.65 line height.
+const LINE_PX: f32 = 26.4;
+/// `chat.js`: a reload the host never answers is given up on.
+pub(super) const SKILLS_WAIT: Duration = Duration::from_secs(15);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AttachKind {
@@ -110,6 +113,109 @@ fn file_size_label(bytes: u64) -> String {
     } else {
         format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
     }
+}
+
+/// `chat.js` `paintStatus`: what the composer says about the session, the most pressing first. A socket that is down
+/// outranks what the model last said, unless the session has ended.
+pub(super) fn composer_status(preparing: bool, resuming: bool, reloading: bool, state: ChatState, exit: Option<i64>, connected: bool) -> Option<String> {
+    let offline = !connected && state != ChatState::Ended;
+    if preparing {
+        Some("Preparing image…".into())
+    } else if resuming {
+        Some("Resuming…".into())
+    } else if reloading {
+        Some("Reloading skills…".into())
+    } else if offline {
+        Some("Reconnecting…".into())
+    } else if state == ChatState::Waiting {
+        Some("Answer required".into())
+    } else if state == ChatState::Ended {
+        Some(exit.map_or_else(|| "Session ended".to_string(), |code| format!("Session ended (exit {code})")))
+    } else {
+        None
+    }
+}
+
+/// The send button: Stop only while a turn runs and nothing is typed; neither while the session is gone, the socket
+/// is down, an image is being prepared or the `/resume` picker is open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct SendState {
+    pub stop: bool,
+    pub disabled: bool,
+}
+
+pub(super) fn send_state(state: ChatState, connected: bool, nothing: bool, preparing: bool, picking: bool) -> SendState {
+    let offline = !connected && state != ChatState::Ended;
+    let stop = state == ChatState::Busy && nothing && !offline;
+    let disabled = state == ChatState::Ended || offline || preparing || picking || (!stop && nothing);
+    SendState { stop, disabled }
+}
+
+/// Enter on a highlighted command runs it when that is all there is to it: typed in full, runnable bare, taking no
+/// argument, or the picker `/resume` opens. Otherwise it is completed for its argument.
+pub(super) fn slash_runs(cmd: &SlashCommand, typed: &str) -> bool {
+    typed.trim() == format!("/{}", cmd.name) || cmd.bare || cmd.hint.is_empty() || cmd.name == "resume"
+}
+
+/// A model, effort or mode picker shows once the session has said what is in force, until it ends, and not when it
+/// has nothing to offer and nothing to show.
+pub(super) fn picker_visible(settings_known: bool, ended: bool, options: usize, value: &str) -> bool {
+    settings_known && !ended && !(options == 0 && value.is_empty())
+}
+
+/// The turn-diff bar's heading.
+pub(super) fn diff_bar_title(s: &DiffSummary) -> String {
+    format!("Turn diff · {} {} (+{} -{})", s.files, if s.files == 1 { "file" } else { "files" }, s.added, s.removed)
+}
+
+/// A picker's rows, with what is in force put first when the list does not offer it, so the picker always says
+/// what it is set to.
+pub(super) fn with_current(mut rows: Vec<PickerRow>, current: &str) -> Vec<PickerRow> {
+    if !current.is_empty() && !rows.iter().any(|r| r.value == current) {
+        rows.insert(0, PickerRow { heading: None, value: current.to_string(), label: current.to_string(), description: String::new(), on: true });
+    }
+    rows
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct PickerRow {
+    pub heading: Option<String>,
+    pub value: String,
+    pub label: String,
+    pub description: String,
+    pub on: bool,
+}
+
+/// Up and Down in a menu go round.
+pub(super) fn step_wrapped(selected: usize, len: usize, down: bool) -> usize {
+    if len == 0 {
+        0
+    } else if down {
+        (selected.min(len - 1) + 1) % len
+    } else {
+        (selected.min(len - 1) + len - 1) % len
+    }
+}
+
+/// Whether the caret is on the box's first (`up`) or last visual row, so the arrow belongs to recall rather than to
+/// moving within a wrapped line. Before the box is laid out its rows are its lines.
+pub(super) fn caret_on_edge_row(state: &TextareaState, up: bool) -> bool {
+    let text = state.value().to_string();
+    let range = state.selected_range();
+    if range.start != range.end {
+        return false;
+    }
+    let at = range.start.min(text.len());
+    let Some(before) = text.get(..at) else { return false };
+    let line = before.matches('\n').count();
+    let col = at - before.rfind('\n').map_or(0, |i| i + 1);
+    let map = state.display_map();
+    let rows = map.display_row_count();
+    if rows == 0 {
+        return if up { line == 0 } else { line + 1 == text.split('\n').count() };
+    }
+    let row = map.buffer_pos_to_display_pos(BufferPoint::new(line, col)).row;
+    if up { row == 0 } else { row + 1 >= rows }
 }
 
 /// What the pane can answer itself, for [`route_submit`].
@@ -262,6 +368,12 @@ pub(super) struct Composer {
     pub goal_open: bool,
     pub goal_clear_armed: Option<Instant>,
     pub steps_dismissed: Option<u64>,
+    pub steps_open: bool,
+    /// What the goal bar is doing ("Resuming…"), and the goal's status when it began: a new status ends it.
+    pub goal_busy: Option<(String, String)>,
+    /// Background tasks asked to stop from here, whose Stop is spent.
+    pub stopping: HashSet<String>,
+    pub menu_scroll: ScrollHandle,
     pub tasks: Vec<Task<()>>,
     pub placeholder: String,
 }
@@ -293,6 +405,10 @@ impl Composer {
             goal_open: false,
             goal_clear_armed: None,
             steps_dismissed: None,
+            steps_open: true,
+            goal_busy: None,
+            stopping: HashSet::new(),
+            menu_scroll: ScrollHandle::new(),
             tasks: Vec::new(),
             placeholder: "Message".into(),
         };
@@ -300,7 +416,7 @@ impl Composer {
     }
 
     /// Work that needs the window, done at the start of a frame: a draft to put back and the box's tallest size.
-    pub fn prepare(&mut self, window: &mut Window, cx: &mut App) {
+    pub fn prepare(&mut self, zoom: f32, window: &mut Window, cx: &mut App) {
         if let Some(text) = self.pending_text.take() {
             self.input.update(cx, |s, cx| {
                 if s.value().is_empty() {
@@ -308,7 +424,7 @@ impl Composer {
                 }
             });
         }
-        let rows = ((f32::from(window.viewport_size().height) * 0.4) / LINE_PX).floor().max(3.0) as usize;
+        let rows = ((f32::from(window.viewport_size().height) * 0.4) / (LINE_PX * zoom)).floor().max(3.0) as usize;
         if rows != self.max_rows {
             self.max_rows = rows;
             self.input.update(cx, |s, cx| s.set_auto_grow(1, rows, cx));
@@ -345,7 +461,18 @@ fn pill(id: impl Into<SharedString>, text: impl Into<SharedString>, color: Hsla,
 }
 
 fn bar_shell(p: &DeckPalette) -> gpui_kit::Div {
-    div().w_full().flex().flex_col().gap_1().px_3().py_2().rounded_md().border_1().border_color(p.chat_line).bg(p.chat_raised)
+    div().w_full().flex().flex_col().gap_1().px_3().py_2().rounded(rems(0.75)).border_1().border_color(p.chat_edge).bg(p.chat_raised)
+}
+
+fn bar_close(id: &'static str, p: &DeckPalette) -> gpui_kit::Stateful<gpui_kit::Div> {
+    div()
+        .id(id)
+        .px(rems(0.375))
+        .rounded(rems(0.375))
+        .text_color(p.chat_fg3)
+        .cursor_pointer()
+        .hover(|s| s.bg(p.chat_tint).text_color(p.chat_fg))
+        .child("×")
 }
 
 impl ChatView {
@@ -427,11 +554,8 @@ impl ChatView {
     fn complete_slash(&mut self, run: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some(cmd) = self.composer.slash.items.get(self.composer.slash.selected).cloned() else { return };
         let typed = self.composer.text(cx);
-        let exact = typed.trim() == format!("/{}", cmd.name);
-        if run && (exact || (cmd.bare && cmd.hint.is_empty()) || cmd.name == "resume") {
+        if run && slash_runs(&cmd, &typed) {
             self.set_box(&format!("/{}", cmd.name), window, cx);
-            self.submit(window, cx);
-        } else if run && cmd.bare && exact {
             self.submit(window, cx);
         } else {
             self.set_box(&format!("/{} ", cmd.name), window, cx);
@@ -439,25 +563,31 @@ impl ChatView {
         }
     }
 
-    fn on_move_up(&mut self, _: &MoveUp, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(r) = self.composer.resume.as_mut() {
-            r.selected = r.selected.saturating_sub(1);
-            cx.stop_propagation();
-            cx.notify();
-            return;
-        }
-        if self.slash_open() {
+    fn step_menu(&mut self, down: bool, cx: &mut Context<Self>) -> bool {
+        if self.composer.resume.is_some() {
+            let len = self.resume_choices(cx).len();
+            if let Some(r) = self.composer.resume.as_mut() {
+                r.selected = step_wrapped(r.selected, len, down);
+                self.composer.menu_scroll.scroll_to_item(r.selected);
+            }
+        } else if self.slash_open() {
             let n = self.composer.slash.items.len();
-            self.composer.slash.selected = (self.composer.slash.selected + n - 1) % n;
-            cx.stop_propagation();
-            cx.notify();
+            self.composer.slash.selected = step_wrapped(self.composer.slash.selected, n, down);
+            self.composer.menu_scroll.scroll_to_item(self.composer.slash.selected);
+        } else {
+            return false;
+        }
+        cx.stop_propagation();
+        cx.notify();
+        true
+    }
+
+    fn on_move_up(&mut self, _: &MoveUp, window: &mut Window, cx: &mut Context<Self>) {
+        if self.step_menu(false, cx) {
             return;
         }
-        let (text, range) = {
-            let s = self.composer.input.read(cx);
-            (s.value().to_string(), s.selected_range())
-        };
-        if range.start != range.end || text.get(..range.start).is_none_or(|before| before.contains('\n')) {
+        let text = self.composer.text(cx);
+        if !caret_on_edge_row(self.composer.input.read(cx), true) {
             return;
         }
         self.seed_recall();
@@ -469,24 +599,10 @@ impl ChatView {
     }
 
     fn on_move_down(&mut self, _: &MoveDown, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(r) = self.composer.resume.as_mut() {
-            r.selected += 1;
-            cx.stop_propagation();
-            cx.notify();
+        if self.step_menu(true, cx) {
             return;
         }
-        if self.slash_open() {
-            let n = self.composer.slash.items.len();
-            self.composer.slash.selected = (self.composer.slash.selected + 1) % n;
-            cx.stop_propagation();
-            cx.notify();
-            return;
-        }
-        let (text, range) = {
-            let s = self.composer.input.read(cx);
-            (s.value().to_string(), s.selected_range())
-        };
-        if range.start != range.end || text.get(range.end..).is_none_or(|after| after.contains('\n')) {
+        if !caret_on_edge_row(self.composer.input.read(cx), false) {
             return;
         }
         if let Some(newer) = self.composer.recall.newer().map(str::to_string) {
@@ -590,8 +706,13 @@ impl ChatView {
                 } else {
                     let request = self.model.request_id("k");
                     if self.send(&ClientMessage::Commands { request: request.clone() }) {
-                        self.composer.skills_request = Some(request);
+                        self.composer.skills_request = Some(request.clone());
                         self.set_box("", window, cx);
+                        let task = cx.spawn(async move |this, cx| {
+                            cx.background_executor().timer(SKILLS_WAIT).await;
+                            let _ = this.update(cx, |this, cx| this.skills_timed_out(&request, cx));
+                        });
+                        self.composer.tasks.push(task);
                     }
                 }
             }
@@ -651,16 +772,54 @@ impl ChatView {
         self.after_model_change(cx);
     }
 
+    /// The reload asked for has had no answer: it is given up on, and a late answer is still taken as it comes.
+    pub(super) fn skills_timed_out(&mut self, request: &str, cx: &mut Context<Self>) {
+        if self.composer.skills_request.as_deref() == Some(request) {
+            self.composer.skills_request = None;
+            self.note(Tone::Error, "Timed out reloading skills.", cx);
+        }
+    }
+
     fn interrupt_or_send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.stop_mode(cx) {
+        let state = self.send_button(cx);
+        if state.disabled {
+            return;
+        }
+        if state.stop {
             self.send_line(Wire::interrupt());
         } else {
             self.submit(window, cx);
         }
     }
 
-    fn stop_mode(&self, cx: &App) -> bool {
-        matches!(self.model.state(), ChatState::Busy | ChatState::Waiting) && self.composer.text(cx).trim().is_empty() && self.composer.shelf.is_empty()
+    fn preparing(&self) -> bool {
+        self.composer.shelf.iter().any(|s| s.error.is_none() && s.payload.is_none())
+    }
+
+    pub(super) fn send_button(&self, cx: &App) -> SendState {
+        let nothing = self.composer.text(cx).trim().is_empty() && self.composer.shelf.is_empty();
+        send_state(self.model.state(), self.connected, nothing, self.preparing(), self.composer.resume.is_some())
+    }
+
+    pub(super) fn composer_status_text(&self) -> Option<String> {
+        let resuming = self.composer.resume.as_ref().is_some_and(|r| r.resuming.is_some());
+        composer_status(self.preparing(), resuming, self.composer.skills_request.is_some(), self.model.state(), self.model.exit_code(), self.connected)
+    }
+
+    /// A goal change on its way is over once the goal's status moves, and a task asked to stop is forgotten once it
+    /// has gone, so neither mark outlives what it was about.
+    pub(super) fn settle_marks(&mut self) {
+        let status = self.model.goal.as_ref().map(|g| g.status.as_str());
+        if self.composer.goal_busy.as_ref().is_some_and(|(_, at)| Some(at.as_str()) != status) {
+            self.composer.goal_busy = None;
+        }
+        let tasks = &self.model.bg_tasks;
+        self.composer.stopping.retain(|id| tasks.iter().any(|t| &t.id == id));
+    }
+
+    /// Attachments go to a host that has said what is in force (so it takes images) and a session still running.
+    pub(super) fn takes_attachments(&self) -> bool {
+        self.model.host_takes_images() && self.model.state() != ChatState::Ended
     }
 
     // ---- /resume ----
@@ -751,6 +910,9 @@ impl ChatView {
     }
 
     pub(super) fn prepare_image_bytes(&mut self, name: String, bytes: Vec<u8>, cx: &mut Context<Self>) {
+        if !self.takes_attachments() {
+            return;
+        }
         let size = bytes.len() as u64;
         let id = self.add_shot(AttachKind::Image, name, size);
         let job = cx.background_executor().spawn(async move {
@@ -783,6 +945,9 @@ impl ChatView {
     }
 
     pub(super) fn attach_paths(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        if !self.takes_attachments() {
+            return;
+        }
         let revision = self.model.stream.host_revision;
         let audio = self.model.catalog.audio;
         let mut refused: Vec<String> = Vec::new();
@@ -836,6 +1001,9 @@ impl ChatView {
     }
 
     fn pick_files(&mut self, cx: &mut Context<Self>) {
+        if !self.takes_attachments() {
+            return;
+        }
         let mut kinds = vec!["png", "jpg", "jpeg", "gif", "webp", "bmp", "pdf"];
         if self.model.catalog.audio {
             kinds.extend(["mp3", "wav", "m4a", "ogg", "flac", "aac", "webm"]);
@@ -898,12 +1066,22 @@ impl ChatView {
         if self.model.btw.visible() {
             bars.push(self.render_btw(p, cx));
         }
-        if self.composer.diff_open && diff_summary(&self.model.turn_diff).is_some() {
+        if let Some(summary) = diff_summary(&self.model.turn_diff).filter(|_| self.composer.diff_open) {
             let parsed = parse_unified_diff(&self.model.turn_diff);
             bars.push(
                 bar_shell(p)
-                    .child(div().text_xs().text_color(p.chat_fg3).child("Changes this turn"))
-                    .child(div().max_h(px(BAR_MOST)).child(diff_box("turn-diff", &parsed.view.lines, parsed.view.truncated, true, p)))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(div().flex_1().min_w_0().truncate().text_xs().text_color(p.chat_fg2).child(diff_bar_title(&summary)))
+                            .child(bar_close("diff-close", p).on_click(cx.listener(|this, _, _, cx| {
+                                this.composer.diff_open = false;
+                                cx.notify();
+                            }))),
+                    )
+                    .child(div().max_h(px(BAR_MOST * self.zoom)).child(diff_box("turn-diff", &parsed.view.lines, parsed.view.truncated, true, p)))
                     .into_any_element(),
             );
         }
@@ -940,12 +1118,13 @@ impl ChatView {
                     .flex()
                     .items_center()
                     .child(div().flex_1().text_xs().text_color(p.chat_fg3).child("Side questions"))
-                    .child(small_button("btw-dismiss", "×", p).on_click(cx.listener(|this, _, _, cx| {
+                    .child(bar_close("btw-dismiss", p).on_click(cx.listener(|this, _, _, cx| {
                         this.model.btw.dismiss();
                         cx.notify();
                     }))),
             )
-            .child(div().id("btw-scroll").max_h(px(BAR_MOST)).overflow_y_scroll().child(list))
+            .border_color(p.chat_accent)
+            .child(div().id("btw-scroll").max_h(px(BAR_MOST * self.zoom)).overflow_y_scroll().child(list))
             .into_any_element()
     }
 
@@ -954,7 +1133,10 @@ impl ChatView {
         if !summary.visible || self.composer.steps_dismissed == Some(self.model.steps_rev()) {
             return None;
         }
-        let items = &self.model.steps()?.items;
+        let steps = self.model.steps()?;
+        let items = &steps.items;
+        let explanation = steps.explanation.trim().to_string();
+        let open = self.composer.steps_open;
         let window = step_window(items, STEPS_SHOWN);
         let mut list = div().flex().flex_col().gap(px(2.));
         if window.earlier_count > 0 {
@@ -989,14 +1171,30 @@ impl ChatView {
                         .flex()
                         .items_center()
                         .gap_2()
-                        .child(div().text_xs().font_weight(FontWeight::MEDIUM).text_color(tone_color(summary.tone, p)).child(summary.badge.clone()))
-                        .child(div().min_w_0().flex_1().truncate().text_xs().text_color(p.chat_fg2).child(summary.headline.clone()))
-                        .child(small_button("steps-dismiss", "×", p).on_click(cx.listener(move |this, _, _, cx| {
+                        .child(
+                            div()
+                                .id("steps-toggle")
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .min_w_0()
+                                .flex_1()
+                                .cursor_pointer()
+                                .child(div().text_xs().text_color(p.chat_fg3).child(if open { "▾" } else { "▸" }))
+                                .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(tone_color(summary.tone, p)).child(summary.badge.clone()))
+                                .child(div().min_w_0().flex_1().truncate().text_xs().text_color(p.chat_fg2).child(summary.headline.clone()))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.composer.steps_open = !this.composer.steps_open;
+                                    cx.notify();
+                                })),
+                        )
+                        .child(bar_close("steps-dismiss", p).on_click(cx.listener(move |this, _, _, cx| {
                             this.composer.steps_dismissed = Some(rev);
                             cx.notify();
                         }))),
                 )
-                .child(list)
+                .when(open && !explanation.is_empty(), |d| d.child(div().text_xs().text_color(p.chat_fg2).child(explanation)))
+                .when(open, |d| d.child(list))
                 .into_any_element(),
         )
     }
@@ -1007,6 +1205,9 @@ impl ChatView {
         let meta = format_goal_meta(goal);
         let armed = self.composer.goal_clear_armed.is_some_and(|at| at.elapsed() < GOAL_CLEAR_ARMED);
         let open = self.composer.goal_open;
+        let busy = self.composer.goal_busy.as_ref().filter(|(_, at)| *at == goal.status).map(|(words, _)| words.clone());
+        let usable = self.connected && self.model.state() != ChatState::Ended && busy.is_none();
+        let status = goal.status.clone();
         let mut row = div()
             .flex()
             .items_center()
@@ -1027,20 +1228,39 @@ impl ChatView {
                         cx.notify();
                     })),
             );
-        if info.can_resume {
-            row = row.child(small_button("goal-resume", "Resume", p).on_click(cx.listener(|this, _, _, _| {
-                this.send_line(Wire::set_goal("active", None));
-            })));
+        if let Some(words) = &busy {
+            row = row.child(div().text_xs().text_color(p.chat_fg3).child(words.clone()));
         }
-        if info.can_pause {
-            row = row.child(small_button("goal-pause", "Pause", p).on_click(cx.listener(|this, _, _, _| {
-                this.send_line(Wire::set_goal("paused", None));
+        if info.can_resume && busy.is_none() {
+            let status = status.clone();
+            row = row.child(
+                super::blocks::primary_button("goal-resume", "Resume", p).text_xs().py(rems(0.125)).when(!usable, |d| d.opacity(0.45)).on_click(cx.listener(
+                    move |this, _, _, cx| {
+                        if this.goal_usable() && this.send_line(Wire::set_goal("active", None)) {
+                            this.composer.goal_busy = Some(("Resuming…".into(), status.clone()));
+                            cx.notify();
+                        }
+                    },
+                )),
+            );
+        }
+        if info.can_pause && busy.is_none() {
+            let status = status.clone();
+            row = row.child(small_button("goal-pause", "Pause", p).debug_selector(|| "chat-goal-pause".into()).when(!usable, |d| d.opacity(0.45)).on_click(cx.listener(move |this, _, _, cx| {
+                if this.goal_usable() && this.send_line(Wire::set_goal("paused", None)) {
+                    this.composer.goal_busy = Some(("Pausing…".into(), status.clone()));
+                    cx.notify();
+                }
             })));
         }
         row = row.child(
             small_button("goal-clear", if armed { "Confirm clear" } else { "Clear" }, p)
                 .when(armed, |d| d.border_color(p.chat_red).text_color(p.chat_red))
+                .when(!usable, |d| d.opacity(0.45))
                 .on_click(cx.listener(|this, _, _, cx| {
+                    if !this.goal_usable() {
+                        return;
+                    }
                     let armed = this.composer.goal_clear_armed.is_some_and(|at| at.elapsed() < GOAL_CLEAR_ARMED);
                     if armed {
                         this.composer.goal_clear_armed = None;
@@ -1062,6 +1282,12 @@ impl ChatView {
                 .when(!meta.is_empty(), |d| d.child(div().text_xs().text_color(p.chat_fg3).child(meta)))
                 .into_any_element(),
         )
+    }
+
+    /// The goal's buttons answer only on a live socket, a running session, and not while a change is on its way.
+    pub(super) fn goal_usable(&self) -> bool {
+        let busy = self.model.goal.as_ref().is_some_and(|g| self.composer.goal_busy.as_ref().is_some_and(|(_, at)| *at == g.status));
+        self.connected && self.model.state() != ChatState::Ended && !busy
     }
 
     fn render_tasks(&self, p: &DeckPalette, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -1096,10 +1322,22 @@ impl ChatView {
                             this.send(&message);
                         })))
                     })
-                    .child(small_button(SharedString::from(format!("task-{i}-stop")), "Stop", p).on_click(cx.listener(move |this, _, _, _| {
-                        let message = this.model.task_action("stop", &stop_id);
-                        this.send(&message);
-                    }))),
+                    .child({
+                        let spent = self.composer.stopping.contains(&t.id);
+                        small_button(SharedString::from(format!("task-{i}-stop")), if spent { "Stopping…" } else { "Stop" }, p)
+                            .debug_selector(move || format!("chat-task-stop-{i}"))
+                            .when(spent, |d| d.opacity(0.45).cursor_default())
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if this.composer.stopping.contains(&stop_id) {
+                                    return;
+                                }
+                                let message = this.model.task_action("stop", &stop_id);
+                                if this.send(&message) {
+                                    this.composer.stopping.insert(stop_id.clone());
+                                    cx.notify();
+                                }
+                            }))
+                    }),
             );
         }
         Some(bar_shell(p).child(div().text_xs().text_color(p.chat_fg3).child("Background tasks")).child(list).into_any_element())
@@ -1109,36 +1347,74 @@ impl ChatView {
         if self.composer.shelf.is_empty() {
             return None;
         }
-        let mut row = div().flex().flex_wrap().gap_2();
+        let z = self.zoom;
+        let mut row = div().flex().flex_wrap().gap_2().pt(px(6. * z));
         for shot in &self.composer.shelf {
             let id = shot.id;
-            let remove = small_button(SharedString::from(format!("shot-{id}-x")), "×", p).on_click(cx.listener(move |this, _, _, cx| {
-                this.composer.shelf.retain(|s| s.id != id);
-                cx.notify();
-            }));
+            let remove = div()
+                .id(SharedString::from(format!("shot-{id}-x")))
+                .debug_selector(move || format!("chat-shot-x-{id}"))
+                .absolute()
+                .top(px(-6. * z))
+                .right(px(-6. * z))
+                .size(px(18. * z))
+                .rounded_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(p.chat_fg)
+                .text_color(p.chat_bg)
+                .text_xs()
+                .cursor_pointer()
+                .hover(|s| s.opacity(0.85))
+                .child("×")
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.composer.shelf.retain(|s| s.id != id);
+                    cx.notify();
+                }));
             let body = match (&shot.preview, shot.kind) {
                 (Some(image), AttachKind::Image) => img(image.clone())
                     .id(SharedString::from(format!("shot-{id}-img")))
-                    .size(px(56.))
-                    .rounded_md()
+                    .h(px(64. * z))
+                    .max_w(px(160. * z))
+                    .rounded(px(8. * z))
                     .object_fit(ObjectFit::Cover)
                     .into_any_element(),
                 _ => {
-                    let label = match shot.kind {
-                        AttachKind::Image => "IMAGE",
-                        AttachKind::Pdf => "PDF",
-                        AttachKind::Audio => "AUDIO",
+                    let (label, tint) = match shot.kind {
+                        AttachKind::Image => ("IMAGE", p.chat_fg3),
+                        AttachKind::Pdf => ("PDF", p.chat_red),
+                        AttachKind::Audio => ("AUDIO", p.chat_fg3),
                     };
                     let name = if shot.name.is_empty() { "pasted image".to_string() } else { shot.name.clone() };
                     div()
                         .flex()
-                        .flex_col()
+                        .items_center()
+                        .gap_2()
+                        .h(px(64. * z))
                         .px_2()
-                        .py_1()
-                        .max_w(px(220.))
-                        .child(div().text_xs().font_weight(FontWeight::MEDIUM).text_color(p.chat_fg3).child(label))
-                        .child(div().text_xs().truncate().child(name))
-                        .child(div().text_xs().text_color(p.chat_fg3).child(file_size_label(shot.size)))
+                        .max_w(px(220. * z))
+                        .child(
+                            div()
+                                .debug_selector(move || format!("chat-shot-badge-{id}"))
+                                .flex_none()
+                                .px(px(6. * z))
+                                .py(px(2. * z))
+                                .rounded(px(4. * z))
+                                .bg(with_alpha(tint, 0.15))
+                                .text_color(tint)
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(label),
+                        )
+                        .child(
+                            div()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .child(div().text_xs().truncate().child(name))
+                                .child(div().text_xs().text_color(p.chat_fg3).child(file_size_label(shot.size))),
+                        )
                         .into_any_element()
                 }
             };
@@ -1151,15 +1427,15 @@ impl ChatView {
             };
             row = row.child(
                 div()
+                    .relative()
                     .flex()
-                    .items_start()
-                    .gap_1()
-                    .p_1()
-                    .rounded_md()
+                    .flex_col()
+                    .rounded(px(8. * z))
                     .border_1()
-                    .border_color(if shot.error.is_some() { p.chat_red } else { p.chat_line })
+                    .border_color(if shot.error.is_some() { p.chat_red } else { p.chat_edge })
                     .bg(p.chat_raised)
-                    .child(div().flex().flex_col().child(body).when_some(status, |d, (t, c)| d.child(div().max_w(px(220.)).text_xs().text_color(c).child(t))))
+                    .child(body)
+                    .when_some(status, |d, (t, c)| d.child(div().px_1().max_w(px(220. * z)).text_xs().text_color(c).child(t)))
                     .child(remove),
             );
         }
@@ -1170,7 +1446,7 @@ impl ChatView {
         if let Some(r) = &self.composer.resume {
             let choices = self.resume_choices(cx);
             let now = now_ms();
-            let mut list = div().id("resume-list").max_h(px(280.)).overflow_y_scroll().flex().flex_col();
+            let mut list = div().id("resume-list").max_h(px(280. * self.zoom)).overflow_y_scroll().track_scroll(&self.composer.menu_scroll).flex().flex_col();
             match &r.sessions {
                 None => list = list.child(div().px_3().py_2().text_xs().text_color(p.chat_fg3).child("Loading conversations…")),
                 Some(_) if choices.is_empty() => list = list.child(div().px_3().py_2().text_xs().text_color(p.chat_fg3).child("No conversations match")),
@@ -1190,8 +1466,9 @@ impl ChatView {
                                 .py_1()
                                 .text_sm()
                                 .cursor_pointer()
-                                .when(i == selected, |d| d.bg(p.chat_tint))
-                                .hover(|s| s.bg(p.chat_over))
+                                .rounded(rems(0.375))
+                                .when(i == selected, |d| d.bg(p.chat_tint_strong))
+                                .hover(|s| s.bg(p.chat_tint))
                                 .child(div().min_w_0().flex_1().truncate().child(title))
                                 .when(current, |d| d.child(div().text_xs().text_color(p.chat_fg3).child("open here")))
                                 .when(s.live && !current, |d| d.child(div().px_2().rounded_full().border_1().border_color(p.chat_amber).text_xs().text_color(p.chat_amber).child("open in another session")))
@@ -1209,7 +1486,21 @@ impl ChatView {
             }
             return Some(
                 self.menu_shell(p)
-                    .child(div().px_3().py_1().text_xs().text_color(p.chat_fg3).child("Resume a conversation — type to filter, Enter to open, Esc to close"))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .px_3()
+                            .py_1()
+                            .child(div().flex_1().min_w_0().truncate().text_xs().text_color(p.chat_fg3).child("Resume a conversation — type to filter, Enter to open"))
+                            .child(super::blocks::plain_button("resume-close", "Close", p).debug_selector(|| "chat-resume-close".into()).text_xs().on_click(cx.listener(|this, _, window, cx| {
+                                this.composer.resume = None;
+                                this.set_box("", window, cx);
+                                this.focus_composer(window, cx);
+                                cx.notify();
+                            }))),
+                    )
                     .child(list)
                     .into_any_element(),
             );
@@ -1217,7 +1508,7 @@ impl ChatView {
         if !self.slash_open() {
             return None;
         }
-        let mut list = div().id("slash-list").max_h(px(280.)).overflow_y_scroll().flex().flex_col();
+        let mut list = div().id("slash-list").max_h(px(280. * self.zoom)).overflow_y_scroll().track_scroll(&self.composer.menu_scroll).flex().flex_col();
         for (i, c) in self.composer.slash.items.iter().enumerate() {
             let selected = i == self.composer.slash.selected;
             list = list.child(
@@ -1229,8 +1520,9 @@ impl ChatView {
                     .px_3()
                     .py_1()
                     .cursor_pointer()
-                    .when(selected, |d| d.bg(p.chat_tint))
-                    .hover(|s| s.bg(p.chat_over))
+                    .rounded(rems(0.375))
+                    .when(selected, |d| d.bg(p.chat_tint_strong))
+                    .hover(|s| s.bg(p.chat_tint))
                     .child(div().text_sm().font_family(mono_font()).text_color(p.chat_fg).child(format!("/{}", c.name)))
                     .when(!c.hint.is_empty(), |d| d.child(div().text_xs().font_family(mono_font()).text_color(p.chat_fg3).child(c.hint.clone())))
                     .child(div().min_w_0().flex_1().truncate().text_xs().text_color(p.chat_fg2).child(c.description.clone()))
@@ -1252,11 +1544,11 @@ impl ChatView {
             .mb_1()
             .flex()
             .flex_col()
-            .py_1()
-            .rounded_md()
+            .p_1()
+            .rounded(rems(0.75))
             .border_1()
             .border_color(p.chat_edge)
-            .bg(p.chat_raised)
+            .bg(p.chat_over)
             .shadow_lg()
             .occlude()
     }
@@ -1316,25 +1608,80 @@ impl ChatView {
             .children(self.render_picker(p, cx))
     }
 
-    fn render_controls(&self, p: &DeckPalette, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    /// The model's entry, its effort list and the mode list, as the pickers offer them.
+    pub(super) fn picker_rows(&self, kind: PickerKind) -> (Vec<PickerRow>, String) {
         let catalog = &self.model.catalog;
         let settings = &self.model.settings;
         let entry = catalog.model_in_force(&settings.model, &self.composer.picked_model);
+        match kind {
+            PickerKind::Model => {
+                let current = entry.map(|m| m.value.clone()).unwrap_or_else(|| if settings.model.is_empty() { self.model.model().to_string() } else { settings.model.clone() });
+                let mut last_group = String::new();
+                let mut rows = Vec::new();
+                for m in &catalog.models {
+                    let label = model_label(&m.value, &m.name);
+                    let heading = (label.group != last_group && !label.group.is_empty()).then(|| label.group.clone());
+                    last_group = label.group.clone();
+                    rows.push(PickerRow { heading, value: m.value.clone(), label: label.label, description: m.description.clone(), on: m.value == current });
+                }
+                (with_current(rows, &current), current)
+            }
+            PickerKind::Effort => {
+                let efforts: Vec<String> = entry.filter(|m| !m.efforts.is_empty()).map(|m| m.efforts.clone()).unwrap_or_else(|| EFFORTS.iter().map(|e| e.to_string()).collect());
+                let rows = efforts.into_iter().map(|e| PickerRow { heading: None, on: e == settings.effort, label: e.clone(), value: e, description: String::new() }).collect();
+                (with_current(rows, &settings.effort), settings.effort.clone())
+            }
+            PickerKind::Mode => {
+                let modes = if catalog.modes.is_empty() { claude_modes() } else { catalog.modes.clone() };
+                let rows = modes
+                    .into_iter()
+                    .filter(|m| m.value != "bypassPermissions" || settings.resume == "bypassPermissions" || settings.mode == "bypassPermissions")
+                    .map(|m| PickerRow { heading: None, on: m.value == settings.mode, value: m.value, label: m.label, description: String::new() })
+                    .collect();
+                (with_current(rows, &settings.mode), settings.mode.clone())
+            }
+        }
+    }
+
+    fn picker_shows(&self, kind: PickerKind) -> bool {
+        let (rows, current) = self.picker_rows(kind);
+        picker_visible(self.model.host_takes_images(), self.model.state() == ChatState::Ended, rows.len(), &current)
+    }
+
+    fn render_controls(&self, p: &DeckPalette, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let catalog = &self.model.catalog;
+        let settings = &self.model.settings;
+        let z = self.zoom;
+        let entry = catalog.model_in_force(&settings.model, &self.composer.picked_model);
         let model_text = entry
             .map(|m| short_model(&model_label(&m.value, &m.name).label))
+            .or_else(|| (!settings.model.is_empty()).then(|| short_model(&settings.model)))
             .or_else(|| (!self.model.model().is_empty()).then(|| short_model(self.model.model())))
             .unwrap_or_else(|| "Model".into());
+        let model_tip = entry.map(|m| m.description.clone()).unwrap_or_default();
         let effort_text = if settings.effort.is_empty() { "Effort".to_string() } else { settings.effort.clone() };
         let modes = if catalog.modes.is_empty() { claude_modes() } else { catalog.modes.clone() };
         let mode_text = modes.iter().find(|m| m.value == settings.mode).map_or_else(|| if settings.mode.is_empty() { "Mode".to_string() } else { settings.mode.clone() }, |m| m.label.clone());
         let can_pick = self.connected && self.model.state() != ChatState::Ended;
-        let picker_button = |id: &'static str, text: String, kind: PickerKind| {
-            pill(id, format!("{text} ▾"), p.chat_fg2, p).when(can_pick, |d| {
-                d.cursor_pointer().hover(|s| s.bg(p.chat_over)).on_click(cx.listener(move |this, _, _, cx| {
-                    this.composer.picker = if this.composer.picker == Some(kind) { None } else { Some(kind) };
-                    cx.notify();
-                }))
-            })
+        let picker_button = |id: &'static str, text: String, kind: PickerKind, tip: String| {
+            div()
+                .id(id)
+                .debug_selector(move || id.to_string())
+                .px(rems(0.5))
+                .py(rems(0.25))
+                .rounded(rems(0.375))
+                .text_size(rems(0.875))
+                .text_color(p.chat_fg2)
+                .whitespace_nowrap()
+                .when(self.composer.picker == Some(kind), |d| d.bg(p.chat_tint))
+                .child(format!("{text} ▾"))
+                .when(!tip.is_empty(), |d| d.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx)))
+                .when(can_pick, |d| {
+                    d.cursor_pointer().hover(|s| s.bg(p.chat_tint).text_color(p.chat_fg)).on_click(cx.listener(move |this, _, _, cx| {
+                        this.composer.picker = if this.composer.picker == Some(kind) { None } else { Some(kind) };
+                        cx.notify();
+                    }))
+                })
         };
         let ctx = format_context_pill(self.model.usage.as_ref());
         let rate = format_rate_limits_pill(self.model.rate_limits.as_ref(), |secs| {
@@ -1343,30 +1690,44 @@ impl ChatView {
         });
         let diff = diff_summary(&self.model.turn_diff);
         let queued = self.model.queue_count;
-        let stop = self.stop_mode(cx);
+        let send = self.send_button(cx);
+        let status = self.composer_status_text();
+        let urgent = matches!(status.as_deref(), Some("Answer required" | "Reconnecting…"));
         let show_bg = catalog.bg_tasks && self.connected && self.model.state() == ChatState::Busy;
+        let (fill, ink) = if send.stop { (p.chat_tint, p.chat_fg) } else { (p.chat_accent, p.chat_onaccent) };
 
         div()
             .flex()
             .flex_wrap()
             .items_center()
             .gap_1()
-            .child(
-                pill("chat-attach", "+", p.chat_fg, p)
-                    .cursor_pointer()
-                    .hover(|s| s.bg(p.chat_over))
-                    .tooltip(|window, cx| Tooltip::new("Attach images, PDFs or audio (or drop them here)").build(window, cx))
-                    .on_click(cx.listener(|this, _, _, cx| this.pick_files(cx))),
-            )
-            .when(!catalog.models.is_empty() || !self.model.model().is_empty(), |d| d.child(picker_button("chat-model", model_text, PickerKind::Model)))
-            .child(picker_button("chat-effort", effort_text, PickerKind::Effort))
-            .child(picker_button("chat-mode", mode_text, PickerKind::Mode))
+            .when(self.takes_attachments(), |d| {
+                d.child(
+                    div()
+                        .id("chat-attach")
+                        .debug_selector(|| "chat-attach".into())
+                        .size(px(30. * z))
+                        .rounded(px(8. * z))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_color(p.chat_fg2)
+                        .cursor_pointer()
+                        .hover(|s| s.bg(p.chat_tint).text_color(p.chat_fg))
+                        .child("+")
+                        .tooltip(|window, cx| Tooltip::new("Attach images, PDFs or audio (or drop them here)").build(window, cx))
+                        .on_click(cx.listener(|this, _, _, cx| this.pick_files(cx))),
+                )
+            })
+            .when(self.picker_shows(PickerKind::Model), |d| d.child(picker_button("chat-model", model_text, PickerKind::Model, model_tip)))
+            .when(self.picker_shows(PickerKind::Effort), |d| d.child(picker_button("chat-effort", effort_text, PickerKind::Effort, String::new())))
+            .when(self.picker_shows(PickerKind::Mode), |d| d.child(picker_button("chat-mode", mode_text, PickerKind::Mode, String::new())))
             .when_some(diff, |d, s| {
                 d.child(
                     pill("chat-diff", s.label(), p.chat_fg2, p)
                         .cursor_pointer()
                         .when(self.composer.diff_open, |d| d.bg(p.chat_tint))
-                        .hover(|s| s.bg(p.chat_over))
+                        .hover(|s| s.bg(p.chat_tint))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.composer.diff_open = !this.composer.diff_open;
                             cx.notify();
@@ -1378,7 +1739,7 @@ impl ChatView {
                 d.child(
                     pill("chat-bg", "Background", p.chat_fg2, p)
                         .cursor_pointer()
-                        .hover(|s| s.bg(p.chat_over))
+                        .hover(|s| s.bg(p.chat_tint))
                         .tooltip(|window, cx| Tooltip::new("Send the running foreground command or agent to the background").build(window, cx))
                         .on_click(cx.listener(|this, _, _, _| {
                             let message = this.model.task_action("background", "");
@@ -1395,20 +1756,33 @@ impl ChatView {
                 let tip = r.title.clone();
                 d.child(pill("chat-rate", r.text, tone_color(r.tone, p), p).tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx)))
             })
+            .when_some(status, |d, words| {
+                d.child(
+                    div()
+                        .debug_selector(|| "chat-composer-status".into())
+                        .px_1()
+                        .text_xs()
+                        .whitespace_nowrap()
+                        .text_color(if urgent { p.chat_amber } else { p.chat_fg3 })
+                        .child(words),
+                )
+            })
             .child(
                 div()
                     .id("chat-send")
-                    .size(px(30.))
-                    .rounded_full()
+                    .debug_selector(|| "chat-send".into())
+                    .size(px(34. * z))
+                    .rounded(px(8. * z))
                     .flex()
                     .items_center()
                     .justify_center()
-                    .bg(if stop { p.chat_red } else { p.chat_accent })
-                    .text_color(p.chat_onaccent)
-                    .cursor_pointer()
-                    .hover(|s| s.opacity(0.9))
-                    .child(if stop { "■" } else { "↑" })
-                    .tooltip(move |window, cx| Tooltip::new(if stop { "Stop (Esc)" } else { "Send (Enter)" }).build(window, cx))
+                    .bg(fill)
+                    .text_color(ink)
+                    .when(send.stop, |d| d.border_1().border_color(p.chat_edge))
+                    .when(send.disabled, |d| d.opacity(0.45).cursor_default())
+                    .when(!send.disabled, |d| d.cursor_pointer().hover(|s| s.opacity(0.9)))
+                    .child(if send.stop { "■" } else { "↑" })
+                    .tooltip(move |window, cx| Tooltip::new(if send.stop { "Stop (Esc)" } else { "Send (Enter)" }).build(window, cx))
                     .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
                     .on_click(cx.listener(|this, _, window, cx| this.interrupt_or_send(window, cx))),
             )
@@ -1416,54 +1790,29 @@ impl ChatView {
 
     fn render_picker(&self, p: &DeckPalette, cx: &mut Context<Self>) -> Option<AnyElement> {
         let kind = self.composer.picker?;
-        let catalog = &self.model.catalog;
-        let settings = &self.model.settings;
-        let mut rows: Vec<(Option<String>, String, String, bool)> = Vec::new();
-        match kind {
-            PickerKind::Model => {
-                let current = catalog.model_in_force(&settings.model, &self.composer.picked_model).map(|m| m.value.clone()).unwrap_or_default();
-                let mut last_group = String::new();
-                for m in &catalog.models {
-                    let label = model_label(&m.value, &m.name);
-                    let heading = (label.group != last_group && !label.group.is_empty()).then(|| label.group.clone());
-                    last_group = label.group.clone();
-                    rows.push((heading, m.value.clone(), label.label, m.value == current));
-                }
-            }
-            PickerKind::Effort => {
-                let entry = catalog.model_in_force(&settings.model, &self.composer.picked_model);
-                let efforts: Vec<String> = entry.filter(|m| !m.efforts.is_empty()).map(|m| m.efforts.clone()).unwrap_or_else(|| EFFORTS.iter().map(|e| e.to_string()).collect());
-                for e in efforts {
-                    let on = e == settings.effort;
-                    rows.push((None, e.clone(), e, on));
-                }
-            }
-            PickerKind::Mode => {
-                let modes = if catalog.modes.is_empty() { claude_modes() } else { catalog.modes.clone() };
-                for m in modes.into_iter().filter(|m| m.value != "bypassPermissions" || settings.resume == "bypassPermissions" || settings.mode == "bypassPermissions") {
-                    let on = m.value == settings.mode;
-                    rows.push((None, m.value, m.label, on));
-                }
-            }
-        }
-        let mut list = div().id("picker-list").max_h(px(320.)).overflow_y_scroll().flex().flex_col();
-        for (i, (heading, value, label, on)) in rows.into_iter().enumerate() {
+        let (rows, _) = self.picker_rows(kind);
+        let mut list = div().id("picker-list").max_h(px(320. * self.zoom)).overflow_y_scroll().flex().flex_col();
+        for (i, row) in rows.into_iter().enumerate() {
+            let PickerRow { heading, value, label, description, on } = row;
             if let Some(h) = heading {
                 list = list.child(div().px_3().pt_2().pb_1().text_xs().font_weight(FontWeight::MEDIUM).text_color(p.chat_fg3).child(h));
             }
             list = list.child(
                 div()
                     .id(SharedString::from(format!("picker-{i}")))
+                    .debug_selector(move || format!("chat-picker-{i}"))
                     .flex()
                     .gap_2()
                     .px_3()
                     .py_1()
+                    .rounded(rems(0.375))
                     .text_sm()
                     .cursor_pointer()
-                    .when(on, |d| d.bg(p.chat_tint))
-                    .hover(|s| s.bg(p.chat_over))
-                    .child(div().w(px(12.)).text_color(p.chat_accent).child(if on { "✓" } else { "" }))
+                    .when(on, |d| d.bg(p.chat_tint_strong))
+                    .hover(|s| s.bg(p.chat_tint))
+                    .child(div().w(px(12. * self.zoom)).text_color(p.chat_accent).child(if on { "✓" } else { "" }))
                     .child(label)
+                    .when(!description.is_empty(), |d| d.tooltip(move |window, cx| Tooltip::new(description.clone()).build(window, cx)))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         let line = match kind {
                             PickerKind::Model => {
@@ -1557,6 +1906,79 @@ mod tests {
         assert_eq!(AttachKind::for_path(Path::new("x.m4a")), Some(AttachKind::Audio));
         assert_eq!(AttachKind::for_path(Path::new("x.jpeg")), Some(AttachKind::Image));
         assert_eq!(AttachKind::for_path(Path::new("x.exe")), None);
+    }
+
+    #[test]
+    fn the_composer_says_the_most_pressing_thing_first() {
+        use ChatState::*;
+        assert_eq!(composer_status(true, true, true, Waiting, None, false).as_deref(), Some("Preparing image…"));
+        assert_eq!(composer_status(false, true, true, Waiting, None, false).as_deref(), Some("Resuming…"));
+        assert_eq!(composer_status(false, false, true, Waiting, None, false).as_deref(), Some("Reloading skills…"));
+        assert_eq!(composer_status(false, false, false, Waiting, None, false).as_deref(), Some("Reconnecting…"), "a dropped socket outranks a question");
+        assert_eq!(composer_status(false, false, false, Waiting, None, true).as_deref(), Some("Answer required"));
+        assert_eq!(composer_status(false, false, false, Ended, Some(3), false).as_deref(), Some("Session ended (exit 3)"), "an ended session is not reconnecting");
+        assert_eq!(composer_status(false, false, false, Ended, None, true).as_deref(), Some("Session ended"));
+        assert_eq!(composer_status(false, false, false, Busy, None, true), None);
+        assert_eq!(composer_status(false, false, false, Idle, None, true), None);
+    }
+
+    #[test]
+    fn send_stops_only_a_running_turn_with_nothing_typed_and_is_dead_when_it_could_not_send() {
+        use ChatState::*;
+        let s = |state, connected, nothing, preparing, picking| send_state(state, connected, nothing, preparing, picking);
+        assert_eq!(s(Busy, true, true, false, false), SendState { stop: true, disabled: false });
+        assert_eq!(s(Busy, true, false, false, false), SendState { stop: false, disabled: false }, "typed words are sent into the turn");
+        assert_eq!(s(Waiting, true, true, false, false), SendState { stop: false, disabled: true }, "a question is answered on its card");
+        assert_eq!(s(Idle, true, true, false, false), SendState { stop: false, disabled: true });
+        assert_eq!(s(Idle, true, false, false, false), SendState { stop: false, disabled: false });
+        assert_eq!(s(Busy, false, true, false, false), SendState { stop: false, disabled: true }, "nothing reaches a closed socket");
+        assert_eq!(s(Idle, true, false, true, false), SendState { stop: false, disabled: true }, "an image still being prepared");
+        assert_eq!(s(Idle, true, false, false, true), SendState { stop: false, disabled: true }, "the /resume picker owns Enter");
+        assert_eq!(s(Ended, true, false, false, false), SendState { stop: false, disabled: true });
+    }
+
+    #[test]
+    fn enter_runs_a_command_that_needs_nothing_more_and_completes_one_that_does() {
+        let cmd = |name: &str, hint: &str, bare: bool| SlashCommand { name: name.into(), description: String::new(), hint: hint.into(), bare };
+        assert!(slash_runs(&cmd("compact", "", false), "/comp"), "takes no argument");
+        assert!(slash_runs(&cmd("model", "<name>", true), "/mo"), "runnable bare");
+        assert!(slash_runs(&cmd("rename", "<name>", false), "/rename "), "typed in full");
+        assert!(slash_runs(&cmd("resume", "<id>", false), "/res"), "opens the picker");
+        assert!(!slash_runs(&cmd("rename", "<name>", false), "/ren"), "wants its argument");
+    }
+
+    #[test]
+    fn pickers_wait_for_the_settings_and_go_when_the_session_ends() {
+        assert!(!picker_visible(false, false, 5, "x"), "nothing said yet about what is in force");
+        assert!(!picker_visible(true, true, 5, "x"), "ended");
+        assert!(!picker_visible(true, false, 0, ""), "nothing to offer and nothing to show");
+        assert!(picker_visible(true, false, 0, "custom"), "what is in force is still shown");
+        assert!(picker_visible(true, false, 3, ""));
+    }
+
+    #[test]
+    fn menus_go_round_both_ways() {
+        assert_eq!(step_wrapped(0, 3, true), 1);
+        assert_eq!(step_wrapped(2, 3, true), 0);
+        assert_eq!(step_wrapped(0, 3, false), 2);
+        assert_eq!(step_wrapped(9, 3, false), 1, "a selection past the end counts as the last");
+        assert_eq!(step_wrapped(0, 0, true), 0);
+    }
+
+    #[test]
+    fn a_picker_always_offers_what_is_in_force() {
+        let row = |v: &str, on: bool| PickerRow { heading: None, value: v.into(), label: v.into(), description: String::new(), on };
+        let rows = with_current(vec![row("low", false), row("high", false)], "xhigh");
+        assert_eq!(rows[0], row("xhigh", true), "the value the list does not have comes first, ticked");
+        assert_eq!(rows.len(), 3);
+        assert_eq!(with_current(vec![row("low", true)], "low").len(), 1, "a listed value is not repeated");
+        assert_eq!(with_current(vec![row("low", false)], "").len(), 1, "nothing in force adds nothing");
+    }
+
+    #[test]
+    fn the_turn_diff_bar_counts_files_and_lines() {
+        assert_eq!(diff_bar_title(&DiffSummary { files: 1, added: 2, removed: 0 }), "Turn diff · 1 file (+2 -0)");
+        assert_eq!(diff_bar_title(&DiffSummary { files: 3, added: 10, removed: 4 }), "Turn diff · 3 files (+10 -4)");
     }
 
     #[test]
