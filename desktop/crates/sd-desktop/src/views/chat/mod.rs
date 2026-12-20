@@ -1048,6 +1048,60 @@ mod tests {
         );
     }
 
+    fn selector(text: String) -> &'static str {
+        Box::leak(text.into_boxed_str())
+    }
+
+    #[test]
+    fn a_user_messages_hover_actions_take_no_room_of_their_own() {
+        let mut app = TestAppContext::single();
+        let (_sent, _state, chat, cx) = wide_chat(&mut app, sd_protocol::Settings::default());
+        let key = chat.update(cx, |chat, cx| {
+            chat.model.ingest_durable_line(&serde_json::json!({ "type": "user", "isReplay": true, "message": { "role": "user", "content": "hello there" } }));
+            chat.after_model_change(cx);
+            chat.model.items().last().expect("the message is kept").key
+        });
+        frame(cx);
+        let row = cx.debug_bounds("chat-row-1").expect("the message is drawn");
+        let bubble = cx.debug_bounds(selector(format!("chat-user-bubble-{key}"))).expect("the bubble is drawn");
+        let actions = cx.debug_bounds(selector(format!("chat-user-actions-{key}"))).expect("the actions are laid out while hidden");
+        assert_eq!(row.size.height, bubble.size.height, "the row is as tall as its bubble: the actions add nothing below it");
+        assert!(actions.right() <= bubble.left() + px(0.5), "the actions sit beside the bubble, not over it: {actions:?} {bubble:?}");
+        assert!(actions.bottom() <= bubble.bottom() + px(0.5) && actions.top() >= row.top() - px(0.5), "{actions:?} {row:?}");
+        assert!(actions.left() >= row.left(), "the actions stay inside the row: {actions:?} {row:?}");
+    }
+
+    #[test]
+    fn a_question_sent_and_not_yet_answered_keeps_its_options_and_a_click_on_one_does_nothing() {
+        let mut app = TestAppContext::single();
+        let (chat, cx) = chat_window(&mut app);
+        let sent = Arc::new(Mutex::new(Vec::<String>::new()));
+        chat.update(cx, |chat, cx| {
+            let sink = sent.clone();
+            chat.callbacks.send_host_json = Arc::new(move |line| sink.lock().unwrap().push(line));
+            chat.connected = true;
+            chat.ask_question("q-r9", "q-t9", cx);
+            chat.asks.sent.insert("q-r9".into());
+            cx.notify();
+        });
+        frame(cx);
+        let option = cx.debug_bounds("chat-ask-option-q-t9-0-0").expect("a sent card still shows what could be picked");
+        cx.simulate_click(option.center(), gpui_kit::Modifiers::default());
+        frame(cx);
+        assert!(sent.lock().unwrap().is_empty(), "a spent card answers nothing");
+        assert!(chat.read_with(cx, |chat, _| chat.asks.picks.get("q-t9").is_none_or(|p| p.iter().all(|p| p.options.is_empty()))));
+
+        chat.update(cx, |chat, cx| {
+            chat.asks.sent.clear();
+            cx.notify();
+        });
+        frame(cx);
+        let option = cx.debug_bounds("chat-ask-option-q-t9-0-0").expect("the live card shows its options");
+        cx.simulate_click(option.center(), gpui_kit::Modifiers::default());
+        frame(cx);
+        assert_eq!(sent.lock().unwrap().len(), 1, "control: a live card's single question is answered by a click");
+    }
+
     fn frame(cx: &mut gpui_test::VisualTestContext) {
         cx.run_until_parked();
         cx.update(|window, cx| {

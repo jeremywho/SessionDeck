@@ -50,7 +50,7 @@ fn hex(v: u32) -> Hsla {
     rgb(v).into()
 }
 
-fn with_alpha(c: Hsla, a: f32) -> Hsla {
+pub(crate) fn with_alpha(c: Hsla, a: f32) -> Hsla {
     Hsla { a, ..c }
 }
 
@@ -269,6 +269,10 @@ pub fn apply_theme(dark: bool, window: Option<&mut Window>, cx: &mut App) -> Dec
         c.list_hover = p.row_hover;
         c.list_active = p.row_front;
         c.selection = with_alpha(p.chat_accent, 0.38);
+        c.link = p.chat_accent;
+        c.table_head = gpui_kit::transparent_black();
+        c.table_head_foreground = p.chat_fg2;
+        c.table_hover = p.chat_tint;
         c.scrollbar_thumb = with_alpha(p.fg, 0.22);
     });
     cx.set_global(p);
@@ -387,6 +391,22 @@ mod tests {
         assert_eq!(to_hex(l.row_hover), 0xE8F0FC);
         assert!((d.chat_tint.a - 0.09).abs() < f32::EPSILON);
         assert!((l.diff_add_bg.a - 0.12).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn rich_text_takes_the_chat_link_and_a_header_row_with_no_fill() {
+        let app = gpui_test::TestAppContext::single();
+        app.update(gpui_kit::init);
+        for dark in [true, false] {
+            let (p, colors) = app.update(|cx| {
+                let p = apply_theme(dark, None, cx);
+                (p, Theme::global(cx).colors)
+            });
+            assert_eq!(colors.link, p.chat_accent);
+            assert_eq!(colors.table_head, gpui_kit::transparent_black());
+            assert_eq!(colors.table_head_foreground, p.chat_fg2);
+            assert_eq!(colors.table_hover, p.chat_tint);
+        }
     }
 
     #[test]

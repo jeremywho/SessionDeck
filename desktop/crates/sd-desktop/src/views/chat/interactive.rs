@@ -3,7 +3,7 @@ use std::collections::{HashMap, HashSet};
 use gpui_kit::component::Sizable;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::prelude::*;
-use gpui_kit::{AnyElement, App, Entity, Focusable as _, FontWeight, SharedString, Subscription, Window, div, px};
+use gpui_kit::{AnyElement, App, Entity, Focusable as _, FontWeight, SharedString, Subscription, Window, div, px, rems};
 use sd_chat_core::display::{AlwaysOffer, Interaction, ToolView};
 use sd_chat_core::model::{ChatModel, Decision, Guardian, ItemBody, ReqIdx, ToolIdx};
 use sd_chat_core::wire::{Wire, claude_modes};
@@ -14,7 +14,6 @@ use super::blocks::{plain_button, primary_button, small_button};
 use crate::theme::DeckPalette;
 
 const KEEP_PLANNING: &str = "The user wants to keep planning. Ask what to change, or revise the plan.";
-const RECOMMENDED: &str = "(Recommended)";
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(super) struct Pick {
@@ -210,42 +209,35 @@ impl ChatView {
         let mut row = div().flex().flex_wrap().gap_2();
         row = row.child(
             primary_button(SharedString::from(format!("perm-{id}-allow")), "Allow", p)
-                .when(spent, |d| d.opacity(0.5))
+                .when(spent, |d| d.opacity(0.45))
                 .on_click(cx.listener(move |this, _, _, cx| this.answer_request(&allow_id, |r| Wire::allow(r, None, &[], None), cx))),
         );
         if let Some(offer) = always {
             row = row.child(
                 plain_button(SharedString::from(format!("perm-{id}-always")), offer.label.clone(), p)
-                    .when(spent, |d| d.opacity(0.5))
+                    .when(spent, |d| d.opacity(0.45))
                     .on_click(cx.listener(move |this, _, _, cx| this.answer_request(&always_id, |r| Wire::allow(r, None, &r.suggestions, None), cx))),
             );
         }
         row = row.child(
             plain_button(SharedString::from(format!("perm-{id}-deny")), "Deny", p)
-                .when(spent, |d| d.opacity(0.5))
+                .when(spent, |d| d.opacity(0.45))
                 .on_click(cx.listener(move |this, _, _, cx| this.answer_request(&deny_id, |r| Wire::deny(r, None), cx))),
         );
-        div()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .p_3()
-            .rounded_lg()
-            .border_1()
-            .border_color(p.chat_amber)
-            .bg(p.chat_raised)
-            .child(div().text_sm().font_weight(FontWeight::MEDIUM).child("Permission required"))
-            .when(!req.description.is_empty(), |d| d.child(div().text_sm().text_color(p.chat_fg2).child(req.description.clone())))
+        card_shell(p, CardEdge::Edge)
+            .debug_selector(move || format!("chat-perm-{id}"))
+            .child(div().font_weight(FontWeight::SEMIBOLD).child("Permission required"))
+            .when(!req.description.is_empty(), |d| d.child(div().text_color(p.chat_fg2).child(req.description.clone())))
             .when_some(always.filter(|a| !a.detail.is_empty()), |d, a| {
                 d.child(
                     div()
                         .flex()
                         .flex_col()
                         .gap_1()
-                        .text_xs()
-                        .text_color(p.chat_fg3)
+                        .text_size(rems(0.9))
+                        .text_color(p.chat_fg2)
                         .child(format!("{} covers", a.label))
-                        .child(div().font_family(crate::theme::mono_font()).text_color(p.chat_fg2).child(a.detail.clone())),
+                        .child(div().font_family(crate::theme::mono_font()).text_color(p.chat_fg).child(a.detail.clone())),
                 )
             })
             .child(row)
@@ -263,22 +255,18 @@ impl ChatView {
         let spent_key = format!("guardian:{}", g.review_id);
         let spent = self.asks.sent.contains(&spent_key);
         let review = g.review_id.clone();
-        div()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .p_3()
-            .rounded_lg()
-            .border_1()
-            .border_color(p.chat_amber)
-            .bg(p.chat_raised)
-            .child(div().text_sm().font_weight(FontWeight::MEDIUM).text_color(p.chat_amber).child(head))
-            .when(!g.rationale.is_empty(), |d| d.child(div().text_sm().text_color(p.chat_fg2).child(g.rationale.clone())))
+        card_shell(p, CardEdge::Guardian)
+            .debug_selector({
+                let tool_id = tool_id.to_string();
+                move || format!("chat-guardian-{tool_id}")
+            })
+            .child(div().font_weight(FontWeight::SEMIBOLD).text_color(p.chat_amber).child(head))
+            .when(!g.rationale.is_empty(), |d| d.child(div().text_color(p.chat_fg2).child(g.rationale.clone())))
             .when(!g.approved && !g.review_id.is_empty(), |d| {
                 d.child(
                     div().flex().child(
                         primary_button(SharedString::from(format!("guardian-{tool_id}")), "Approve anyway", p)
-                            .when(spent, |d| d.opacity(0.5))
+                            .when(spent, |d| d.opacity(0.45))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 let key = format!("guardian:{review}");
                                 if !this.asks.sent.contains(&key) && this.send_line(Wire::approve_guardian(&review)) {
@@ -304,10 +292,12 @@ impl ChatView {
     fn render_question(&self, tool: &ToolView, request: Option<ReqIdx>, p: &DeckPalette, cx: &mut Context<Self>) -> AnyElement {
         let questions = questions_of(&self.model, tool.idx);
         let req = request.map(|r| self.model.request(r));
-        let open = req.is_some_and(|r| r.open) && !req.is_some_and(|r| self.asks.sent.contains(&r.id));
+        let waiting = req.is_some_and(|r| r.open);
+        let spent = req.is_some_and(|r| self.asks.sent.contains(&r.id));
+        let live = waiting && !spent;
         let picks = self.asks.picks.get(&tool.id).cloned().unwrap_or_default();
         let single = questions.len() == 1;
-        let mut card = div().flex().flex_col().gap_3().p_3().rounded_lg().bg(p.chat_raised).when(open, |d| d.border_1().border_color(p.chat_amber));
+        let mut card = card_shell(p, if waiting { CardEdge::Edge } else { CardEdge::Line }).gap_3();
 
         for (qi, q) in questions.iter().enumerate() {
             let multi = is_multi(q);
@@ -315,90 +305,98 @@ impl ChatView {
                 let h = text_at(q, "header");
                 if !h.is_empty() { h.to_string() } else if multi { "Select all that apply".into() } else { String::new() }
             };
-            let mut block = div().flex().flex_col().gap_1();
+            let mut block = div().flex().flex_col().gap(rems(0.5)).when(qi > 0, |d| d.pt_3().border_t_1().border_color(p.chat_line));
             if !header.is_empty() {
-                block = block.child(div().text_xs().text_color(p.chat_fg3).child(header));
+                block = block.child(div().text_size(rems(0.8125)).text_color(p.chat_fg3).child(header));
             }
-            block = block.child(div().text_sm().child(text_at(q, "question").to_string()));
-            if !open {
+            block = block.child(div().child(text_at(q, "question").to_string()));
+            if !waiting {
                 let given = req.and_then(|r| r.answers.as_ref()).and_then(|a| a.get(text_at(q, "question"))).and_then(Value::as_str);
                 if let Some(given) = given.filter(|g| !g.is_empty()) {
-                    block = block.child(
-                        div().flex().gap_1().text_sm().text_color(p.chat_fg2).child("Answer:").child(div().font_weight(FontWeight::MEDIUM).text_color(p.chat_fg).child(given.to_string())),
-                    );
+                    block = block.child(div().flex().gap_1().text_color(p.chat_fg2).child("Answer:").child(div().font_weight(FontWeight::SEMIBOLD).text_color(p.chat_fg).child(given.to_string())));
                 }
                 card = card.child(block);
                 continue;
             }
             let chosen = picks.get(qi).map(|p| p.options.clone()).unwrap_or_default();
-            let mut options = div().flex().flex_col().gap_1();
+            let mut options = div().flex().flex_col().gap(rems(0.375));
             for (oi, o) in options_of(q).iter().enumerate() {
-                let label = text_at(o, "label");
-                let (recommended, label) = match label.strip_prefix(RECOMMENDED) {
-                    Some(rest) => (true, rest.trim_start().to_string()),
-                    None => (false, label.to_string()),
-                };
+                let (recommended, label) = split_recommended(text_at(o, "label"));
                 let description = text_at(o, "description");
                 let detail = (!description.is_empty() && description != text_at(o, "label")).then(|| description.to_string());
                 let picked = chosen.contains(&oi);
                 let tool_id = tool.id.clone();
-                options = options.child(
-                    div()
-                        .id(SharedString::from(format!("ask-{}-{qi}-{oi}", tool.id)))
-                        .flex()
-                        .items_start()
-                        .gap_2()
-                        .px_2()
-                        .py_1()
-                        .rounded_md()
-                        .border_1()
-                        .border_color(if picked { p.chat_accent } else { p.chat_line })
-                        .when(picked, |d| d.bg(p.chat_tint))
-                        .cursor_pointer()
-                        .hover(|s| s.bg(p.chat_over))
-                        .when(multi, |d| d.child(div().text_sm().w(px(14.)).child(if picked { "☑" } else { "☐" })))
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .min_w_0()
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap_2()
-                                        .text_sm()
-                                        .when(recommended, |d| {
-                                            d.child(div().px_2().rounded_full().bg(p.chat_accent).text_xs().text_color(p.chat_onaccent).child("Recommended"))
-                                        })
-                                        .child(label),
-                                )
-                                .when_some(detail, |d, t| d.child(div().text_xs().text_color(p.chat_fg3).child(t))),
-                        )
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            let picks = this.asks.picks.entry(tool_id.clone()).or_default();
-                            pick_option(picks, qi, oi, multi);
-                            if !multi {
-                                if let Some(input) = this.asks.others.get(&(tool_id.clone(), qi)).cloned() {
-                                    input.update(cx, |s, cx| s.set_value("", window, cx));
-                                }
-                                if single {
-                                    this.send_answers(&tool_id, cx);
-                                }
+                let selector = format!("chat-ask-option-{}-{qi}-{oi}", tool.id);
+                let option = div()
+                    .id(SharedString::from(format!("ask-{}-{qi}-{oi}", tool.id)))
+                    .debug_selector(move || selector)
+                    .flex()
+                    .items_start()
+                    .gap(rems(0.375))
+                    .px(rems(0.75))
+                    .py(rems(0.5))
+                    .rounded(rems(0.5))
+                    .border_1()
+                    .border_color(if picked { p.chat_fg } else { p.chat_edge })
+                    .when(picked, |d| d.bg(p.chat_tint_strong))
+                    .when(spent, |d| d.opacity(0.45))
+                    .child(div().flex_none().w(rems(1.125)).child(if picked { "✓" } else { "" }))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_baseline()
+                                    .gap(rems(0.375))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .when(recommended, |d| {
+                                        d.child(
+                                            div()
+                                                .px(rems(0.375))
+                                                .py(px(1.))
+                                                .rounded(rems(0.3125))
+                                                .bg(p.chat_tint)
+                                                .text_size(rems(0.8))
+                                                .text_color(p.chat_accent)
+                                                .child("Recommended"),
+                                        )
+                                    })
+                                    .child(label),
+                            )
+                            .when_some(detail, |d, t| d.child(div().text_size(rems(0.9)).text_color(p.chat_fg2).child(t))),
+                    );
+                let option = if live {
+                    option.cursor_pointer().hover(|s| s.bg(p.chat_over)).on_click(cx.listener(move |this, _, window, cx| {
+                        let picks = this.asks.picks.entry(tool_id.clone()).or_default();
+                        pick_option(picks, qi, oi, multi);
+                        if !multi {
+                            if let Some(input) = this.asks.others.get(&(tool_id.clone(), qi)).cloned() {
+                                input.update(cx, |s, cx| s.set_value("", window, cx));
                             }
-                            cx.notify();
-                        })),
-                );
+                            if single {
+                                this.send_answers(&tool_id, cx);
+                            }
+                        }
+                        cx.notify();
+                    }))
+                } else {
+                    option
+                };
+                options = options.child(option);
             }
             block = block.child(options);
             if let Some(input) = self.asks.others.get(&(tool.id.clone(), qi)) {
-                block = block.child(Input::new(input).small());
+                block = block.child(Input::new(input).small().disabled(spent));
             }
             card = card.child(block);
         }
 
-        if open {
-            let ready = answers_ready(&questions, &picks);
+        if waiting {
+            let ready = answers_ready(&questions, &picks) && live;
             let (submit_id, skip_id) = (format!("ask-{}-submit", tool.id), format!("ask-{}-skip", tool.id));
             let (id_a, id_b) = (tool.id.clone(), req.map(|r| r.id.clone()));
             card = card.child(
@@ -407,25 +405,26 @@ impl ChatView {
                     .gap_2()
                     .child(
                         primary_button(SharedString::from(submit_id), "Answer", p)
-                            .when(!ready, |d| d.opacity(0.5))
+                            .when(!ready, |d| d.opacity(0.45))
                             .on_click(cx.listener(move |this, _, _, cx| this.send_answers(&id_a, cx))),
                     )
-                    .child(plain_button(SharedString::from(skip_id), "Skip", p).on_click(cx.listener(move |this, _, _, cx| {
+                    .child(plain_button(SharedString::from(skip_id), "Skip", p).when(spent, |d| d.opacity(0.45)).on_click(cx.listener(move |this, _, _, cx| {
                         if let Some(r) = &id_b {
                             this.answer_request(r, |r| Wire::deny(r, None), cx);
                         }
                     }))),
             );
-        } else if let Some(r) = req.filter(|r| !r.open && r.decision != Decision::Allow && r.decision != Decision::Pending) {
-            card = card.child(div().text_xs().text_color(p.chat_fg3).child(if r.decision == Decision::Cancelled { "Not answered" } else { "Skipped" }));
+        } else if let Some(r) = req.filter(|r| r.decision != Decision::Allow && r.decision != Decision::Pending) {
+            card = card.child(div().text_size(rems(0.8125)).text_color(p.chat_fg3).child(if r.decision == Decision::Cancelled { "Not answered" } else { "Skipped" }));
         }
         card.into_any_element()
     }
 
     fn render_plan(&self, tool: &ToolView, request: Option<ReqIdx>, text: &str, exits: &[String], p: &DeckPalette, cx: &mut Context<Self>) -> AnyElement {
         let req = request.map(|r| self.model.request(r));
+        let waiting = req.is_some_and(|r| r.open);
         let open = req.is_some_and(|r| r.open && !self.asks.sent.contains(&r.id));
-        let verdict = if req.is_some_and(|r| r.open) {
+        let verdict = if waiting {
             "approval required"
         } else if let Some(r) = req {
             match r.decision {
@@ -441,33 +440,31 @@ impl ChatView {
             }
         };
         let picked = self.asks.plan_modes.get(&tool.id).cloned().or_else(|| exits.first().cloned()).unwrap_or_else(|| "default".into());
-        let mut card = div()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .p_3()
-            .rounded_lg()
-            .bg(p.chat_raised)
-            .when(open, |d| d.border_1().border_color(p.chat_amber))
+        let mut card = card_shell(p, if waiting { CardEdge::Edge } else { CardEdge::Line })
+            .debug_selector({
+                let id = tool.id.clone();
+                move || format!("chat-plan-{id}")
+            })
+            .gap_3()
             .child(
                 div()
                     .flex()
-                    .items_center()
+                    .items_baseline()
                     .gap_2()
-                    .child(div().text_sm().font_weight(FontWeight::MEDIUM).child("Plan"))
-                    .when(!verdict.is_empty(), |d| d.child(div().text_xs().text_color(if open { p.chat_amber } else { p.chat_fg3 }).child(verdict))),
+                    .child(div().font_weight(FontWeight::SEMIBOLD).child("Plan"))
+                    .when(!verdict.is_empty(), |d| d.child(div().text_size(rems(0.875)).text_color(if waiting { p.chat_amber } else { p.chat_fg3 }).child(verdict))),
             );
         if !text.is_empty() {
-            card = card.child(div().text_sm().child(self.markdown_view(format!("plan-{}", tool.id), text, p)));
+            card = card.child(div().min_w_0().child(self.markdown_view_on(format!("plan-{}", tool.id), text, p, true)));
         }
         if open {
-            let mut modes = div().flex().flex_wrap().items_center().gap_1().child(div().text_xs().text_color(p.chat_fg3).mr_1().child("After approval"));
+            let mut modes = div().flex().flex_wrap().items_center().gap_1().child(div().text_size(rems(0.875)).text_color(p.chat_fg2).mr_1().child("After approval"));
             for (i, mode) in exits.iter().enumerate() {
                 let on = *mode == picked;
                 let (tool_id, value) = (tool.id.clone(), mode.clone());
                 modes = modes.child(
                     small_button(SharedString::from(format!("plan-{}-mode-{i}", tool.id)), mode_label(&self.model, mode), p)
-                        .when(on, |d| d.border_color(p.chat_accent).text_color(p.chat_fg).bg(p.chat_tint))
+                        .when(on, |d| d.border_color(p.chat_fg).text_color(p.chat_fg).bg(p.chat_tint_strong))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.asks.plan_modes.insert(tool_id.clone(), value.clone());
                             cx.notify();
@@ -495,6 +492,34 @@ impl ChatView {
             );
         }
         card.into_any_element()
+    }
+}
+
+/// The edge a card is drawn with: a neutral one while it waits for the person, a faint one once settled, and
+/// guardian's amber bar on its left alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum CardEdge {
+    Edge,
+    Line,
+    Guardian,
+}
+
+fn card_shell(p: &DeckPalette, edge: CardEdge) -> gpui_kit::Div {
+    let card = div().flex().flex_col().gap_2().min_w_0().px_4().py(rems(0.875)).rounded(rems(0.875)).bg(p.chat_raised);
+    match edge {
+        CardEdge::Edge => card.border_1().border_color(p.chat_edge),
+        CardEdge::Line => card.border_1().border_color(p.chat_line),
+        CardEdge::Guardian => card.border_l(px(3.)).border_color(p.chat_amber),
+    }
+}
+
+/// `chat.js`: an option whose label starts "(Recommended)", in any case, is marked and drawn without the words.
+pub(super) fn split_recommended(label: &str) -> (bool, String) {
+    const MARK: &str = "(recommended)";
+    let head = label.get(..MARK.len());
+    match head {
+        Some(h) if h.eq_ignore_ascii_case(MARK) && label[MARK.len()..].starts_with(char::is_whitespace) => (true, label[MARK.len()..].trim_start().to_string()),
+        _ => (false, label.to_string()),
     }
 }
 
@@ -529,5 +554,17 @@ mod tests {
         let (answers, elicit) = build_answers(&qs, &picks);
         assert_eq!(answers, json!({ "Go?": "(Recommended) Yes" }));
         assert_eq!(elicit, None);
+    }
+
+    #[test]
+    fn recommended_is_found_in_any_case_and_only_at_the_start() {
+        assert_eq!(split_recommended("(Recommended) Yes"), (true, "Yes".to_string()));
+        assert_eq!(split_recommended("(recommended)   Keep it"), (true, "Keep it".to_string()));
+        assert_eq!(split_recommended("(RECOMMENDED)\tTabbed"), (true, "Tabbed".to_string()));
+        assert_eq!(split_recommended("Yes (Recommended)"), (false, "Yes (Recommended)".to_string()));
+        assert_eq!(split_recommended("(Recommended)Glued"), (false, "(Recommended)Glued".to_string()), "chat.js wants a space after it");
+        assert_eq!(split_recommended("(Recommended)"), (false, "(Recommended)".to_string()));
+        assert_eq!(split_recommended("No"), (false, "No".to_string()));
+        assert_eq!(split_recommended("(Recommendé) x"), (false, "(Recommendé) x".to_string()), "a cut inside a character is no match");
     }
 }

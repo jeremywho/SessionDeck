@@ -216,6 +216,11 @@ pub(super) fn time_label(at: i64, now: i64, in_sentence: bool) -> String {
     }
 }
 
+/// `chat.js` `fullTime` (`dateStyle: full, timeStyle: short`), for tooltips.
+pub(super) fn full_time(at: i64) -> String {
+    Local.timestamp_millis_opt(at).single().map(|d| d.format("%A, %B %-d, %Y at %-I:%M %p").to_string()).unwrap_or_default()
+}
+
 /// `chat.js` `since`: how long ago, in whole words.
 pub(super) fn since(at: i64, now: i64) -> String {
     let count = |n: i64, unit: &str| format!("{n} {unit}{} ago", if n == 1 { "" } else { "s" });
