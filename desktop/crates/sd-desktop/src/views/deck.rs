@@ -33,6 +33,7 @@ pub const EMPTY_HINT: &str = "Open a session from the list or click + to start a
 pub const DEFAULT_LAUNCH_PROVIDER: &str = "Agy";
 const EDGE_LABEL_CHARS: usize = 15;
 pub const RESTART_NOT_READY: &str = "The session has not reported an id to resume yet";
+pub const UNAVAILABLE_TIP: &str = "sd-unavailable-tip";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MarkTone {
@@ -501,7 +502,13 @@ pub fn unavailable_item(label: SharedString, why: SharedString) -> PopupMenuItem
             .debug_selector(|| selector)
             .w_full()
             .text_color(fg3)
-            .tooltip(tip(why.clone()))
+            .tooltip({
+                let why = why.clone();
+                move |window, cx| {
+                    let why = why.clone();
+                    Tooltip::element(move |_, _| div().debug_selector(|| UNAVAILABLE_TIP.into()).child(why.clone())).build(window, cx)
+                }
+            })
             .child(label.clone())
     })
     .disabled(true)

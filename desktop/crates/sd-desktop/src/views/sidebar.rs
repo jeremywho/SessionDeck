@@ -1615,7 +1615,13 @@ mod tests {
         cx.simulate_mouse_down(press, MouseButton::Right, gpui_kit::Modifiers::default());
         cx.simulate_mouse_up(press, MouseButton::Right, gpui_kit::Modifiers::default());
         frame(cx);
-        cx.debug_bounds("sd-unavailable-Restart session (resume on the installed CLI)").is_some()
+        let Some(item) = cx.debug_bounds("sd-unavailable-Restart session (resume on the installed CLI)") else { return false };
+        cx.simulate_mouse_move(item.center(), None, gpui_kit::Modifiers::default());
+        frame(cx);
+        cx.executor().advance_clock(Duration::from_millis(800));
+        frame(cx);
+        assert!(cx.debug_bounds(super::super::deck::UNAVAILABLE_TIP).is_some(), "hovering the disabled item says why");
+        true
     }
 
     #[test]

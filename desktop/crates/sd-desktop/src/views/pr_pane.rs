@@ -191,7 +191,8 @@ impl PrPaneView {
             move |bounds, _, cx| {
                 let now = f32::from(bounds.size.width);
                 if is_narrow(width.replace(now)) != is_narrow(now) {
-                    cx.notify(entity);
+                    // gpui drops a notify made while a frame is being drawn; this one is made once it is done.
+                    cx.defer(move |cx| cx.notify(entity));
                 }
             },
             |_, _, _, _| {},
@@ -390,7 +391,16 @@ impl PrPaneView {
             .child(ci)
             .child(title)
             .when(!r.marker.is_empty(), |d| d.child(div().flex_none().text_xs().text_color(p.fg3).child(r.marker.clone())))
-            .when(!narrow, |d| d.child(div().flex_none().text_xs().text_color(p.fg3).child(repo_label(&r.repo).to_string())));
+            .when(!narrow, |d| {
+                d.child(
+                    div()
+                        .debug_selector(|| "sd-prs-repo".into())
+                        .flex_none()
+                        .text_xs()
+                        .text_color(p.fg3)
+                        .child(repo_label(&r.repo).to_string()),
+                )
+            });
 
         let mut line2 = div()
             .flex()
@@ -609,6 +619,70 @@ mod tests {
         assert!(is_narrow(420.0));
         assert!(!is_narrow(420.5));
         assert!(!is_narrow(900.0));
+    }
+
+    struct Column {
+        pane: Entity<PrPaneView>,
+        width: f32,
+        _seen: Subscription,
+    }
+
+    impl Render for Column {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            div().w(px(self.width)).h(px(500.)).child(self.pane.clone())
+        }
+    }
+
+    fn draw(cx: &mut gpui_test::VisualTestContext) {
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        cx.run_until_parked();
+    }
+
+    #[test]
+    fn a_column_narrowed_to_420_pixels_or_less_redraws_itself_narrow_without_waiting_for_the_clock() {
+        let mut app = gpui_test::TestAppContext::single();
+        app.update(gpui_kit::init);
+        let row = BoardRow { key: "a/web#7".into(), number: 7, title: "Fix it".into(), repo: "a/web".into(), ..BoardRow::default() };
+        let section = BoardSection { name: "Open".into(), count: 1, rows: vec![row], ..BoardSection::default() };
+        let board = Board { status: "ok".into(), total: 1, sections: vec![section], ..Board::default() };
+        let asked = Rc::new(Cell::new(0usize));
+        let counted = asked.clone();
+        let (column, cx) = app.add_window_view(move |window, cx| {
+            let state = cx.new(|_| AppState { prs: board, ..AppState::default() });
+            let sink: AppActionSink = Arc::new(|_| {});
+            let pane = cx.new(|cx| PrPaneView::new(state, sink, window, cx));
+            let _seen = cx.observe(&pane, move |_, _, cx| {
+                counted.set(counted.get() + 1);
+                cx.notify();
+            });
+            Column { pane, width: 600., _seen }
+        });
+        let resize = |width: f32, cx: &mut gpui_test::VisualTestContext| {
+            column.update(cx, |c, cx| {
+                c.width = width;
+                cx.notify();
+            });
+            draw(cx);
+        };
+        draw(cx);
+        draw(cx);
+        assert!(cx.debug_bounds("sd-prs-repo").is_some(), "a wide pane shows the repo");
+        let wide = asked.get();
+
+        resize(400., cx);
+        assert_eq!(asked.get(), wide + 1, "the frame that finds the pane narrow asks for another, after it is drawn");
+        draw(cx);
+        assert!(cx.debug_bounds("sd-prs-repo").is_none(), "the narrow pane drops the repo label");
+
+        resize(410., cx);
+        assert_eq!(asked.get(), wide + 1, "a width that stays narrow asks for nothing");
+        resize(800., cx);
+        assert_eq!(asked.get(), wide + 2);
+        draw(cx);
+        assert!(cx.debug_bounds("sd-prs-repo").is_some());
     }
 
     #[test]

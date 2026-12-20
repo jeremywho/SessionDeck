@@ -1000,6 +1000,18 @@ mod tests {
     }
 
     #[test]
+    fn a_chat_open_when_its_host_ends_keeps_its_pane_and_conversation() {
+        let mut app = TestAppContext::single();
+        let (_runtime, state, host, cx) = front_window(&mut app, vec![chat_entry("h1", 4101)]);
+        open(&state, "h1", cx);
+        let live = chat_of(&host, "h1", cx);
+        snapshot(&state, vec![DesktopSessionEntry { host_exited: true, ..chat_entry("h1", 4101) }], cx);
+        open(&state, "h1", cx);
+        assert_eq!(chat_of(&host, "h1", cx).entity_id(), live.entity_id(), "the pane that showed the conversation stays");
+        assert!(!host.read_with(cx, |h, _| h.panes["h1"].is_unattached()));
+    }
+
+    #[test]
     fn a_chat_whose_host_had_already_ended_opens_as_an_ended_chat_without_attaching() {
         let mut app = TestAppContext::single();
         let ended = DesktopSessionEntry { host_exited: true, ..chat_entry("h1", 4101) };
