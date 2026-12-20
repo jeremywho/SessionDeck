@@ -297,6 +297,7 @@ impl ChatView {
         if !connected {
             self.model.disconnected();
             self.composer.resume = None;
+            self.composer.goal_busy = None;
         }
         cx.notify();
     }
@@ -304,6 +305,9 @@ impl ChatView {
     /// One text frame from the host's attach socket.
     pub fn apply_text_frame(&mut self, raw: &str, cx: &mut Context<Self>) {
         let Ok(frame) = HostFrame::decode(raw) else { return };
+        if Self::goal_answered_by(&frame) {
+            self.composer.goal_busy = None;
+        }
         match self.model.apply_frame(frame) {
             FrameOutcome::Consumed => {}
             FrameOutcome::Snapshot(outcome) => {
@@ -429,6 +433,7 @@ impl ChatView {
         self.composer.recall = sd_chat_core::recall::Recall::new();
         self.composer.recall_seeded = false;
         self.composer.resume = None;
+        self.composer.goal_busy = None;
         self.has_unread_below = false;
         self.follow_bottom = true;
         self.list.set_follow_mode(FollowMode::Tail);
@@ -616,15 +621,17 @@ impl ChatView {
         if self.composer.draft_key == key {
             return;
         }
-        let current = self.composer.input.read(cx).value().to_string();
-        if !current.is_empty() {
+        let typed = self.composer.input.read(cx).value().to_string();
+        let current = if typed.is_empty() { self.composer.pending_text.clone().unwrap_or_default() } else { typed };
+        if let Some(text) = draft_of(&key).filter(|_| current.is_empty()) {
+            self.composer.pending_text = Some(text);
+        } else if !current.is_empty() {
             keep_draft(&key, &current);
         }
-        self.composer.draft_key = key.clone();
-        if current.is_empty()
-            && let Some(text) = draft_of(&key)
-        {
-            self.composer.pending_text = Some(text);
+        // A host's key stands in only until its conversation is known; left behind, it would bring back a sent message.
+        let left = std::mem::replace(&mut self.composer.draft_key, key);
+        if left.starts_with("host:") {
+            keep_draft(&left, "");
         }
     }
 
@@ -1332,19 +1339,31 @@ mod tests {
             assert!(cx.debug_bounds(what).is_none(), "{what} waits for the host to say what is in force");
         }
         chat.update(cx, |chat, cx| {
-            let settings = sd_chat_core::wire::Settings { model: "house-model".into(), ..Default::default() };
+            let settings = sd_chat_core::wire::Settings { model: "house-model".into(), effort: "high".into(), ..Default::default() };
             chat.model.apply_frame(sd_chat_core::wire::HostFrame::Settings(settings));
             cx.notify();
         });
         frame(cx);
-        for what in ["chat-attach", "chat-model", "chat-effort", "chat-mode"] {
-            assert!(cx.debug_bounds(what).is_some(), "{what} shows once the settings are known");
+        assert!(cx.debug_bounds("chat-attach").is_some(), "a host that says what is in force takes attachments");
+        for what in ["chat-model", "chat-effort", "chat-mode"] {
+            assert!(cx.debug_bounds(what).is_none(), "{what} waits for the host's list of models");
         }
+
+        chat.update(cx, |chat, cx| {
+            let first = sd_chat_core::wire::ModelEntry { value: "m-1".into(), name: "Model One".into(), description: "the first".into(), ..Default::default() };
+            chat.model.catalog.models = vec![first];
+            cx.notify();
+        });
+        frame(cx);
+        for what in ["chat-model", "chat-effort"] {
+            assert!(cx.debug_bounds(what).is_some(), "{what} shows once the models and its value are known");
+        }
+        assert!(cx.debug_bounds("chat-mode").is_none(), "the mode was not said, so it is not guessed");
         click(cx, "chat-model");
-        assert!(cx.debug_bounds("chat-picker-0").is_some(), "the picker opens");
+        assert!(cx.debug_bounds("chat-picker-1").is_some(), "the picker opens with both rows");
         let rows = chat.read_with(cx, |chat, _| chat.picker_rows(composer::PickerKind::Model).0);
-        assert_eq!(rows.len(), 1, "a catalog with no models still offers the one in force: {rows:?}");
-        assert!(rows[0].on && rows[0].value == "house-model");
+        assert_eq!(rows.iter().map(|r| (r.value.as_str(), r.on)).collect::<Vec<_>>(), [("m-1", false), ("house-model", true)], "what is in force comes last");
+        assert_eq!(rows[0].description, "the first", "a model's description is its tooltip");
     }
 
     #[test]
@@ -1394,7 +1413,7 @@ mod tests {
     }
 
     #[test]
-    fn a_goal_change_on_its_way_takes_no_second_click_and_ends_when_the_status_moves() {
+    fn a_goal_change_on_its_way_takes_no_second_click_and_never_goes_to_a_closed_socket() {
         let mut app = TestAppContext::single();
         let (chat, cx) = chat_window(&mut app);
         let sent = host_lines(&chat, cx);
@@ -1418,18 +1437,10 @@ mod tests {
         assert!(cx.debug_bounds("chat-goal-pause").is_none(), "Pausing… stands in for the button");
         assert!(!chat.read_with(cx, |chat, _| chat.goal_usable()));
 
-        chat.update(cx, |chat, cx| {
-            chat.model.goal = Some(goal("paused"));
-            cx.notify();
-        });
+        chat.update(cx, |chat, cx| chat.apply_text_frame(r#"{"type":"goal","goal":{"objective":"ship it","status":"paused"}}"#, cx));
         frame(cx);
-        assert!(chat.read_with(cx, |chat, _| chat.composer.goal_busy.is_none()), "the status moved");
-        chat.update(cx, |chat, cx| {
-            chat.model.goal = Some(goal("active"));
-            cx.notify();
-        });
-        frame(cx);
-        assert!(cx.debug_bounds("chat-goal-pause").is_some(), "an old Pausing… does not come back with the status it was about");
+        assert!(chat.read_with(cx, |chat, _| chat.composer.goal_busy.is_none()), "the host's answer ends it");
+        assert!(chat.read_with(cx, |chat, _| chat.model.goal.as_ref().is_some_and(|g| g.status == "paused")));
     }
 
     #[test]
@@ -1499,6 +1510,63 @@ mod tests {
         assert_eq!(composer_text(&chat, cx), "", "file names are not typed into the box");
         let shelf = chat.read_with(cx, |chat, _| chat.composer.shelf.iter().map(|s| (s.name.clone(), s.kind)).collect::<Vec<_>>());
         assert_eq!(shelf, vec![("brief.pdf".to_string(), composer::AttachKind::Pdf)], "the PDF is attached and the text file is not");
+    }
+
+    #[test]
+    fn a_draft_typed_before_the_conversation_is_known_moves_to_it_and_leaves_no_host_draft_behind() {
+        let mut app = TestAppContext::single();
+        let (chat, cx) = chat_window(&mut app);
+        let sent = host_lines(&chat, cx);
+        let host_key = chat.read_with(cx, |chat, _| format!("host:{}", chat.host_id));
+        cx.update(|window, cx| chat.update(cx, |chat, cx| chat.focus_composer(window, cx)));
+        cx.simulate_input("unsent words");
+        frame(cx);
+        assert_eq!(draft_of(&host_key).as_deref(), Some("unsent words"), "control: kept under the host until the session is known");
+
+        let session = format!("s-{}", host_key.trim_start_matches("host:"));
+        chat.update(cx, |chat, cx| {
+            chat.model.stream.session = session.clone();
+            chat.restore_draft(cx);
+        });
+        frame(cx);
+        assert_eq!(draft_of(&host_key), None, "the host's key is let go");
+        assert_eq!(draft_of(&format!("session:{session}")).as_deref(), Some("unsent words"));
+
+        click(cx, "chat-send");
+        assert_eq!(sent.lock().unwrap().len(), 1);
+        assert_eq!(draft_of(&format!("session:{session}")), None, "a sent message is no draft");
+        assert_eq!(draft_of(&host_key), None, "and nothing brings it back under the host");
+    }
+
+    #[test]
+    fn a_goal_change_on_its_way_ends_at_the_next_goal_frame_even_with_the_same_status() {
+        let mut app = TestAppContext::single();
+        let (chat, cx) = chat_window(&mut app);
+        let _sent = host_lines(&chat, cx);
+        chat.update(cx, |chat, cx| {
+            chat.model.goal = Some(sd_chat_core::wire::Goal { objective: "ship it".into(), status: "active".into(), ..Default::default() });
+            cx.notify();
+        });
+        frame(cx);
+        click(cx, "chat-goal-pause");
+        assert!(cx.debug_bounds("chat-goal-pause").is_none(), "Pausing… while the change is on its way");
+
+        chat.update(cx, |chat, cx| chat.apply_text_frame(r#"{"type":"live","line":{"type":"system","subtype":"status"}}"#, cx));
+        frame(cx);
+        assert!(cx.debug_bounds("chat-goal-pause").is_none(), "control: an unrelated line does not end it");
+
+        chat.update(cx, |chat, cx| chat.apply_text_frame(r#"{"type":"goal","goal":{"objective":"ship it","status":"active"}}"#, cx));
+        frame(cx);
+        assert!(cx.debug_bounds("chat-goal-pause").is_some(), "the host said the goal again, unchanged: the buttons come back");
+
+        click(cx, "chat-goal-pause");
+        chat.update(cx, |chat, cx| chat.apply_text_frame(r#"{"type":"live","line":{"type":"control_response","response":{"subtype":"error"}}}"#, cx));
+        frame(cx);
+        assert!(cx.debug_bounds("chat-goal-pause").is_some(), "a control answer ends it too");
+
+        click(cx, "chat-goal-pause");
+        chat.update(cx, |chat, cx| chat.set_connected(false, cx));
+        assert!(chat.read_with(cx, |chat, _| chat.composer.goal_busy.is_none()), "and a dropped socket");
     }
 
     fn frame(cx: &mut gpui_test::VisualTestContext) {

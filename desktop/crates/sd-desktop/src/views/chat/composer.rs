@@ -157,10 +157,10 @@ pub(super) fn slash_runs(cmd: &SlashCommand, typed: &str) -> bool {
     typed.trim() == format!("/{}", cmd.name) || cmd.bare || cmd.hint.is_empty() || cmd.name == "resume"
 }
 
-/// A model, effort or mode picker shows once the session has said what is in force, until it ends, and not when it
-/// has nothing to offer and nothing to show.
-pub(super) fn picker_visible(settings_known: bool, ended: bool, options: usize, value: &str) -> bool {
-    settings_known && !ended && !(options == 0 && value.is_empty())
+/// `chat.js` `paintPickers`: the model, effort and mode pickers show once the host has listed its models and said
+/// what is in force, until the session ends; each is hidden while its own value is unknown.
+pub(super) fn picker_visible(settings_known: bool, ended: bool, models: usize, value: &str) -> bool {
+    settings_known && !ended && models > 0 && !value.is_empty()
 }
 
 /// The turn-diff bar's heading.
@@ -168,11 +168,11 @@ pub(super) fn diff_bar_title(s: &DiffSummary) -> String {
     format!("Turn diff · {} {} (+{} -{})", s.files, if s.files == 1 { "file" } else { "files" }, s.added, s.removed)
 }
 
-/// A picker's rows, with what is in force put first when the list does not offer it, so the picker always says
+/// A picker's rows, with what is in force added last when the list does not offer it, so the picker always says
 /// what it is set to.
 pub(super) fn with_current(mut rows: Vec<PickerRow>, current: &str) -> Vec<PickerRow> {
     if !current.is_empty() && !rows.iter().any(|r| r.value == current) {
-        rows.insert(0, PickerRow { heading: None, value: current.to_string(), label: current.to_string(), description: String::new(), on: true });
+        rows.push(PickerRow { heading: None, value: current.to_string(), label: current.to_string(), description: String::new(), on: true });
     }
     rows
 }
@@ -370,7 +370,7 @@ pub(super) struct Composer {
     pub steps_dismissed: Option<u64>,
     pub steps_open: bool,
     /// What the goal bar is doing ("Resuming…"), and the goal's status when it began: a new status ends it.
-    pub goal_busy: Option<(String, String)>,
+    pub goal_busy: Option<String>,
     /// Background tasks asked to stop from here, whose Stop is spent.
     pub stopping: HashSet<String>,
     pub menu_scroll: ScrollHandle,
@@ -806,13 +806,8 @@ impl ChatView {
         composer_status(self.preparing(), resuming, self.composer.skills_request.is_some(), self.model.state(), self.model.exit_code(), self.connected)
     }
 
-    /// A goal change on its way is over once the goal's status moves, and a task asked to stop is forgotten once it
-    /// has gone, so neither mark outlives what it was about.
+    /// A task asked to stop is forgotten once it has gone.
     pub(super) fn settle_marks(&mut self) {
-        let status = self.model.goal.as_ref().map(|g| g.status.as_str());
-        if self.composer.goal_busy.as_ref().is_some_and(|(_, at)| Some(at.as_str()) != status) {
-            self.composer.goal_busy = None;
-        }
         let tasks = &self.model.bg_tasks;
         self.composer.stopping.retain(|id| tasks.iter().any(|t| &t.id == id));
     }
@@ -1205,9 +1200,8 @@ impl ChatView {
         let meta = format_goal_meta(goal);
         let armed = self.composer.goal_clear_armed.is_some_and(|at| at.elapsed() < GOAL_CLEAR_ARMED);
         let open = self.composer.goal_open;
-        let busy = self.composer.goal_busy.as_ref().filter(|(_, at)| *at == goal.status).map(|(words, _)| words.clone());
+        let busy = self.composer.goal_busy.clone();
         let usable = self.connected && self.model.state() != ChatState::Ended && busy.is_none();
-        let status = goal.status.clone();
         let mut row = div()
             .flex()
             .items_center()
@@ -1232,12 +1226,11 @@ impl ChatView {
             row = row.child(div().text_xs().text_color(p.chat_fg3).child(words.clone()));
         }
         if info.can_resume && busy.is_none() {
-            let status = status.clone();
             row = row.child(
                 super::blocks::primary_button("goal-resume", "Resume", p).text_xs().py(rems(0.125)).when(!usable, |d| d.opacity(0.45)).on_click(cx.listener(
                     move |this, _, _, cx| {
                         if this.goal_usable() && this.send_line(Wire::set_goal("active", None)) {
-                            this.composer.goal_busy = Some(("Resuming…".into(), status.clone()));
+                            this.composer.goal_busy = Some("Resuming…".into());
                             cx.notify();
                         }
                     },
@@ -1245,10 +1238,9 @@ impl ChatView {
             );
         }
         if info.can_pause && busy.is_none() {
-            let status = status.clone();
             row = row.child(small_button("goal-pause", "Pause", p).debug_selector(|| "chat-goal-pause".into()).when(!usable, |d| d.opacity(0.45)).on_click(cx.listener(move |this, _, _, cx| {
                 if this.goal_usable() && this.send_line(Wire::set_goal("paused", None)) {
-                    this.composer.goal_busy = Some(("Pausing…".into(), status.clone()));
+                    this.composer.goal_busy = Some("Pausing…".into());
                     cx.notify();
                 }
             })));
@@ -1286,8 +1278,18 @@ impl ChatView {
 
     /// The goal's buttons answer only on a live socket, a running session, and not while a change is on its way.
     pub(super) fn goal_usable(&self) -> bool {
-        let busy = self.model.goal.as_ref().is_some_and(|g| self.composer.goal_busy.as_ref().is_some_and(|(_, at)| *at == g.status));
-        self.connected && self.model.state() != ChatState::Ended && !busy
+        self.connected && self.model.state() != ChatState::Ended && self.composer.goal_busy.is_none()
+    }
+
+    /// `chat.js`: a change on its way is over at the next goal frame or control answer, whatever the status, and when
+    /// the socket drops or the conversation starts over.
+    pub(super) fn goal_answered_by(frame: &sd_chat_core::wire::HostFrame) -> bool {
+        use sd_chat_core::wire::HostFrame;
+        match frame {
+            HostFrame::Goal(_) => true,
+            HostFrame::Live(line) => line.get("type").and_then(Value::as_str) == Some("control_response"),
+            _ => false,
+        }
     }
 
     fn render_tasks(&self, p: &DeckPalette, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -1615,7 +1617,7 @@ impl ChatView {
         let entry = catalog.model_in_force(&settings.model, &self.composer.picked_model);
         match kind {
             PickerKind::Model => {
-                let current = entry.map(|m| m.value.clone()).unwrap_or_else(|| if settings.model.is_empty() { self.model.model().to_string() } else { settings.model.clone() });
+                let current = entry.map(|m| m.value.clone()).unwrap_or_else(|| settings.model.clone());
                 let mut last_group = String::new();
                 let mut rows = Vec::new();
                 for m in &catalog.models {
@@ -1644,8 +1646,13 @@ impl ChatView {
     }
 
     fn picker_shows(&self, kind: PickerKind) -> bool {
-        let (rows, current) = self.picker_rows(kind);
-        picker_visible(self.model.host_takes_images(), self.model.state() == ChatState::Ended, rows.len(), &current)
+        let settings = &self.model.settings;
+        let value = match kind {
+            PickerKind::Model => &settings.model,
+            PickerKind::Effort => &settings.effort,
+            PickerKind::Mode => &settings.mode,
+        };
+        picker_visible(self.model.host_takes_images(), self.model.state() == ChatState::Ended, self.model.catalog.models.len(), value)
     }
 
     fn render_controls(&self, p: &DeckPalette, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1948,12 +1955,12 @@ mod tests {
     }
 
     #[test]
-    fn pickers_wait_for_the_settings_and_go_when_the_session_ends() {
-        assert!(!picker_visible(false, false, 5, "x"), "nothing said yet about what is in force");
-        assert!(!picker_visible(true, true, 5, "x"), "ended");
-        assert!(!picker_visible(true, false, 0, ""), "nothing to offer and nothing to show");
-        assert!(picker_visible(true, false, 0, "custom"), "what is in force is still shown");
-        assert!(picker_visible(true, false, 3, ""));
+    fn pickers_wait_for_the_model_list_and_their_own_value_and_go_when_the_session_ends() {
+        assert!(picker_visible(true, false, 3, "high"));
+        assert!(!picker_visible(false, false, 3, "high"), "nothing said yet about what is in force");
+        assert!(!picker_visible(true, true, 3, "high"), "ended");
+        assert!(!picker_visible(true, false, 0, "high"), "a host that lists no models shows no pickers");
+        assert!(!picker_visible(true, false, 3, ""), "a picker that cannot say what is in force is worse than none");
     }
 
     #[test]
@@ -1969,7 +1976,7 @@ mod tests {
     fn a_picker_always_offers_what_is_in_force() {
         let row = |v: &str, on: bool| PickerRow { heading: None, value: v.into(), label: v.into(), description: String::new(), on };
         let rows = with_current(vec![row("low", false), row("high", false)], "xhigh");
-        assert_eq!(rows[0], row("xhigh", true), "the value the list does not have comes first, ticked");
+        assert_eq!(rows[2], row("xhigh", true), "the value the list does not have comes last, ticked");
         assert_eq!(rows.len(), 3);
         assert_eq!(with_current(vec![row("low", true)], "low").len(), 1, "a listed value is not repeated");
         assert_eq!(with_current(vec![row("low", false)], "").len(), 1, "nothing in force adds nothing");
