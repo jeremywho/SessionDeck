@@ -1,5 +1,6 @@
 mod blocks;
 mod composer;
+mod drafts;
 mod interactive;
 mod transcript;
 mod zoom;
@@ -59,7 +60,6 @@ const COPIED_FOR: Duration = Duration::from_millis(1200);
 const CLOCK_EVERY: Duration = Duration::from_secs(60);
 
 static COPIED: LazyLock<Mutex<Option<(String, Instant)>>> = LazyLock::new(|| Mutex::new(None));
-static DRAFTS: LazyLock<Mutex<HashMap<String, String>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 
 pub(crate) fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
@@ -103,17 +103,11 @@ fn read_paste(cx: &App) -> ClipboardPaste {
 }
 
 fn draft_of(key: &str) -> Option<String> {
-    DRAFTS.lock().ok().and_then(|d| d.get(key).cloned())
+    drafts::get(key)
 }
 
 fn keep_draft(key: &str, text: &str) {
-    if let Ok(mut d) = DRAFTS.lock() {
-        if text.is_empty() {
-            d.remove(key);
-        } else {
-            d.insert(key.to_string(), text.to_string());
-        }
-    }
+    drafts::keep(key, text);
 }
 
 #[derive(Debug, Clone, Copy)]
