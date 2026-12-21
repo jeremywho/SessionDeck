@@ -17,7 +17,7 @@ use sd_protocol::{ClaudeProfileDto, DesktopStartRequest};
 
 use super::pr_pane::PrPaneView;
 use crate::state::{AppActionSink, AppCommand, AppState, TabItem};
-use crate::theme::DeckPalette;
+use crate::theme::{DeckPalette, with_alpha};
 
 /// Draws the body of a chat or terminal tab. Installed by whoever owns the live pane views.
 pub type PaneRenderer = Arc<dyn Fn(&TabItem, &mut Window, &mut App) -> AnyElement + Send + Sync>;
@@ -26,6 +26,8 @@ pub const EDGE_WIDTH: f32 = 28.0;
 pub const DIVIDER_WIDTH: f32 = 7.0;
 pub const STRIP_HEIGHT: f32 = 36.0;
 pub const FLY_HEAD_HEIGHT: f32 = STRIP_HEIGHT;
+pub const FAB_SIZE: f32 = 48.0;
+pub const FAB_INSET: f32 = 24.0;
 pub const FLYOUT_MIN_SHARE: f64 = 0.25;
 pub const FLYOUT_MAX_SHARE: f64 = 0.8;
 pub const FLYOUT_DEFAULT_SHARE: f64 = 0.4;
@@ -631,6 +633,12 @@ impl DeckSnapshot {
         self.sessions.get(&tab.host_id).cloned().unwrap_or_else(|| TabInfo::of(tab, None))
     }
 
+    fn fab_target(&self) -> Option<&ColumnView> {
+        self.focused
+            .and_then(|gi| self.pinned.iter().find(|c| c.gi == gi && c.kind == ColumnKind::Tabs))
+            .or_else(|| self.pinned.iter().find(|c| c.kind == ColumnKind::Tabs))
+    }
+
     fn launch_menu<'a>(&'a self, group_idx: Option<usize>, column_active: Option<&'a str>) -> LaunchMenu<'a> {
         LaunchMenu {
             heretic_available: self.heretic_available,
@@ -843,8 +851,10 @@ impl DeckView {
 
     fn render_launcher(&self, id: SharedString, menu: Vec<MenuEntry>, default: Vec<AppCommand>, p: &DeckPalette) -> impl IntoElement {
         let sink = self.sink.clone();
+        let selector = id.to_string();
         div()
             .id(id)
+            .debug_selector(move || selector.clone())
             .flex_none()
             .w(px(32.))
             .h(px(26.))
@@ -859,6 +869,43 @@ impl DeckView {
             .on_click(move |_, _, _| send(&sink, &default))
             .child(Icon::new(IconName::Plus).size(px(18.)))
             .context_menu(menu_of(menu, self.sink.clone()))
+    }
+
+    fn render_new_fab(&self, snap: &DeckSnapshot, p: &DeckPalette) -> AnyElement {
+        let target = snap.fab_target();
+        let gi = target.map(|c| c.gi);
+        let active = target.and_then(|c| c.active.as_deref());
+        let menu = launcher_menu(&snap.launch_menu(gi, active));
+        let default = launch_commands(active, default_launch_request(&snap.folders));
+        let sink = self.sink.clone();
+        div()
+            .absolute()
+            .right(px(FAB_INSET))
+            .bottom(px(FAB_INSET))
+            .child(
+                div()
+                    .id("sd-new-fab")
+                    .debug_selector(|| "sd-new-fab".into())
+                    .size(px(FAB_SIZE))
+                    .rounded_full()
+                    .border_1()
+                    .border_color(with_alpha(p.fg, 0.14))
+                    .bg(p.accent)
+                    .text_color(p.chat_onaccent)
+                    .shadow_lg()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(p.chat_accent))
+                    .active(|s| s.opacity(0.88))
+                    .occlude()
+                    .tooltip(tip("New AGY chat — right-click for another agent or a terminal"))
+                    .on_click(move |_, _, _| send(&sink, &default))
+                    .child(Icon::new(IconName::Plus).size(px(22.)))
+                    .context_menu(menu_of(menu, self.sink.clone())),
+            )
+            .into_any_element()
     }
 
     fn render_tab(&self, col: &ColumnView, index: usize, tab: &TabItem, snap: &DeckSnapshot, p: &DeckPalette, cx: &mut Context<Self>) -> AnyElement {
@@ -1518,6 +1565,7 @@ impl Render for DeckView {
 
         let mut area = div()
             .id("sd-deck-area")
+            .debug_selector(|| "sd-deck-area".into())
             .relative()
             .flex_1()
             .min_w_0()
@@ -1537,6 +1585,7 @@ impl Render for DeckView {
             }
             area = area.child(self.render_divider_tracker(cx));
         }
+        area = area.child(self.render_new_fab(&snap, &p));
         if let Some(col) = flyout {
             area = area.child(self.render_flyout(col, pinned_total, window, cx));
         }
@@ -2150,6 +2199,70 @@ mod tests {
             cx.simulate_mouse_move(edge_tab.center(), None, mods);
             cx.simulate_click(edge_tab.center(), mods);
             assert_eq!(*sent.lock().unwrap(), vec![AppCommand::OpenFlyout(None)], "clicking the open PR rail tab toggles it closed");
+        }
+
+        #[test]
+        fn lower_right_fab_sits_clear_of_the_edge_and_matches_the_tab_bar_plus() {
+            let mut app = TestAppContext::single();
+            app.update(gpui_kit::init);
+            let sent = std::sync::Arc::new(std::sync::Mutex::new(Vec::<AppCommand>::new()));
+            let into = sent.clone();
+            let (_deck, cx) = app.add_window_view(|window, cx| {
+                let snapshot = DesktopSnapshot {
+                    sessions: vec![DesktopSessionEntry {
+                        host_id: "h0".into(),
+                        session_id: "s0".into(),
+                        name: "Session 0".into(),
+                        provider: "Agy".into(),
+                        kind: "chat".into(),
+                        ..Default::default()
+                    }],
+                    deck: DeckLayout {
+                        columns: vec![DeckColumn {
+                            hosts: vec!["h0".into()],
+                            sessions: vec!["s0".into()],
+                            active: "h0".into(),
+                            fraction: 1.0,
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    },
+                    folders: vec![r"C:\home".into()],
+                    ..Default::default()
+                };
+                let mut s = AppState::from_snapshot(snapshot);
+                s.handle(AppCommand::AddPrPane { at: 1 });
+                s.handle(AppCommand::UnpinGroup(1));
+                let state = cx.new(|_| s);
+                let sink: AppActionSink = Arc::new(move |cmd| into.lock().unwrap().push(cmd));
+                DeckView::new(state, sink, window, cx)
+            });
+            cx.simulate_window_resize(cx.window_handle(), size(px(800.), px(500.)));
+            cx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+            let area = cx.debug_bounds("sd-deck-area").expect("deck area is drawn");
+            let edge = cx.debug_bounds("sd-edge").expect("unpinned PR edge rail is drawn");
+            let fab = cx.debug_bounds("sd-new-fab").expect("lower-right new-session button is drawn");
+            let tab_plus = cx.debug_bounds("sd-new-0").expect("tab bar plus stays in place");
+
+            assert!((f32::from(fab.size.width) - FAB_SIZE).abs() < 1.0);
+            assert!((f32::from(fab.size.height) - FAB_SIZE).abs() < 1.0);
+            assert!((f32::from(area.right() - fab.right()) - FAB_INSET).abs() < 1.0);
+            assert!((f32::from(area.bottom() - fab.bottom()) - FAB_INSET).abs() < 1.0);
+            assert!(fab.right() < edge.left(), "lower-right button stays clear of the PR rail");
+
+            let mods = gpui_kit::Modifiers::default();
+            cx.simulate_click(tab_plus.center(), mods);
+            let from_tab = std::mem::take(&mut *sent.lock().unwrap());
+            cx.simulate_click(fab.center(), mods);
+            let from_fab = std::mem::take(&mut *sent.lock().unwrap());
+
+            assert_eq!(from_fab, from_tab, "clicking the lower-right button dispatches the same commands as the tab bar plus");
+            assert_eq!(
+                from_fab,
+                launch_commands(Some("h0"), default_launch_request(&[r"C:\home".into()]))
+            );
         }
     }
 }
