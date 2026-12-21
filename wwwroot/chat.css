@@ -220,6 +220,8 @@
 .chat .diff-bar-head { display: flex; align-items: center; gap: 8px; min-width: 0; }
 .chat .diff-bar-title { flex: 1 1 auto; min-width: 0; font-size: 0.82em; font-weight: 600; color: var(--fg2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .chat .diff-bar-body { max-height: 220px; overflow: auto; }
+.chat .composer-meta { display: contents; }
+.chat .composer-meta[hidden] { display: none; }
 .chat .meta-pill { flex: none; padding: 2px 7px; border-radius: 999px; font-size: 0.75em; line-height: 1.4; color: var(--fg3); background: var(--chat-tint); white-space: nowrap; user-select: none; border: 1px solid transparent; }
 .chat .meta-pill[hidden] { display: none; }
 .chat .meta-pill.warn { color: var(--pr-amber); background: color-mix(in srgb, var(--pr-amber) 14%, transparent); }
@@ -407,8 +409,10 @@
 /* One row that never wraps: attach, the pickers (each gives way before the row does), room, send. There is no
    room for a status beside them, so it takes a line of its own above. */
 .pane.chat.touch .composer-row { display: grid; grid-template-columns: auto minmax(0, auto) minmax(0, auto) minmax(0, auto) 1fr auto; column-gap: 4px; align-items: center; margin-left: 0; }
-.pane.chat.touch .composer-row > * { grid-row: 2; }
-.pane.chat.touch .composer-state { grid-row: 1; grid-column: 1 / -1; margin: 0; padding: 0 2px 6px; font-size: 0.9375em; }
+.pane.chat.touch .composer-row > * { grid-row: 3; }
+.pane.chat.touch .composer-meta { grid-row: 1; grid-column: 1 / -1; display: flex; flex-wrap: wrap; gap: 6px; padding: 0 2px 6px; }
+.pane.chat.touch .composer-meta[hidden] { display: none; }
+.pane.chat.touch .composer-state { grid-row: 2; grid-column: 1 / -1; margin: 0; padding: 0 2px 6px; font-size: 0.9375em; }
 .pane.chat.touch .composer-state:empty { display: none; }
 .pane.chat.touch button.chat-to-latest { width: 40px; height: 40px; }
 .pane.chat.touch button.chat-attach { width: 36px; height: 36px; margin: 0; background: var(--chat-tint); }

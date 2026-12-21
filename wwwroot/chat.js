@@ -1870,10 +1870,6 @@
     const row = h('div', 'composer-row');
     const pick = label => { const s = document.createElement('select'); s.className = 'pick'; s.title = label; s.setAttribute('aria-label', label); s.hidden = true; return s; };
     const modelPick = pick('Model'), effortPick = pick('Effort'), modePick = pick('Permission mode');
-    const ctxPill = h('span', 'meta-pill');
-    ctxPill.hidden = true;
-    const ratePill = h('span', 'meta-pill');
-    ratePill.hidden = true;
     const diffPill = h('button', 'meta-pill diff-pill');
     diffPill.type = 'button';
     diffPill.hidden = true;
@@ -1884,6 +1880,9 @@
     bgBtn.textContent = 'Background';
     bgBtn.title = 'Send running foreground command/agent to the background';
     bgBtn.hidden = true;
+    const metaStrip = h('div', 'composer-meta');
+    metaStrip.hidden = true;
+    metaStrip.append(diffPill, queuePill, bgBtn);
     const stateText = h('span', 'composer-state');
     const action = h('button', 'chat-send');
     action.type = 'button';
@@ -1899,7 +1898,7 @@
     addImage.title = 'Attach image or PDF';
     addImage.innerHTML = '<svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path d="M8 3v10M3 8h10" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>';
     addImage.hidden = true;
-    row.append(addImage, picker, modelPick, effortPick, modePick, diffPill, queuePill, bgBtn, ctxPill, ratePill, stateText, action);
+    row.append(addImage, picker, modelPick, effortPick, modePick, metaStrip, stateText, action);
     card.append(menu, shelf, input, row);
     // Back to the latest message, for a reader who has scrolled up; it carries a dot once something new has come below.
     const toLatest = h('button', 'chat-to-latest');
@@ -2330,9 +2329,14 @@
       if (mcpOpen) syncMcpTurnState();
     }
 
+    function syncMetaStrip() {
+      metaStrip.hidden = diffPill.hidden && queuePill.hidden && bgBtn.hidden;
+    }
+
     function paintTasks() {
       const tasks = Array.isArray(model.bgTasks) ? model.bgTasks : [];
       bgBtn.hidden = !(model.catalog.bgTasks && connected && model.state === 'busy');
+      syncMetaStrip();
       tasksBar.textContent = '';
       if (!tasks.length) {
         tasksBar.hidden = true;
@@ -2360,24 +2364,6 @@
     }
 
     function paintMeta() {
-      const ctx = formatContextPill(model.usage);
-      if (ctx) {
-        ctxPill.hidden = false;
-        ctxPill.textContent = ctx.text;
-        ctxPill.title = ctx.title;
-        ctxPill.className = 'meta-pill ' + ctx.tone;
-      } else {
-        ctxPill.hidden = true;
-      }
-      const rl = formatRateLimitsPill(model.rateLimits);
-      if (rl) {
-        ratePill.hidden = false;
-        ratePill.textContent = rl.text;
-        ratePill.title = rl.title;
-        ratePill.className = 'meta-pill ' + rl.tone;
-      } else {
-        ratePill.hidden = true;
-      }
       if (model.queueCount > 0) {
         queuePill.hidden = false;
         queuePill.textContent = `${model.queueCount} queued`;
@@ -2395,6 +2381,7 @@
         diffPill.hidden = true;
         diffExpanded = false;
       }
+      syncMetaStrip();
       diffBar.textContent = '';
       if (!ds || !diffExpanded) {
         diffBar.hidden = true;

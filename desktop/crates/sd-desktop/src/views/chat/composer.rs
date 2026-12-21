@@ -11,9 +11,7 @@ use gpui_kit::{
     AnyElement, App, Entity, ExternalPaths, FontWeight, Hsla, Image, ImageFormat, MouseButton, ObjectFit, SharedString, Subscription,
     ScrollHandle, Task, Window, div, img, px, relative, rems,
 };
-use sd_chat_core::bars::{
-    BarTone, format_context_pill, format_goal_meta, format_rate_limits_pill, goal_status_info, steps_summary,
-};
+use sd_chat_core::bars::{BarTone, format_goal_meta, goal_status_info, steps_summary};
 use sd_chat_core::diff::{DiffSummary, diff_summary, parse_unified_diff};
 use sd_chat_core::gist::{StepStatus, model_label, short_model, step_window};
 use sd_chat_core::model::{ChatState, Tone};
@@ -1695,11 +1693,6 @@ impl ChatView {
                     }))
                 })
         };
-        let ctx = format_context_pill(self.model.usage.as_ref());
-        let rate = format_rate_limits_pill(self.model.rate_limits.as_ref(), |secs| {
-            use chrono::TimeZone;
-            chrono::Local.timestamp_opt(secs as i64, 0).single().map(|d| d.format("%-I:%M %p").to_string()).unwrap_or_default()
-        });
         let diff = diff_summary(&self.model.turn_diff);
         let queued = self.model.queue_count;
         let send = self.send_button(cx);
@@ -1760,14 +1753,6 @@ impl ChatView {
                 )
             })
             .child(div().flex_1())
-            .when_some(ctx, |d, c| {
-                let tip = c.title.clone();
-                d.child(pill("chat-ctx", c.text, tone_color(c.tone, p), p).tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx)))
-            })
-            .when_some(rate, |d, r| {
-                let tip = r.title.clone();
-                d.child(pill("chat-rate", r.text, tone_color(r.tone, p), p).tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx)))
-            })
             .when_some(status, |d, words| {
                 d.child(
                     div()
