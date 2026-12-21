@@ -16,7 +16,7 @@ pub use crate::chat_frames::{
     SESSION_PLACEHOLDER, SessionEntry as Entry, commands_frame, is_session_id, list_frame, no_commands_frame,
     not_renamed_frame, one_line, refused_frame, renamed_frame,
 };
-use crate::chat_stream::{contains, is_true, text};
+use crate::chat_stream::{contains, is_true, parse_json, text};
 
 const HEAD_BYTES: u64 = 256 * 1024;
 const TAIL_BYTES: u64 = 128 * 1024;
@@ -93,7 +93,7 @@ pub fn title(path: &Path) -> Option<String> {
         if !contains(line, br#""custom-title""#) && !contains(line, br#""ai-title""#) {
             continue;
         }
-        let Ok(root) = serde_json::from_slice::<Value>(line) else {
+        let Some(root) = parse_json(line) else {
             continue;
         };
         let custom = text(&root, "customTitle");
@@ -109,7 +109,7 @@ pub fn title(path: &Path) -> Option<String> {
     let spoken = contains(&head, user_marker);
     let first = lines_of(&head)
         .filter(|line| contains(line, user_marker))
-        .filter_map(|line| serde_json::from_slice::<Value>(line).ok())
+        .filter_map(parse_json)
         .find_map(|root| said(&root));
     if first.is_none() && !spoken && named.is_empty() && generated.is_empty() {
         return None;
@@ -394,6 +394,8 @@ mod tests {
         assert_eq!(Some(String::new()), title(&image));
         assert_eq!(None, title(&write(d, &format!("{E}.jsonl"), t0(), &[s("{\"type\":\"system\",\"subtype\":\"local_command\"}")])));
         assert_eq!(None, title(&d.join("nowhere.jsonl")));
+        let cut = write(d, "66666666-6666-4666-8666-666666666666.jsonl", t0(), &[s(r#"{"type":"user","message":{"role":"user","content":"cut \ud83d"}}"#)]);
+        assert_eq!(Some(s("cut \u{fffd}")), title(&cut));
     }
 
     #[test]

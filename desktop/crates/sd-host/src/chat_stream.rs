@@ -776,7 +776,7 @@ pub fn without_image_data(line: &[u8]) -> Vec<u8> {
     if !contains(line, br#""base64""#) {
         return line.to_vec();
     }
-    let Ok(mut root) = serde_json::from_slice::<Value>(line) else {
+    let Some(mut root) = parse_json(line) else {
         return line.to_vec();
     };
     if !strip(&mut root) {
@@ -796,7 +796,7 @@ pub fn for_ring(line: &[u8]) -> Vec<u8> {
     {
         return line.to_vec();
     }
-    let Ok(mut root) = serde_json::from_slice::<Value>(line) else {
+    let Some(mut root) = parse_json(line) else {
         return line.to_vec();
     };
     let Some(top) = root.as_object_mut() else {
@@ -935,6 +935,56 @@ pub(crate) fn text<'a>(value: &'a Value, name: &str) -> &'a str {
 
 pub(crate) fn is_true(value: &Value, name: &str) -> bool {
     value.get(name) == Some(&Value::Bool(true))
+}
+
+/// Parses JSON, retrying once with lone UTF-16 surrogate escapes (`\ud83d` with no pair) made
+/// U+FFFD: valid JSON that serde_json refuses, and that JavaScript writes for a string cut mid-pair.
+pub(crate) fn parse_json(bytes: &[u8]) -> Option<Value> {
+    lenient(bytes, |b| serde_json::from_slice(b).ok())
+}
+
+pub(crate) fn lenient<T>(bytes: &[u8], parse: impl Fn(&[u8]) -> Option<T>) -> Option<T> {
+    parse(bytes).or_else(|| without_lone_surrogates(bytes).and_then(|fixed| parse(&fixed)))
+}
+
+/// The bytes with every unpaired `\uD800`-`\uDFFF` escape replaced by `\ufffd`, or `None` when there is none.
+fn without_lone_surrogates(bytes: &[u8]) -> Option<Vec<u8>> {
+    let unit = |at: usize| {
+        let digits = bytes.get(at..at + 4)?;
+        u16::from_str_radix(std::str::from_utf8(digits).ok()?, 16).ok()
+    };
+    let escape_at = |at: usize| bytes.get(at..at + 2) == Some(br"\u".as_slice());
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut changed = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != b'\\' {
+            out.push(bytes[i]);
+            i += 1;
+            continue;
+        }
+        let Some(code) = escape_at(i).then(|| unit(i + 2)).flatten() else {
+            let end = (i + 2).min(bytes.len());
+            out.extend_from_slice(&bytes[i..end]);
+            i = end;
+            continue;
+        };
+        let paired = (0xD800..=0xDBFF).contains(&code)
+            && escape_at(i + 6)
+            && unit(i + 8).is_some_and(|low| (0xDC00..=0xDFFF).contains(&low));
+        if paired {
+            out.extend_from_slice(&bytes[i..i + 12]);
+            i += 12;
+        } else if (0xD800..=0xDFFF).contains(&code) {
+            out.extend_from_slice(br"\ufffd");
+            changed = true;
+            i += 6;
+        } else {
+            out.extend_from_slice(&bytes[i..i + 6]);
+            i += 6;
+        }
+    }
+    changed.then_some(out)
 }
 
 pub(crate) fn contains(haystack: &[u8], needle: &[u8]) -> bool {
@@ -1812,6 +1862,26 @@ mod tests {
         };
         assert!(signature(&record).starts_with("busy|639300816012345678|"));
         assert!(ChatStream::signature(&HostRecord::default()).starts_with("||"));
+    }
+
+    #[test]
+    fn a_lone_surrogate_escape_is_read_as_a_replacement_character_and_pairs_are_left_alone() {
+        let cut = br#"{"text":"cut \ud83d","low":"\udc00 x","pair":"\ud83d\ude00","esc":"\\ud83d","tail":"\ud83d\n"}"#;
+        assert!(serde_json::from_slice::<Value>(cut).is_err());
+        let read = parse_json(cut).unwrap();
+        assert_eq!(("cut \u{fffd}", "\u{fffd} x", "😀", r"\ud83d", "\u{fffd}\n"), (
+            read["text"].as_str().unwrap(),
+            read["low"].as_str().unwrap(),
+            read["pair"].as_str().unwrap(),
+            read["esc"].as_str().unwrap(),
+            read["tail"].as_str().unwrap()
+        ));
+        assert!(without_lone_surrogates(br#"{"pair":"\ud83d\ude00","plain":"\u0041\\"}"#).is_none());
+        assert!(parse_json(b"{\"broken\":").is_none());
+
+        let tool = br#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t","content":"x"}]},"tool_use_result":{"stdout":"cut \ud83d"}}"#;
+        let kept = for_ring(tool);
+        assert!(serde_json::from_slice::<Value>(&kept).unwrap().get("tool_use_result").is_none());
     }
 
     #[test]

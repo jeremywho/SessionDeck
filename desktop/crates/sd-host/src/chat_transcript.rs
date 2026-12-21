@@ -11,7 +11,7 @@ use std::path::Path;
 use serde_json::{Map, Value};
 
 pub use crate::chat_frames::HistoryPage as Page;
-use crate::chat_stream::{is_true, without_image_data};
+use crate::chat_stream::{is_true, lenient, parse_json, without_image_data};
 
 const CHUNK: usize = 256 * 1024;
 
@@ -213,7 +213,7 @@ fn is_line_of(file: &mut File, start: i64, uuid: &str) -> std::io::Result<bool> 
             None => line_bytes.extend_from_slice(&buf[..n]),
         }
     }
-    let Ok(root) = serde_json::from_slice::<Value>(&line_bytes) else {
+    let Some(root) = parse_json(&line_bytes) else {
         return Ok(false);
     };
     Ok(root.get("uuid").and_then(Value::as_str).is_some_and(|own| equals_ignore_case(own, uuid)))
@@ -230,7 +230,7 @@ pub(crate) fn line(transcript_line: &[u8], at: i64) -> Option<Vec<u8>> {
     if trimmed.len() < 2 {
         return None;
     }
-    let root = serde_json::Deserializer::from_slice(trimmed).into_iter::<Value>().next()?.ok()?;
+    let root = lenient(trimmed, |b| serde_json::Deserializer::from_slice(b).into_iter::<Value>().next()?.ok())?;
     let kind = root.get("type").and_then(Value::as_str)?;
     if kind != "user" && kind != "assistant" {
         return None;
@@ -503,6 +503,18 @@ mod tests {
         assert_eq!(plain.as_slice(), crate::chat_stream::for_ring(plain).as_slice());
         let broken = b"{\"tool_use_result\" not json";
         assert_eq!(broken.as_slice(), crate::chat_stream::for_ring(broken).as_slice());
+    }
+
+    #[test]
+    fn a_message_cut_through_a_surrogate_pair_is_still_paged_and_found() {
+        let dir = tempfile::tempdir().unwrap();
+        let cut = r#"{"type":"user","uuid":"msg-2","message":{"role":"user","content":"cut \ud83d"}}"#.to_string();
+        let path = write(dir.path(), "cut.jsonl", &[user(1, ""), cut, user(3, "")], "\n", true);
+        assert_eq!(vec!["message 1", "cut \u{fffd}", "message 3"], saids(&before(&path, i64::MAX, 1 << 20, 100)));
+        let at = find(&path, "msg-2");
+        assert!(at > 0);
+        assert!(holds(&path, at, "msg-2"));
+        assert_eq!(vec!["message 1"], saids(&before(&path, at, 1 << 20, 100)));
     }
 
     #[test]
