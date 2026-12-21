@@ -128,6 +128,59 @@ mod tests {
     }
 
     #[test]
+    fn the_auto_restart_guard_survives_a_relaunch() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("auto-restarts.json");
+        AutoRestartLedger::new(&path).record("s1", "2.1.283", CLI);
+        let mut kinds = AutoRestartLedger::new(&path);
+        kinds.record("s2", "host-protocol-4", HOST_PROTOCOL);
+        assert!(kinds.done("s1", "2.1.283", CLI));
+        assert!(kinds.done("s2", "host-protocol-4", HOST_PROTOCOL));
+        assert!(!kinds.done("s2", "host-protocol-4", CLI));
+        kinds.record("s3", "2.1.284", CLI);
+        assert!(!kinds.done("s1", "2.1.283", CLI));
+        assert!(kinds.done("s2", "host-protocol-4", HOST_PROTOCOL));
+        AutoRestartLedger::new(&path).record("s1", "2.1.283", CLI);
+
+        let relaunched = AutoRestartLedger::new(&path);
+        assert!(relaunched.done("s1", "2.1.283", CLI));
+        assert!(!relaunched.done("s1", "2.1.284", CLI));
+        assert!(!relaunched.done("s2", "2.1.283", CLI));
+    }
+
+    #[test]
+    fn the_auto_restart_guard_keeps_only_the_current_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("auto-restarts.json");
+        let mut ledger = AutoRestartLedger::new(&path);
+        ledger.record("s1", "2.1.283", CLI);
+        ledger.record("s2", "2.1.284", CLI);
+
+        let relaunched = AutoRestartLedger::new(&path);
+        assert!(!relaunched.done("s1", "2.1.283", CLI));
+        assert!(relaunched.done("s2", "2.1.284", CLI));
+        assert!(!std::fs::read_to_string(&path).unwrap().contains("s1"));
+    }
+
+    #[test]
+    fn env_kinds_stay_isolated_per_provider() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ledger = AutoRestartLedger::new(dir.path().join("auto-restarts.json"));
+        let agy = env_kind(SessionProvider::Agy);
+        let claude = env_kind(SessionProvider::Claude);
+
+        ledger.record("s-agy", "env-CLOUD_CODE_URL=http://127.0.0.1:8330", &agy);
+        ledger.record("s-claude", "env-ANTHROPIC_BASE_URL=http://127.0.0.1:8317", &claude);
+        assert!(ledger.done("s-agy", "env-CLOUD_CODE_URL=http://127.0.0.1:8330", &agy));
+        assert!(ledger.done("s-claude", "env-ANTHROPIC_BASE_URL=http://127.0.0.1:8317", &claude));
+
+        ledger.record("s-agy-2", "env-none", &agy);
+        assert!(!ledger.done("s-agy", "env-CLOUD_CODE_URL=http://127.0.0.1:8330", &agy));
+        assert!(ledger.done("s-agy-2", "env-none", &agy));
+        assert!(ledger.done("s-claude", "env-ANTHROPIC_BASE_URL=http://127.0.0.1:8317", &claude));
+    }
+
+    #[test]
     fn env_kinds_are_per_provider() {
         assert_eq!("env-Claude", env_kind(SessionProvider::Claude));
         assert_eq!("env-Agy", env_kind(SessionProvider::Agy));

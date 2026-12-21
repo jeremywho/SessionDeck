@@ -306,6 +306,7 @@ impl Inner {
     }
 
     async fn restart(self: Arc<Self>, chosen: Vec<UpkeepDecision>, done: Arc<AtomicBool>) {
+        let _done = DoneOnDrop(done);
         tokio::task::yield_now().await;
         let decision = chosen[0].clone();
         let on_restart = Arc::clone(&self.on_restart);
@@ -337,7 +338,16 @@ impl Inner {
                 RETRY_FAILED_AFTER.as_secs() / 60
             ));
         }
-        done.store(true, Ordering::Release);
+    }
+}
+
+/// Marks the restart finished however its task ends (returns, panics, or is cancelled), as a
+/// faulted C# task still counts as completed: otherwise the gate would stay shut for good.
+struct DoneOnDrop(Arc<AtomicBool>);
+
+impl Drop for DoneOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
     }
 }
 
@@ -678,6 +688,27 @@ mod tests {
         assert!(!can_auto_resume(SessionProvider::Agy, "other", "t.jsonl", true, &agy, &can));
         assert!(can_auto_resume(SessionProvider::Claude, "x", "t.jsonl", true, &agy, &can));
         assert!(!can_auto_resume(SessionProvider::Codex, "agy-ok", "t.jsonl", false, &agy, &can));
+    }
+
+    #[test]
+    fn can_auto_resume_checks_agy_disk_transcript_for_agy_and_installed_versions_ignores_agy() {
+        let brain = tempfile::tempdir().unwrap();
+        let uuid = "6f1c2d3e-4b5a-4c6d-8e7f-0123456789ab";
+        let disk = sd_host::agy_disk::AgyDisk::new(Some(brain.path()));
+        let has = |id: &str| disk.has_transcript(id);
+        let never = |_: &str, _: bool| false;
+        assert!(!disk.has_transcript(uuid));
+        assert!(!can_auto_resume(SessionProvider::Agy, uuid, "", true, &has, &never));
+
+        let logs = brain.path().join(uuid).join(".system_generated").join("logs");
+        std::fs::create_dir_all(&logs).unwrap();
+        std::fs::write(logs.join("transcript.jsonl"), "{}\n").unwrap();
+
+        assert!(disk.has_transcript(uuid));
+        assert!(can_auto_resume(SessionProvider::Agy, uuid, "", true, &has, &never));
+        assert!(!can_auto_resume(SessionProvider::Agy, "not-a-uuid", "", true, &has, &never));
+        assert_eq!("", installed_versions::for_provider(SessionProvider::Agy));
+        assert_eq!("", installed_versions::for_provider(SessionProvider::OpenCode));
     }
 
     fn upkeep_with(dir: &tempfile::TempDir, on_restart: RestartFn, now: Clock) -> UpkeepService {

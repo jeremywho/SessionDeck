@@ -194,6 +194,49 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn cpu_and_memory_come_at_once_and_cpu_needs_two_samples() {
+        let mut sampler = MachineLoadSampler::new();
+        let first = sampler.sample_cpu_and_memory(-1);
+        assert!(first.memory_total_gb > 1.0);
+        assert!((0..=100).contains(&first.memory_percent));
+        assert_eq!(-1, first.cpu_percent);
+        assert_eq!(-1, first.gpu_percent);
+        std::thread::sleep(Duration::from_millis(300));
+        let second = sampler.sample_cpu_and_memory(7);
+        assert!((0..=100).contains(&second.cpu_percent));
+        assert_eq!(7, second.gpu_percent);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_monitor_publishes_cpu_and_memory_before_the_gpu_counters_have_opened() {
+        let (open, gate) = std::sync::mpsc::channel::<()>();
+        let gate = Mutex::new(gate);
+        let monitor = MachineLoadMonitor::new(
+            Some(Duration::from_millis(100)),
+            Some(Box::new(move || {
+                let _ = gate.lock().unwrap().recv();
+                42
+            })),
+        );
+        let wait_for = |done: &dyn Fn() -> bool| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while !done() && std::time::Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+        wait_for(&|| monitor.latest().is_some());
+        let latest = monitor.latest().expect("a sample before the gpu reading");
+        assert!(latest.memory_total_gb > 1.0);
+        assert_eq!(-1, latest.gpu_percent);
+        assert!(regex::Regex::new(r"^-?\d+/-?\d+/-1$").unwrap().is_match(&monitor.signature()), "{}", monitor.signature());
+        open.send(()).unwrap();
+        wait_for(&|| monitor.latest().is_some_and(|l| l.gpu_percent == 42));
+        assert_eq!(Some(42), monitor.latest().map(|l| l.gpu_percent));
+    }
+
     #[test]
     fn the_signature_is_whole_percentages() {
         let l = MachineLoad { cpu_percent: 12, memory_percent: 40, memory_used_gb: 51.2, memory_total_gb: 128.0, gpu_percent: 3, sampled_at_utc: String::new() };
