@@ -5800,7 +5800,7 @@ mod tests_part_b {
         let first = shown.len();
         let nth = |from_end: usize| {
             let line = 1000 - from_end;
-            format!("{}{}", if line % 2 == 0 { "question " } else { "answer " }, line / 2 + 1)
+            format!("{}{}", if line.is_multiple_of(2) { "question " } else { "answer " }, line / 2 + 1)
         };
         assert_eq!(nth(first + 1), said(&lines[lines.len() - 1]));
         assert_eq!(nth(first + 2), said(&lines[lines.len() - 2]));
@@ -6331,5 +6331,999 @@ mod tests_part_b {
         assert!(reopen_with_subagents(&plain, "File Lister", 1).iter().any(|x| ty(x) == "system" && s(x, "subtype") == "task_started"));
         disk.0.lock().unwrap().helpers.get_mut(AGY_OTHER).unwrap().push(AgySubagent { id: SUB2.into(), role: "File Lister".into(), type_name: "self".into(), state: ALIVE.into(), spawn_step: 5 });
         assert_eq!(vec!["user", "assistant", "user", "assistant"], reopen_with_subagents(&disk, "File Lister", 1).iter().map(ty).collect::<Vec<_>>());
+    }
+}
+
+#[cfg(test)]
+mod tests_part_c {
+    use super::tests::*;
+    use super::*;
+    use crate::agy_disk::AgySubagent;
+    use crate::agy_disk::tests::{asked, calling, outcome, planned};
+    use base64::Engine;
+    use chrono::TimeZone;
+    use std::collections::HashSet;
+
+    const AGY_RUN: &str = r#"{"sessionUpdate":"tool_call","toolCallId":"call_1797129992166531750","name":"run_command","args":{"CommandLine":"echo acp-lab-one","WaitMsBeforeAsync":5000,"toolSummary":"Echo acp-lab-one"},"status":"in_progress","kind":"execute","title":"echo acp-lab-one","rawInput":{"CommandLine":"echo acp-lab-one","WaitMsBeforeAsync":5000,"toolSummary":"Echo acp-lab-one"}}"#;
+    const AGY_RUN_DONE: &str = r#"{"sessionUpdate":"tool_call_update","toolCallId":"call_1797129992166531750","name":"run_command","args":{"CommandLine":"echo acp-lab-one","WaitMsBeforeAsync":5000,"toolSummary":"Echo acp-lab-one"},"status":"completed","kind":"execute","title":"echo acp-lab-one","rawInput":{"CommandLine":"echo acp-lab-one","WaitMsBeforeAsync":5000,"toolSummary":"Echo acp-lab-one"},"rawOutput":{"output":"Created At: 2026-11-13T07:27:48-06:00\nCompleted At: 2026-11-13T07:27:48-06:00\nCommand exited with code 0.\n\nCommand output:\nacp-lab-one\r\n","exit_code":0},"content":[{"type":"content","content":{"type":"text","text":"Created At: 2026-11-13T07:27:48-06:00\nCompleted At: 2026-11-13T07:27:48-06:00\nCommand exited with code 0.\n\nCommand output:\nacp-lab-one\r\n"}}]}"#;
+    const AGY_ASK: &str = r#"{"jsonrpc":"2.0","method":"session/request_permission","params":{"sessionId":"@SID@","toolCall":{"sessionUpdate":"tool_call","toolCallId":"call_1797129992166531750","name":"run_command","args":{"CommandLine":"echo acp-lab-one","WaitMsBeforeAsync":5000,"toolSummary":"Echo acp-lab-one"},"status":"pending","kind":"execute","title":"echo acp-lab-one","rawInput":{"CommandLine":"echo acp-lab-one","WaitMsBeforeAsync":5000,"toolSummary":"Echo acp-lab-one"}},"options":[{"optionId":"allow","name":"Allow","kind":"allow_once"},{"optionId":"deny","name":"Deny","kind":"reject_once"}]},"id":"@ID@"}"#;
+
+    fn agy_asking(id: &str) -> String {
+        AGY_ASK.replace("@SID@", AGY_ID).replace("@ID@", id)
+    }
+
+    /// `GetProperty(name)`: the property must be there.
+    fn get(e: &Value, name: &str) -> Value {
+        e.get(name).cloned().unwrap_or_else(|| panic!("no {name} in {e}"))
+    }
+
+    /// `GetProperty(name).GetBoolean()`.
+    fn flag(e: &Value, name: &str) -> bool {
+        get(e, name).as_bool().unwrap_or_else(|| panic!("{name} is not a boolean in {e}"))
+    }
+
+    /// `page.GetProperty("lines").EnumerateArray().ToList()`.
+    fn lines_of(page: &Value) -> Vec<Value> {
+        get(page, "lines").as_array().unwrap_or_else(|| panic!("lines is not an array in {page}")).clone()
+    }
+
+    fn shown_of(seed: &ChatSeed) -> Vec<Value> {
+        seed.lines.iter().map(|b| l(b)).collect()
+    }
+
+    /// `l => Sub(l) ?? Type(l)`.
+    fn sub_or_type(line: &Value) -> String {
+        sub(line).unwrap_or_else(|| ty(line))
+    }
+
+    fn somes(names: &[&str]) -> Vec<Option<String>> {
+        names.iter().map(|n| Some(n.to_string())).collect()
+    }
+
+    fn utc(y: i32, mo: u32, d: u32, h: u32, mi: u32, se: u32) -> DateTime<Utc> {
+        Utc.with_ymd_and_hms(y, mo, d, h, mi, se).unwrap()
+    }
+
+    fn subagent(id: &str, role: &str, state: &str, spawn_step: i32) -> AgySubagent {
+        AgySubagent { id: id.into(), role: role.into(), type_name: "self".into(), state: state.into(), spawn_step }
+    }
+
+    /// A chat built with `new AcpChat(...)` and taken through `initialize` and `session/new` the way the C# tests in this part spell it.
+    fn opened_by_hand(mut chat: AcpChat) -> (AcpChat, HostRecord) {
+        let mut record = HostRecord::default();
+        let hello = single(sent(&chat.start()));
+        let create = single(sent(&chat.from_cli(&j(&response(id(&hello), AGY_INIT)), &mut record, t0())));
+        chat.from_cli(&j(&response(id(&create), &agy_new())), &mut record, t0());
+        (chat, record)
+    }
+
+    // ---- pages, calls and subagents at the edges ----
+
+    #[test]
+    fn a_page_begins_at_a_message_of_the_conversation_and_holds_the_call_of_every_subagent_line_in_it() {
+        let (mut chat, mut record, _) = delegated("File Lister", true);
+        let mut steps = Vec::new();
+        for i in 0..260 {
+            steps.push(planned(2 * i + 1, "2026-03-04T10:00:02Z", "", "", &[("run_command", "CommandLine", format!("\"step {i}\"").as_str())]));
+            steps.push(outcome(2 * i + 2, "2026-03-04T10:00:03Z", "ok", "DONE"));
+        }
+        chat.outside(news(AGY_ID, vec![(SUB1, "File Lister", ALIVE, steps_of(&steps))]), &mut record, after(20.0));
+        chat.from_cli(&j(&update(AGY_ID, &chunk_of("agent_message_chunk", "It ran them all.", ""))), &mut record, after(30.0));
+        let said_line = single(kept(&chat.tick(&mut record, after(33.0))));
+
+        let page = earlier(&mut chat, &s(&said_line, "uuid"));
+        let lines = lines_of(&page);
+        assert!(lines.len() > PAGE_LINES, "the subagent's lines are more than a page");
+        assert!(top(&lines[0]));
+        assert_eq!(("call_sp1".to_string(), "Agent".to_string()), (s(&lines[0], "uuid"), s(&block(&lines[0]), "name")));
+        for line in lines.iter().filter(|l| ty(l) != "system" && under(l).is_some()) {
+            assert_eq!(Some("call_sp1".to_string()), under(line));
+        }
+        assert_eq!(520, lines.iter().filter(|l| under(l).as_deref() == Some("call_sp1")).count());
+        let first = earlier(&mut chat, &s(&lines[0], "uuid"));
+        assert!(get(&first, "next").is_null());
+        assert_eq!("have a subagent list the files", said(lines_of(&first).iter().find(|l| ty(l) == "user").unwrap()));
+    }
+
+    #[test]
+    fn a_page_of_subagent_lines_whose_call_is_no_longer_kept_reaches_back_to_the_start_and_ends_there() {
+        let (mut chat, mut record, _) = delegated("File Lister", true);
+        chat.log_most = 40_000;
+        let mut steps = Vec::new();
+        for i in 0..300 {
+            steps.push(planned(2 * i + 1, "2026-03-04T10:00:02Z", "", "", &[("run_command", "CommandLine", format!("\"step {i}\"").as_str())]));
+            steps.push(outcome(2 * i + 2, "2026-03-04T10:00:03Z", "ok", "DONE"));
+        }
+        chat.outside(news(AGY_ID, vec![(SUB1, "File Lister", ALIVE, steps_of(&steps))]), &mut record, after(20.0));
+        chat.log_most = 64 * 1024 * 1024;
+        for i in 300..520 {
+            let pair = [
+                planned(2 * i + 1, "2026-03-04T10:00:02Z", "", "", &[("run_command", "CommandLine", format!("\"step {i}\"").as_str())]),
+                outcome(2 * i + 2, "2026-03-04T10:00:03Z", "ok", "DONE"),
+            ];
+            chat.outside(news(AGY_ID, vec![(SUB1, "File Lister", ALIVE, steps_of(&pair))]), &mut record, after(21.0));
+        }
+        chat.from_cli(&j(&update(AGY_ID, &chunk_of("agent_message_chunk", "It ran them all.", ""))), &mut record, after(30.0));
+        let said_line = single(kept(&chat.tick(&mut record, after(33.0))));
+
+        let page = earlier(&mut chat, &s(&said_line, "uuid"));
+        let lines = lines_of(&page);
+        assert!(!lines.iter().any(|l| ty(l) == "assistant" && under(l).is_none()));
+        assert!(lines.len() > PAGE_LINES);
+        assert!(get(&page, "next").is_null());
+    }
+
+    #[test]
+    fn a_reopened_conversation_never_begins_in_the_middle_of_what_a_subagent_did() {
+        let disk = FakeDisk::default();
+        disk.helpers(AGY_OTHER, vec![subagent(SUB1, "File Lister", ALIVE, 2)]);
+        let mut steps = Vec::new();
+        for i in 0..30 {
+            steps.push(planned(2 * i + 1, "2026-03-04T10:00:02Z", "", "", &[("run_command", "CommandLine", format!("\"step {i}\"").as_str())]));
+            steps.push(outcome(2 * i + 2, "2026-03-04T10:00:03Z", "ok", "DONE"));
+        }
+        disk.keep(SUB1, steps_of(&steps));
+
+        let (mut chat, mut record) = opened_by_hand(AcpChat::new("Agy", CWD, "", "", "", "").with_budget(3_000).with_disk(Box::new(disk.clone())));
+        let load = single(sent(&chat.resume("r1", AGY_OTHER, "viewer-a")));
+        chat.from_cli(&j(&update(AGY_OTHER, &chunk_of("user_message_chunk", "have a subagent list the files", ""))), &mut record, t0());
+        chat.from_cli(&j(&update(AGY_OTHER, &spawning("call_old", "completed", "File Lister", false))), &mut record, t0());
+        chat.from_cli(&j(&update(AGY_OTHER, &chunk_of("agent_message_chunk", "It ran them all.", ""))), &mut record, t0());
+        let seed = seeded(&chat.from_cli(&j(&response(id(&load), &agy_loaded())), &mut record, t0()));
+        let shown = shown_of(&seed);
+        assert!(seed.earlier);
+        assert!(top(&shown[0]), "what is shown begins at a message of the conversation itself");
+        assert_eq!("It ran them all.", said(shown.last().unwrap()));
+
+        let page = lines_of(&earlier(&mut chat, &s(&shown[0], "uuid")));
+        assert_eq!("call_old", s(page.iter().find(|l| ty(l) == "assistant").unwrap(), "uuid"));
+        assert_eq!(60, page.iter().filter(|l| ty(l) != "system" && under(l).as_deref() == Some("call_old")).count());
+    }
+
+    #[test]
+    fn a_call_that_started_no_subagent_is_not_given_the_next_ones() {
+        let (mut chat, mut record, _) = open("Agy");
+        prompt(&mut chat, &mut record, "a helper");
+        chat.from_cli(&j(&update(AGY_ID, &spawning("call_a", "in_progress", "Reader", false))), &mut record, after(1.0));
+        chat.from_cli(&j(&update(AGY_ID, &spawning("call_a", "failed", "Reader", true))), &mut record, after(2.0));
+        chat.from_cli(&j(&update(AGY_ID, &spawning("call_b", "in_progress", "Reader", false))), &mut record, after(3.0));
+        assert_eq!("call_b", s(&single(kept(&chat.outside(news(AGY_ID, vec![(SUB1, "Reader", ALIVE, Vec::new())]), &mut record, after(4.0)))), "tool_use_id"));
+
+        let (mut late, mut late_record, _) = open("Agy");
+        prompt(&mut late, &mut late_record, "a helper");
+        late.from_cli(&j(&update(AGY_ID, &spawning("call_a", "in_progress", "Reader", false))), &mut late_record, after(1.0));
+        late.from_cli(&j(&update(AGY_ID, &spawning("call_a", "completed", "Reader", true))), &mut late_record, after(2.0));
+        late.from_cli(&j(&update(AGY_ID, &spawning("call_b", "in_progress", "Reader", false))), &mut late_record, after(200.0));
+        assert_eq!("call_b", s(&single(kept(&late.outside(news(AGY_ID, vec![(SUB1, "Reader", ALIVE, Vec::new())]), &mut late_record, after(201.0)))), "tool_use_id"));
+    }
+
+    #[test]
+    fn a_subagent_that_was_there_long_before_a_call_was_not_started_by_it() {
+        let (mut chat, mut record, _) = open("Agy");
+        prompt(&mut chat, &mut record, "a helper");
+        assert!(kept(&chat.outside(news(AGY_ID, vec![(SUB1, "Reader", ALIVE, steps_of(&[planned(1, "2026-03-04T10:00:02Z", "Hello.", "", &[])]))]), &mut record, after(10.0))).is_empty());
+        assert!(kept(&chat.outside(news(AGY_ID, vec![(SUB1, "Reader", ALIVE, steps_of(&[planned(2, "2026-03-04T10:02:00Z", "Still nobody's.", "", &[])]))]), &mut record, after(150.0))).is_empty());
+        assert_eq!("Agent", s(&block(&single(kept(&chat.from_cli(&j(&update(AGY_ID, &spawning("call_a", "in_progress", "", false))), &mut record, after(200.0))))), "name"));
+        assert!(kept(&chat.outside(news(AGY_ID, vec![(SUB1, "Reader", ALIVE, steps_of(&[planned(3, "2026-03-04T10:03:00Z", "Still here.", "", &[])]))]), &mut record, after(201.0))).is_empty());
+        let own = single(kept(&chat.outside(news(AGY_ID, vec![(SUB2, "", ALIVE, Vec::new())]), &mut record, after(202.0))));
+        assert_eq!(("task_started".to_string(), "call_a".to_string(), SUB2.to_string()), (s(&own, "subtype"), s(&own, "tool_use_id"), s(&own, "task_id")));
+    }
+
+    #[test]
+    fn a_move_that_fails_leaves_the_open_conversation_its_subagents_and_its_timers() {
+        let (mut chat, mut record, _) = delegated("File Lister", true);
+        chat.outside(news(AGY_ID, vec![(SUB1, "File Lister", ALIVE, Vec::new())]), &mut record, after(10.0));
+        assert_eq!("scheduled", record.agent_status);
+        let load = single(sent(&chat.resume("r1", AGY_OTHER, "viewer-a")));
+        let during = kept(&chat.outside(
+            news(AGY_ID, vec![(SUB1, "File Lister", ALIVE, steps_of(&[planned(1, "2026-03-04T10:00:02Z", "", "", &[("run_command", "CommandLine", "\"dir\"")])]))]),
+            &mut record,
+            after(11.0),
+        ));
+        assert_eq!(Some("call_sp1".to_string()), under(&during[0]));
+        let refused = chat.from_cli(&j(&failure(id(&load), "no such conversation")), &mut record, after(12.0));
+        assert!(refused.iter().any(|e| e.kind == ChatEffectKind::Reply));
+        chat.tick(&mut record, after(13.0));
+        assert_eq!("scheduled", record.agent_status);
+        let later = kept(&chat.outside(news(AGY_ID, vec![(SUB1, "File Lister", ALIVE, steps_of(&[outcome(2, "2026-03-04T10:00:09Z", "a.txt", "DONE")]))]), &mut record, after(14.0)));
+        assert_eq!((Some("call_sp1".to_string()), "a.txt".to_string()), (under(&later[0]), s(&block(&later[0]), "content")));
+
+        let (mut timed, mut timed_record, _) = open("Agy");
+        let turn = prompt(&mut timed, &mut timed_record, "in a minute, say it");
+        timed.from_cli(&j(&update(AGY_ID, &schedule("call_s1", "in_progress", false))), &mut timed_record, after(3.0));
+        timed.from_cli(&j(&response(id(&turn), &stopped("end_turn"))), &mut timed_record, after(6.0));
+        assert_eq!("scheduled", timed_record.agent_status);
+        let moving = single(sent(&timed.resume("r1", AGY_OTHER, "viewer-a")));
+        timed.from_cli(&j(&update(AGY_OTHER, &schedule("call_other", "in_progress", false))), &mut timed_record, after(7.0));
+        timed.from_cli(&j(&failure(id(&moving), "no such conversation")), &mut timed_record, after(8.0));
+        timed.tick(&mut timed_record, after(9.0));
+        assert_eq!("scheduled", timed_record.agent_status);
+        timed.from_cli(&j(&update(AGY_ID, &schedule("call_s1", "completed", true))), &mut timed_record, after(60.0));
+        assert_eq!("busy", timed_record.agent_status);
+        assert_eq!("result", ty(&single(kept(&timed.tick(&mut timed_record, after(91.0))))));
+        assert_eq!("idle", timed_record.agent_status);
+    }
+
+    #[test]
+    fn a_timer_of_the_conversation_moved_away_from_is_not_waited_on_in_the_one_moved_to() {
+        let (mut chat, mut record, _) = open("Agy");
+        let turn = prompt(&mut chat, &mut record, "in a minute, say it");
+        chat.from_cli(&j(&update(AGY_ID, &schedule("call_s1", "in_progress", false))), &mut record, after(3.0));
+        chat.from_cli(&j(&response(id(&turn), &stopped("end_turn"))), &mut record, after(6.0));
+        assert_eq!("scheduled", record.agent_status);
+        let load = single(sent(&chat.resume("r1", AGY_OTHER, "viewer-a")));
+        chat.from_cli(&j(&response(id(&load), &agy_loaded())), &mut record, after(8.0));
+        assert_eq!("idle", record.agent_status);
+        chat.tick(&mut record, after(9.0));
+        assert_eq!("idle", record.agent_status);
+    }
+
+    #[test]
+    fn a_message_that_came_to_nothing_is_still_ended_for_the_viewers_that_saw_it_begin() {
+        let (mut chat, mut record) = after_a_turn("Agy");
+        let begun = passed(&chat.from_cli(&j(&update(AGY_ID, &chunk_of("agent_message_chunk", "\n\n", ""))), &mut record, after(40.0)));
+        assert!(begun.iter().any(|l| ty(l) == "stream_event" && s(&get(l, "event"), "type") == "content_block_start"));
+        let ended = single(kept(&chat.tick(&mut record, after(43.0))));
+        assert_eq!(("assistant".to_string(), "text".to_string(), "\n\n".to_string()), (ty(&ended), s(&block(&ended), "type"), s(&block(&ended), "text")));
+        let next = chat.from_cli(&j(&update(AGY_ID, &chunk_of("agent_message_chunk", "The answer.", ""))), &mut record, after(46.0));
+        assert!(passed(&next).iter().any(|l| ty(l) == "stream_event" && s(&get(l, "event"), "type") == "content_block_start"));
+        assert_eq!("The answer.", said(&single(kept(&chat.tick(&mut record, after(49.0))))));
+
+        let (mut thinking, mut thinker, _) = open("Agy");
+        prompt(&mut thinking, &mut thinker, "go");
+        thinking.from_cli(&j(&update(AGY_ID, &chunk_of("agent_thought_chunk", " ", ""))), &mut thinker, after(1.0));
+        let closed = single(kept(&thinking.from_cli(&j(&update(AGY_ID, &chunk_of("agent_message_chunk", "Done.", ""))), &mut thinker, after(2.0))));
+        assert_eq!(("thinking".to_string(), String::new()), (s(&block(&closed), "type"), s(&block(&closed), "thinking")));
+    }
+
+    #[test]
+    fn a_blank_message_read_back_from_an_earlier_process_is_left_out() {
+        let (mut chat, mut record, _) = open("OpenCode");
+        let load = single(sent(&chat.resume("r1", OC_OTHER, "viewer-a")));
+        for said_update in [
+            chunk_of("user_message_chunk", "first", ""),
+            chunk_of("agent_message_chunk", " \n", ""),
+            chunk_of("agent_thought_chunk", "  ", ""),
+            chunk_of("user_message_chunk", "second", ""),
+            chunk_of("agent_message_chunk", "an answer", ""),
+        ] {
+            chat.from_cli(&j(&update(OC_OTHER, &said_update)), &mut record, t0());
+        }
+        let lines = shown_of(&seeded(&chat.from_cli(&j(&response(id(&load), &oc_config())), &mut record, t0())));
+        assert_eq!(vec!["first", "second", "an answer"], lines.iter().map(said).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn a_replay_that_goes_on_after_the_agent_said_the_conversation_was_open_is_still_the_past() {
+        let disk = FakeDisk::default();
+        disk.keep(
+            AGY_OTHER,
+            steps_of(&[
+                asked(0, "2026-03-04T10:00:05Z", "question 1"),
+                planned(1, "2026-03-04T10:00:07Z", "answer 1", "", &[]),
+                asked(2, "2026-03-04T18:30:00Z", "question 2"),
+                planned(3, "2026-03-04T18:30:09Z", "answer 2", "", &[("run_command", "CommandLine", "\"dir\"")]),
+            ]),
+        );
+        let (mut chat, mut record) = opened_by_hand(AcpChat::new("Agy", CWD, "", "", "", "").with_disk(Box::new(disk.clone())));
+        let load = single(sent(&chat.resume("r1", AGY_OTHER, "viewer-a")));
+        chat.from_cli(&j(&update(AGY_OTHER, &chunk_of("user_message_chunk", "question 1", ""))), &mut record, t0());
+        chat.from_cli(&j(&update(AGY_OTHER, &chunk_of("agent_message_chunk", "answer 1", ""))), &mut record, t0());
+        let opened = chat.from_cli(&j(&response(id(&load), &agy_loaded())), &mut record, t0());
+        assert_eq!(vec!["question 1", "answer 1"], shown_of(&seeded(&opened)).iter().map(said).collect::<Vec<_>>());
+
+        let mut more = Vec::new();
+        more.extend(chat.from_cli(&j(&update(AGY_OTHER, &chunk_of("user_message_chunk", "question 2", ""))), &mut record, after(0.1)));
+        more.extend(chat.from_cli(&j(&update(AGY_OTHER, &chunk_of("agent_message_chunk", "answer 2", ""))), &mut record, after(0.2)));
+        more.extend(chat.from_cli(&j(&update(AGY_OTHER, AGY_RUN)), &mut record, after(0.3)));
+        more.extend(chat.from_cli(&j(&update(AGY_OTHER, r#"{"sessionUpdate":"usage_update","used":4321,"size":1048576}"#)), &mut record, after(0.3)));
+        assert!(more.is_empty());
+        assert_eq!("idle", record.agent_status);
+        assert!(chat.from_viewer(&j(&user_says("and now?")), &mut record, after(0.4)).is_empty());
+        assert!(chat.tick(&mut record, after(0.9)).is_empty());
+        assert!(chat.from_cli(&j(&update(AGY_OTHER, &chunk_of("agent_message_chunk", "the last of it", ""))), &mut record, after(0.95)).is_empty());
+        assert!(chat.tick(&mut record, after(1.5)).is_empty());
+
+        let ended = chat.tick(&mut record, after(2.0));
+        let mut kept_lines = kept(&ended);
+        assert_eq!(("the last of it".to_string(), true), (said(&kept_lines[3]), flag(&kept_lines[3], "history")));
+        kept_lines.remove(3);
+        assert_eq!(vec!["user", "assistant", "assistant", "user"], kept_lines.iter().take(4).map(ty).collect::<Vec<_>>());
+        assert_eq!(
+            ("question 2".to_string(), "answer 2".to_string(), "Shell".to_string()),
+            (said(&kept_lines[0]), said(&kept_lines[1]), s(&block(&kept_lines[2]), "name"))
+        );
+        for line in kept_lines.iter().take(3) {
+            assert!(flag(line, "history"));
+        }
+        assert_eq!(
+            vec![Some("2026-03-04T18:30:00.000Z".to_string()), Some("2026-03-04T18:30:09.000Z".to_string()), None],
+            kept_lines.iter().take(3).map(when).collect::<Vec<_>>()
+        );
+        assert!(passed(&ended).iter().filter(|l| ty(l) == "stream_event").count() == 0);
+        assert_eq!("and now?", said(&kept_lines[3]));
+        assert_eq!("session/prompt", method(&single(sent(&ended))));
+        assert_eq!((4321_i64, "busy".to_string()), (record.context_tokens, record.agent_status.clone()));
+        assert!(passed(&chat.from_cli(&j(&update(AGY_OTHER, &chunk_of("agent_message_chunk", "Now this.", ""))), &mut record, after(3.0))).iter().any(|l| ty(l) == "stream_event"));
+        assert_eq!(
+            vec!["question 1", "answer 1", "question 2", "answer 2"],
+            lines_of(&earlier(&mut chat, &s(&kept_lines[3], "uuid")))
+                .iter()
+                .filter(|l| ty(l) != "assistant" || s(&block(l), "type") == "text")
+                .take(4)
+                .map(said)
+                .collect::<Vec<_>>()
+        );
+    }
+
+    // ---- work that goes on with nothing said: commands in the background, and long silences ----
+
+    #[test]
+    fn a_turn_that_ends_with_commands_still_running_is_waiting_on_them_and_goes_on_when_each_reports() {
+        let (mut chat, mut record, _) = open("Agy");
+        let turn = prompt(&mut chat, &mut record, "run the three reviewers");
+        chat.from_cli(&j(&update(AGY_ID, &running("call_a", "in_progress", false))), &mut record, after(1.0));
+        chat.from_cli(&j(&update(AGY_ID, &running("call_b", "in_progress", false))), &mut record, after(2.0));
+        chat.from_cli(&j(&update(AGY_ID, &chunk_of("agent_message_chunk", "I will wait for both.", ""))), &mut record, after(3.0));
+        let ended = kept(&chat.from_cli(&j(&response(id(&turn), &stopped("end_turn"))), &mut record, after(4.0)));
+        assert_eq!(vec!["call_a", "call_b"], still_running(&single_where(ended, |l| ty(l) == "result")));
+        assert_eq!(("scheduled".to_string(), "Stop".to_string()), (record.agent_status.clone(), record.last_event.clone()));
+        assert!(chat.tick(&mut record, after(100.0)).is_empty());
+        assert_eq!("scheduled", record.agent_status);
+
+        let back = chat.from_cli(&j(&update(AGY_ID, &running("call_a", "completed", true))), &mut record, after(130.0));
+        assert_eq!("busy", record.agent_status);
+        assert!(passed(&back).iter().any(|l| ty(l) == "system" && s(l, "subtype") == "init"));
+        chat.from_cli(&j(&update(AGY_ID, &chunk_of("agent_message_chunk", "The first is done.", ""))), &mut record, after(140.0));
+        assert_eq!("The first is done.", said(&single(kept(&chat.tick(&mut record, after(142.0))))));
+        let paused = single(kept(&chat.tick(&mut record, after(171.0))));
+        assert_eq!(("result".to_string(), "call_b".to_string()), (ty(&paused), single(still_running(&paused))));
+        assert_eq!("scheduled", record.agent_status);
+
+        chat.from_cli(&j(&update(AGY_ID, &running("call_b", "completed", true))), &mut record, after(300.0));
+        assert_eq!("busy", record.agent_status);
+        chat.from_cli(&j(&update(AGY_ID, &chunk_of("agent_message_chunk", "Both are done.", ""))), &mut record, after(305.0));
+        chat.tick(&mut record, after(307.0));
+        let done = single(kept(&chat.tick(&mut record, after(336.0))));
+        assert!(still_running(&done).is_empty());
+        assert_eq!("idle", record.agent_status);
+    }
+
+    #[test]
+    fn work_that_goes_silent_after_a_call_is_still_work_until_the_agent_has_spoken() {
+        let (mut chat, mut record) = after_a_turn("Agy");
+        chat.from_cli(&j(&update(AGY_ID, &chunk_of("agent_message_chunk", "One more thing.", ""))), &mut record, after(40.0));
+        chat.from_cli(&j(&update(AGY_ID, AGY_RUN)), &mut record, after(41.0));
+        chat.from_cli(&j(&update(AGY_ID, AGY_RUN_DONE)), &mut record, after(43.0));
+        assert_eq!("busy", record.agent_status);
+        for later in [75.0, 200.0, 366.0, 600.0] {
+            assert!(!kept(&chat.tick(&mut record, after(later))).iter().any(|l| ty(l) == "result"));
+            assert_eq!("busy", record.agent_status);
+        }
+        chat.from_cli(&j(&update(AGY_ID, &chunk_of("agent_thought_chunk", "Now the summary.", ""))), &mut record, after(610.0));
+        assert!(!kept(&chat.tick(&mut record, after(700.0))).iter().any(|l| ty(l) == "result"));
+        chat.from_cli(&j(&update(AGY_ID, &chunk_of("agent_message_chunk", "All done.", ""))), &mut record, after(710.0));
+        chat.tick(&mut record, after(712.0));
+        assert!(chat.tick(&mut record, after(739.0)).is_empty());
+        assert_eq!("result", ty(&single(kept(&chat.tick(&mut record, after(740.0))))));
+        assert_eq!("idle", record.agent_status);
+
+        let (mut thinking, mut thinker) = after_a_turn("Agy");
+        thinking.from_cli(&j(&update(AGY_ID, &chunk_of("agent_message_chunk", "Let me check one thing.", ""))), &mut thinker, after(40.0));
+        thinking.from_cli(&j(&update(AGY_ID, &chunk_of("agent_thought_chunk", "Is the count right?", ""))), &mut thinker, after(41.0));
+        assert!(!kept(&thinking.tick(&mut thinker, after(44.0))).iter().any(|l| ty(l) == "result"));
+        assert!(thinking.tick(&mut thinker, after(120.0)).is_empty());
+        assert_eq!("busy", thinker.agent_status);
+
+        let (mut silent, mut stuck) = after_a_turn("Agy");
+        silent.from_cli(&j(&update(AGY_ID, AGY_RUN)), &mut stuck, after(41.0));
+        silent.from_cli(&j(&update(AGY_ID, AGY_RUN_DONE)), &mut stuck, after(43.0));
+        assert!(silent.tick(&mut stuck, after(43.0 + 599.0)).is_empty());
+        assert_eq!("result", ty(&single(kept(&silent.tick(&mut stuck, after(43.0 + 600.0))))));
+        assert_eq!("idle", stuck.agent_status);
+    }
+
+    #[test]
+    fn a_call_that_ends_a_moment_after_its_turn_or_in_a_turn_that_was_stopped_is_not_work_in_the_background() {
+        let (mut chat, mut record, _) = open("Agy");
+        let turn = prompt(&mut chat, &mut record, "run it");
+        chat.from_cli(&j(&update(AGY_ID, &running("call_a", "in_progress", false))), &mut record, after(1.0));
+        chat.from_cli(&j(&response(id(&turn), &stopped("end_turn"))), &mut record, after(2.0));
+        assert!(passed(&chat.from_cli(&j(&update(AGY_ID, &running("call_a", "completed", true))), &mut record, after(2.5))).is_empty());
+        chat.tick(&mut record, after(3.0));
+        assert_eq!("idle", record.agent_status);
+
+        let (mut cut_chat, mut cut_record, _) = open("Agy");
+        let cut = prompt(&mut cut_chat, &mut cut_record, "run it");
+        cut_chat.from_cli(&j(&update(AGY_ID, &running("call_a", "in_progress", false))), &mut cut_record, after(1.0));
+        cut_chat.from_viewer(&j(&interrupt("i1")), &mut cut_record, after(2.0));
+        let end = kept(&cut_chat.from_cli(&j(&response(id(&cut), &stopped("cancelled"))), &mut cut_record, after(3.0)));
+        assert!(still_running(&single_where(end, |l| ty(l) == "result")).is_empty());
+        assert_eq!("idle", cut_record.agent_status);
+        cut_chat.tick(&mut cut_record, after(10.0));
+        assert_eq!("idle", cut_record.agent_status);
+
+        let (mut old, mut old_record, _) = open("Agy");
+        let long_turn = prompt(&mut old, &mut old_record, "run it");
+        old.from_cli(&j(&update(AGY_ID, &running("call_a", "in_progress", false))), &mut old_record, after(1.0));
+        old.from_cli(&j(&response(id(&long_turn), &stopped("end_turn"))), &mut old_record, after(2.0));
+        old.tick(&mut old_record, after(7199.0));
+        assert_eq!("scheduled", old_record.agent_status);
+        old.tick(&mut old_record, after(7202.0));
+        assert_eq!("idle", old_record.agent_status);
+    }
+
+    #[test]
+    fn no_two_lines_of_a_conversation_have_one_id() {
+        let (mut chat, mut record) = after_a_turn("OpenCode");
+        chat.from_cli(&j(&update(OC_ID, &chunk_of("agent_message_chunk", "One more thing.", "msg_late"))), &mut record, after(40.0));
+        let first = single(kept(&chat.tick(&mut record, after(43.0))));
+        chat.from_cli(&j(&update(OC_ID, &chunk_of("agent_message_chunk", "And another.", "msg_late"))), &mut record, after(44.0));
+        let second = single(kept(&chat.tick(&mut record, after(47.0))));
+        assert_eq!(("One more thing.".to_string(), "And another.".to_string()), (said(&first), said(&second)));
+        assert_ne!(s(&first, "uuid"), s(&second, "uuid"));
+        assert_eq!("One more thing.", said(lines_of(&earlier(&mut chat, &s(&second, "uuid"))).iter().rev().find(|l| ty(l) == "assistant").unwrap()));
+
+        let (mut helped, mut helped_record, _) = delegated("File Lister", true);
+        let lines = kept(&helped.outside(
+            news(
+                AGY_ID,
+                vec![(
+                    SUB1,
+                    "File Lister",
+                    ALIVE,
+                    steps_of(&[
+                        r#"{"type":"PLANNER_RESPONSE","content":"First.","tool_calls":[{"name":"run_command","args":{"CommandLine":"\"dir\""}}]}"#.to_string(),
+                        r#"{"type":"GENERIC","content":"ok"}"#.to_string(),
+                        r#"{"type":"PLANNER_RESPONSE","content":"Second.","tool_calls":[{"name":"run_command","args":{"CommandLine":"\"dir\""}}]}"#.to_string(),
+                    ]),
+                )],
+            ),
+            &mut helped_record,
+            after(10.0),
+        ));
+        let ids: Vec<String> = lines.iter().filter(|l| ty(l) != "system").map(|l| s(l, "uuid")).collect();
+        assert_eq!(5, ids.len());
+        assert_eq!(ids.len(), ids.iter().collect::<HashSet<_>>().len());
+    }
+
+    #[test]
+    fn what_a_subagents_call_came_back_with_belongs_to_a_call_of_the_step_before_it() {
+        let (mut chat, mut record, _) = delegated("File Lister", true);
+        let lines = kept(&chat.outside(
+            news(
+                AGY_ID,
+                vec![(
+                    SUB1,
+                    "File Lister",
+                    ALIVE,
+                    steps_of(&[
+                        planned(1, "2026-03-04T10:00:02Z", "", "", &[("run_command", "CommandLine", "\"first\"")]),
+                        planned(2, "2026-03-04T10:00:03Z", "", "", &[("run_command", "CommandLine", "\"second\"")]),
+                        outcome(3, "2026-03-04T10:00:04Z", "from the second", "DONE"),
+                    ]),
+                )],
+            ),
+            &mut record,
+            after(10.0),
+        ));
+        let calls: Vec<Value> = lines.iter().filter(|l| ty(l) == "assistant").cloned().collect();
+        let result = single_where(lines.clone(), |l| ty(l) == "user");
+        assert_eq!(vec!["first", "second"], calls.iter().map(|c| s(&get(&block(c), "input"), "command")).collect::<Vec<_>>());
+        assert_eq!(s(&block(&calls[1]), "id"), s(&block(&result), "tool_use_id"));
+    }
+
+    #[test]
+    fn a_page_with_word_of_a_subagents_task_holds_the_call_it_is_about() {
+        let (mut chat, mut record, _) = delegated("File Lister", true);
+        chat.outside(news(AGY_ID, vec![(SUB1, "File Lister", ALIVE, Vec::new())]), &mut record, after(10.0));
+        for i in 1..=150 {
+            let turn = prompt(&mut chat, &mut record, &format!("question {i}"));
+            chat.from_cli(&j(&update(AGY_ID, &chunk_of("agent_message_chunk", &format!("answer {i}"), ""))), &mut record, after(20.0));
+            chat.from_cli(&j(&response(id(&turn), &stopped("end_turn"))), &mut record, after(20.0));
+        }
+        chat.outside(news(AGY_ID, vec![(SUB1, "File Lister", "SUBAGENT_STATE_KILLED", Vec::new())]), &mut record, after(30.0));
+        let last = prompt(&mut chat, &mut record, "and then?");
+        chat.from_cli(&j(&update(AGY_ID, &chunk_of("agent_message_chunk", "That is all.", ""))), &mut record, after(31.0));
+        let said_line = kept(&chat.from_cli(&j(&response(id(&last), &stopped("end_turn"))), &mut record, after(32.0)))[0].clone();
+
+        let lines = lines_of(&earlier(&mut chat, &s(&said_line, "uuid")));
+        assert!(lines.iter().any(|l| ty(l) == "system" && s(l, "subtype") == "task_notification"));
+        assert_eq!("call_sp1", s(&lines[0], "uuid"));
+    }
+
+    #[test]
+    fn a_swarms_posts_and_roster_become_lines_each_kept_once_and_the_posts_in_order() {
+        let (mut chat, mut record) = rested();
+        let said_at = utc(2026, 11, 13, 13, 0, 7);
+        let docs = worker("docs", "waiting", "", 0, None, "worker");
+        let first = kept(&chat.outside(
+            swarm_news(
+                AGY_ID,
+                Some(vec![docs.clone(), worker("parser", "working", "Read lexer.rs", 4, None, "worker")]),
+                vec![posted(2, "parser", "on it", None), posted(1, "coordinator", "**Brief**", Some(said_at))],
+            ),
+            &mut record,
+            after(8.0),
+        ));
+        assert_eq!(somes(&["swarm_roster", "swarm_post", "swarm_post"]), first.iter().map(sub).collect::<Vec<_>>());
+        let roster = &first[0];
+        assert_eq!("Made-up swarm", s(roster, "title"));
+        assert_eq!(
+            vec!["name", "role", "state", "activity", "steps", "failed"],
+            get(roster, "members")[0].as_object().unwrap().keys().map(String::as_str).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            vec![
+                ("docs".to_string(), "worker".to_string(), "waiting".to_string(), String::new(), 0_i64, false),
+                ("parser".to_string(), "worker".to_string(), "working".to_string(), "Read lexer.rs".to_string(), 4_i64, false),
+            ],
+            get(roster, "members")
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|m| (s(m, "name"), s(m, "role"), s(m, "state"), s(m, "activity"), get(m, "steps").as_i64().unwrap(), flag(m, "failed")))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            (1_i64, "coordinator".to_string(), "**Brief**".to_string(), Some("2026-11-13T13:00:07.000Z".to_string())),
+            (seq(&first[1]), s(&first[1], "agent"), s(&first[1], "text"), when(&first[1]))
+        );
+        assert_eq!((2_i64, "on it".to_string(), None::<String>), (seq(&first[2]), s(&first[2], "text"), when(&first[2])));
+        assert!(first[1].get("history").is_none());
+
+        assert!(kept(&chat.outside(swarm_news(AGY_ID, None, vec![posted(1, "coordinator", "**Brief**", Some(said_at)), posted(2, "parser", "on it", None)]), &mut record, after(9.0))).is_empty());
+        assert_eq!(
+            vec![3_i64],
+            kept(&chat.outside(swarm_news(AGY_ID, None, vec![posted(2, "parser", "on it", None), posted(3, "coordinator", "@parser next", None)]), &mut record, after(10.0)))
+                .iter()
+                .map(seq)
+                .collect::<Vec<_>>()
+        );
+        assert!(kept(&chat.outside(swarm_news(AGY_ID, Some(vec![docs.clone(), worker("parser", "working", "Read lexer.rs", 4, Some(after(11.0)), "worker")]), Vec::new()), &mut record, after(11.0))).is_empty());
+        let moved = single(kept(&chat.outside(swarm_news(AGY_ID, Some(vec![docs.clone(), worker("parser", "working", "Run the tests", 5, Some(after(12.0)), "worker")]), Vec::new()), &mut record, after(12.0))));
+        assert_eq!((Some("swarm_roster".to_string()), "Run the tests".to_string()), (sub(&moved), s(&get(&moved, "members")[1], "activity")));
+        assert!(chat.outside(swarm_news(AGY_OTHER, Some(vec![docs.clone()]), vec![posted(9, "x", "y", None)]), &mut record, after(13.0)).is_empty());
+    }
+
+    #[test]
+    fn while_a_member_this_process_saw_write_is_at_work_the_session_is_scheduled() {
+        let (mut chat, mut record) = rested();
+        chat.outside(swarm_news(AGY_ID, Some(vec![worker("parser", "working", "", 1, Some(after(10.0)), "worker")]), Vec::new()), &mut record, after(10.0));
+        assert_eq!("scheduled", record.agent_status);
+        chat.outside(swarm_news(AGY_ID, Some(vec![worker("parser", "waiting", "", 2, Some(after(20.0)), "worker")]), Vec::new()), &mut record, after(20.0));
+        assert_eq!("idle", record.agent_status);
+        chat.outside(swarm_news(AGY_ID, Some(vec![worker("parser", "working", "", 3, Some(after(30.0)), "worker")]), Vec::new()), &mut record, after(30.0));
+        assert_eq!("scheduled", record.agent_status);
+        chat.tick(&mut record, after((30 + 29 * 60) as f64));
+        assert_eq!("scheduled", record.agent_status);
+        chat.tick(&mut record, after((30 + 30 * 60) as f64));
+        assert_eq!("idle", record.agent_status);
+
+        let (mut killed, mut killed_record) = rested();
+        killed.outside(swarm_news(AGY_ID, Some(vec![worker("parser", "working", "", 1, Some(after(10.0)), "worker")]), Vec::new()), &mut killed_record, after(10.0));
+        killed.outside(swarm_news(AGY_ID, Some(vec![worker("parser", "killed", "", 2, Some(after(11.0)), "worker")]), Vec::new()), &mut killed_record, after(11.0));
+        assert_eq!("idle", killed_record.agent_status);
+
+        let (mut left, mut left_record) = rested();
+        left.outside(swarm_news(AGY_ID, Some(vec![worker("parser", "working", "", 1, None, "worker")]), Vec::new()), &mut left_record, after(10.0));
+        assert_eq!("idle", left_record.agent_status);
+
+        let (mut during, mut during_record, _) = open("Agy");
+        let turn = prompt(&mut during, &mut during_record, "start a swarm");
+        during.outside(swarm_news(AGY_ID, Some(vec![worker("parser", "working", "", 1, Some(after(3.0)), "worker")]), Vec::new()), &mut during_record, after(3.0));
+        assert_eq!("busy", during_record.agent_status);
+        during.from_cli(&j(&response(id(&turn), &stopped("end_turn"))), &mut during_record, after(5.0));
+        assert_eq!("scheduled", during_record.agent_status);
+    }
+
+    #[test]
+    fn a_reopened_conversation_shows_its_swarms_posts_and_latest_roster_from_disk_and_none_of_them_again() {
+        let disk = FakeDisk::default();
+        disk.keep(
+            AGY_OTHER,
+            steps_of(&[
+                asked(0, "2026-03-04T10:00:05Z", "start a swarm"),
+                planned(1, "2026-03-04T10:00:30Z", "The swarm is up.", "", &[]),
+                asked(2, "2026-03-04T10:20:00Z", "how is it going"),
+                planned(3, "2026-03-04T10:20:09Z", "Two posts so far.", "", &[]),
+            ]),
+        );
+        let members = vec![worker("parser", "working", "", 7, None, "worker")];
+        let posts = vec![
+            posted(2, "parser", "[done] parsed", Some(utc(2026, 3, 4, 10, 25, 0))),
+            posted(1, "coordinator", "**Brief**", Some(utc(2026, 3, 4, 10, 5, 0))),
+        ];
+        disk.swarm(AGY_OTHER, AgySwarmNews { title: "Made-up swarm".into(), members: Some(members.clone()), posts: posts.clone() });
+
+        fn reopen(disk: &FakeDisk, budget: usize) -> (AcpChat, HostRecord, Vec<Value>, Vec<Value>) {
+            let (mut chat, mut record) = opened_by_hand(AcpChat::new("Agy", CWD, "", "", "", "").with_budget(budget).with_disk(Box::new(disk.clone())));
+            let load = single(sent(&chat.resume("r1", AGY_OTHER, "viewer-a")));
+            chat.from_cli(&j(&update(AGY_OTHER, &chunk_of("user_message_chunk", "start a swarm", ""))), &mut record, t0());
+            chat.from_cli(&j(&update(AGY_OTHER, &swarm_call("call_sw1"))), &mut record, t0());
+            chat.from_cli(&j(&update(AGY_OTHER, &chunk_of("agent_message_chunk", "The swarm is up.", ""))), &mut record, t0());
+            chat.from_cli(&j(&update(AGY_OTHER, &chunk_of("user_message_chunk", "how is it going", ""))), &mut record, t0());
+            chat.from_cli(&j(&update(AGY_OTHER, &chunk_of("agent_message_chunk", "Two posts so far.", ""))), &mut record, t0());
+            let seed = shown_of(&seeded(&chat.from_cli(&j(&response(id(&load), &agy_loaded())), &mut record, t0())));
+            let mut lines = seed.clone();
+            lines.extend(kept(&chat.tick(&mut record, after(2.0))));
+            (chat, record, lines, seed)
+        }
+
+        let (mut reopened_chat, mut record, lines, seed_lines) = reopen(&disk, 1_000_000);
+        assert_eq!(lines.len() - 1, seed_lines.len());
+        assert_eq!(
+            vec!["user", "assistant", "user", "swarm_roster", "assistant", "swarm_post", "user", "assistant", "swarm_post"],
+            lines.iter().map(sub_or_type).collect::<Vec<_>>()
+        );
+        assert_eq!(("Swarm".to_string(), 1_i64, 2_i64), (s(&block(&lines[1]), "name"), seq(&lines[5]), seq(&lines[8])));
+        assert_eq!(
+            ("parser".to_string(), 7_i64),
+            (s(&get(&lines[3], "members")[0], "name"), get(&get(&lines[3], "members")[0], "steps").as_i64().unwrap())
+        );
+        assert_eq!(Some("2026-03-04T10:05:00.000Z".to_string()), when(&lines[5]));
+        for line in &lines {
+            assert!(flag(line, "history"));
+        }
+        assert_eq!("idle", record.agent_status);
+
+        assert!(kept(&reopened_chat.outside(swarm_news(AGY_OTHER, Some(members.clone()), posts.clone()), &mut record, after(1.0))).is_empty());
+        let mut more_posts = posts.clone();
+        more_posts.push(posted(3, "coordinator", "@parser more", None));
+        assert_eq!(vec![3_i64], kept(&reopened_chat.outside(swarm_news(AGY_OTHER, Some(members.clone()), more_posts), &mut record, after(2.0))).iter().map(seq).collect::<Vec<_>>());
+
+        let (_, _, cut, _) = reopen(&disk, 700);
+        assert_eq!("user", ty(&cut[0]));
+        assert_eq!(1, cut.iter().filter(|l| sub(l).as_deref() == Some("swarm_roster")).count());
+        assert!(!cut.iter().any(|l| ty(l) == "assistant" && s(&block(l), "type") == "tool_use"));
+
+        disk.0.lock().unwrap().swarms.clear();
+        assert!(!reopen(&disk, 1_000_000).2.iter().any(|l| ty(l) == "system"));
+    }
+
+    #[test]
+    fn a_swarm_set_up_in_the_part_of_a_replay_that_comes_after_the_answer_is_placed_among_that_part() {
+        let disk = FakeDisk::default();
+        disk.keep(
+            AGY_OTHER,
+            steps_of(&[
+                asked(0, "2026-03-04T09:00:05Z", "question 1"),
+                planned(1, "2026-03-04T09:00:07Z", "answer 1", "", &[]),
+                asked(2, "2026-03-04T10:00:05Z", "start a swarm"),
+                planned(3, "2026-03-04T10:00:30Z", "The swarm is up.", "", &[]),
+                asked(4, "2026-03-04T10:20:00Z", "how is it going"),
+                planned(5, "2026-03-04T10:20:09Z", "Two posts so far.", "", &[]),
+            ]),
+        );
+        disk.swarm(
+            AGY_OTHER,
+            AgySwarmNews {
+                title: "Made-up swarm".into(),
+                members: Some(vec![worker("parser", "working", "", 1, None, "worker")]),
+                posts: vec![
+                    posted(1, "coordinator", "**Brief**", Some(utc(2026, 3, 4, 10, 5, 0))),
+                    posted(2, "parser", "[done] parsed", Some(utc(2026, 3, 4, 10, 25, 0))),
+                ],
+            },
+        );
+
+        fn replayed(disk: &FakeDisk, budget: usize) -> (AcpChat, HostRecord, Vec<Value>, Vec<Value>) {
+            let (mut chat, mut record) = opened_by_hand(AcpChat::new("Agy", CWD, "", "", "", "").with_budget(budget).with_disk(Box::new(disk.clone())));
+            let load = single(sent(&chat.resume("r1", AGY_OTHER, "viewer-a")));
+            chat.from_cli(&j(&update(AGY_OTHER, &chunk_of("user_message_chunk", "question 1", ""))), &mut record, t0());
+            chat.from_cli(&j(&update(AGY_OTHER, &chunk_of("agent_message_chunk", "answer 1", ""))), &mut record, t0());
+            let seed = shown_of(&seeded(&chat.from_cli(&j(&response(id(&load), &agy_loaded())), &mut record, t0())));
+            chat.from_cli(&j(&update(AGY_OTHER, &chunk_of("user_message_chunk", "start a swarm", ""))), &mut record, after(0.1));
+            chat.from_cli(&j(&update(AGY_OTHER, &swarm_call("call_sw1"))), &mut record, after(0.1));
+            chat.from_cli(&j(&update(AGY_OTHER, &chunk_of("agent_message_chunk", "The swarm is up.", ""))), &mut record, after(0.1));
+            chat.from_cli(&j(&update(AGY_OTHER, &chunk_of("user_message_chunk", "how is it going", ""))), &mut record, after(0.2));
+            chat.from_cli(&j(&update(AGY_OTHER, &chunk_of("agent_message_chunk", "Two posts so far.", ""))), &mut record, after(0.2));
+            let late = kept(&chat.tick(&mut record, after(2.0)));
+            (chat, record, seed, late)
+        }
+
+        let (mut chat, mut record, seed, late) = replayed(&disk, 2 * 1024 * 1024);
+        assert_eq!(vec!["user", "assistant"], seed.iter().map(ty).collect::<Vec<_>>());
+        assert_eq!(
+            vec!["user", "assistant", "user", "swarm_roster", "assistant", "swarm_post", "user", "assistant", "swarm_post"],
+            late.iter().map(sub_or_type).collect::<Vec<_>>()
+        );
+        assert_eq!(("Swarm".to_string(), 1_i64, 2_i64), (s(&block(&late[1]), "name"), seq(&late[5]), seq(&late[8])));
+        for line in &late {
+            assert!(flag(line, "history"));
+        }
+        assert!(kept(&chat.tick(&mut record, after(3.0))).is_empty());
+        assert!(kept(&chat.outside(
+            swarm_news(AGY_OTHER, Some(vec![worker("parser", "working", "", 1, None, "worker")]), vec![posted(1, "coordinator", "**Brief**", None), posted(2, "parser", "[done] parsed", None)]),
+            &mut record,
+            after(4.0),
+        ))
+        .is_empty());
+
+        let (_, _, _, longer) = replayed(&disk, 600);
+        assert_eq!(2, longer.iter().filter(|l| sub(l).as_deref() == Some("swarm_roster")).count());
+        assert_eq!(Some("swarm_roster".to_string()), sub(longer.last().unwrap()));
+
+        let mut cut = AcpChat::new("Agy", CWD, "", "", "", "").with_disk(Box::new(disk.clone()));
+        let mut cut_record = HostRecord::default();
+        let hello = single(sent(&cut.start()));
+        let made = single(sent(&cut.from_cli(&j(&response(id(&hello), AGY_INIT)), &mut cut_record, t0())));
+        cut.from_cli(&j(&response(id(&made), &agy_new())), &mut cut_record, t0());
+        let opening = single(sent(&cut.resume("r1", AGY_OTHER, "viewer-a")));
+        cut.from_cli(&j(&update(AGY_OTHER, &chunk_of("user_message_chunk", "start a swarm", ""))), &mut cut_record, t0());
+        cut.from_cli(&j(&update(AGY_OTHER, &swarm_call("call_sw1"))), &mut cut_record, t0());
+        assert!(!shown_of(&seeded(&cut.from_cli(&j(&response(id(&opening), &agy_loaded())), &mut cut_record, t0()))).iter().any(|l| ty(l) == "system"));
+        cut.from_cli(&j(&update(AGY_OTHER, &chunk_of("agent_message_chunk", "The swarm is up.", ""))), &mut cut_record, after(0.1));
+        assert_eq!(vec!["swarm_roster", "assistant", "swarm_post", "swarm_post"], kept(&cut.tick(&mut cut_record, after(2.0))).iter().map(sub_or_type).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn moving_to_another_conversation_leaves_the_last_ones_swarm_behind() {
+        let (mut chat, mut record) = rested();
+        let members = vec![worker("parser", "working", "", 1, Some(after(8.0)), "worker")];
+        assert_eq!(3, kept(&chat.outside(swarm_news(AGY_ID, Some(members.clone()), vec![posted(1, "coordinator", "brief", None), posted(2, "parser", "on it", None)]), &mut record, after(8.0))).len());
+        assert_eq!("scheduled", record.agent_status);
+        let load = single(sent(&chat.resume("r1", AGY_OTHER, "viewer-a")));
+        chat.from_cli(&j(&response(id(&load), &agy_loaded())), &mut record, after(12.0));
+        assert_eq!("idle", record.agent_status);
+        assert!(chat.outside(swarm_news(AGY_ID, Some(members.clone()), vec![posted(3, "coordinator", "more", None)]), &mut record, after(13.0)).is_empty());
+        assert_eq!(
+            somes(&["swarm_roster", "swarm_post", "swarm_post"]),
+            kept(&chat.outside(swarm_news(AGY_OTHER, Some(members.clone()), vec![posted(1, "coordinator", "brief", None), posted(2, "parser", "on it", None)]), &mut record, after(14.0)))
+                .iter()
+                .map(sub)
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn antigravity_steers_a_running_turn_with_a_second_prompt_and_keeps_the_turn_open_until_it_finishes() {
+        let (mut chat, mut record, _) = open("Agy");
+        let first = prompt(&mut chat, &mut record, "start swarm");
+        assert_eq!("busy", record.agent_status);
+
+        let steered = chat.from_viewer(&j(&user_says("check this right away")), &mut record, after(2.0));
+        let second = single(sent(&steered));
+        assert_eq!(("session/prompt".to_string(), "check this right away".to_string()), (method(&second), s(&get(&params(&second), "prompt")[0], "text")));
+        assert_eq!("check this right away", said(&single(kept(&steered))));
+        assert_eq!("busy", record.agent_status);
+
+        let yielded = chat.from_cli(&j(&response(id(&first), &stopped("end_turn"))), &mut record, after(3.0));
+        assert!(kept(&yielded).is_empty());
+        assert_eq!("busy", record.agent_status);
+
+        chat.from_cli(&j(&update(AGY_ID, &chunk_of("agent_message_chunk", "on it", ""))), &mut record, after(4.0));
+        let done = chat.from_cli(&j(&response(id(&second), &stopped("end_turn"))), &mut record, after(5.0));
+        assert_eq!(vec!["assistant", "result"], kept(&done).iter().map(ty).collect::<Vec<_>>());
+        assert_eq!("on it", said(&kept(&done)[0]));
+        assert_eq!(("idle".to_string(), "Stop".to_string(), Some(after(5.0))), (record.agent_status.clone(), record.last_event.clone(), record.status_at));
+    }
+
+    #[test]
+    fn antigravity_holds_a_steer_while_a_permission_card_is_open_and_sends_it_once_answered() {
+        let (mut chat, mut record, _) = open("Agy");
+        let first = prompt(&mut chat, &mut record, "run command");
+        chat.from_cli(&j(&update(AGY_ID, AGY_RUN)), &mut record, t0());
+        chat.from_cli(&j(&agy_asking("1")), &mut record, after(1.0));
+        assert_eq!("waiting", record.agent_status);
+
+        assert!(chat.from_viewer(&j(&user_says("after that check logs")), &mut record, after(2.0)).is_empty());
+
+        let answered = chat.from_viewer(&j(&reply_to("acp-1", r#"{"behavior":"allow","updatedInput":{}}"#)), &mut record, after(3.0));
+        let sent_now = sent(&answered);
+        assert_eq!(2, sent_now.len());
+        assert_eq!("session/prompt", method(&sent_now[1]));
+        assert_eq!("after that check logs", s(&get(&params(&sent_now[1]), "prompt")[0], "text"));
+        assert_eq!("busy", record.agent_status);
+
+        assert!(kept(&chat.from_cli(&j(&response(id(&first), &stopped("end_turn"))), &mut record, after(4.0))).is_empty());
+        assert_eq!("busy", record.agent_status);
+
+        chat.from_cli(&j(&update(AGY_ID, AGY_RUN_DONE)), &mut record, after(4.0));
+        let done = chat.from_cli(&j(&response(id(&sent_now[1]), &stopped("end_turn"))), &mut record, after(5.0));
+        assert_eq!(vec!["result"], kept(&done).iter().map(ty).collect::<Vec<_>>());
+        assert_eq!("idle", record.agent_status);
+    }
+
+    #[test]
+    fn antigravity_waits_for_an_interrupt_before_sending_a_new_prompt() {
+        let (mut chat, mut record, _) = open("Agy");
+        let first = prompt(&mut chat, &mut record, "long task");
+        chat.from_viewer(&j(&interrupt("i1")), &mut record, after(1.0));
+
+        assert!(chat.from_viewer(&j(&user_says("do this instead")), &mut record, after(2.0)).is_empty());
+
+        let cancelled = chat.from_cli(&j(&response(id(&first), &stopped("cancelled"))), &mut record, after(3.0));
+        let next = single(sent(&cancelled));
+        assert_eq!(("session/prompt".to_string(), "do this instead".to_string()), (method(&next), s(&get(&params(&next), "prompt")[0], "text")));
+        assert!(kept(&cancelled).iter().any(|l| ty(l) == "user" && said(l) == "[Request interrupted by user]"));
+        assert_eq!("busy", record.agent_status);
+    }
+
+    #[test]
+    fn antigravity_surfaces_a_rejected_steer_without_ending_the_running_turn() {
+        let (mut chat, mut record, _) = open("Agy");
+        let first = prompt(&mut chat, &mut record, "working");
+        let second = single(sent(&chat.from_viewer(&j(&user_says("steer now")), &mut record, after(1.0))));
+
+        let rejected = chat.from_cli(&j(&failure(id(&second), "the running prompt is waiting for a permission or question answer")), &mut record, after(2.0));
+        let note = single(kept(&rejected));
+        assert_eq!(("host".to_string(), "note".to_string()), (ty(&note), s(&note, "subtype")));
+        assert!(s(&note, "text").contains("waiting for a permission"));
+        assert_eq!("busy", record.agent_status);
+
+        let done = chat.from_cli(&j(&response(id(&first), &stopped("end_turn"))), &mut record, after(3.0));
+        assert_eq!(vec!["result"], kept(&done).iter().map(ty).collect::<Vec<_>>());
+        assert_eq!("idle", record.agent_status);
+    }
+
+    #[test]
+    fn wanted_effort_waits_for_a_startup_model_switch_when_only_the_target_model_offers_it() {
+        let initial = r#"{"sessionId":"2b0cd842-17f7-4199-9be1-89dfd0161b95","configOptions":[{"id":"model","name":"Model","category":"model","type":"select","currentValue":"gemini-4-carbon","options":[{"value":"gemini-4-carbon","name":"Gemini 4 Carbon"},{"value":"gemini-4-neon","name":"Gemini 4 Neon"}]},{"id":"thought_level","name":"Thinking Level","category":"thought_level","type":"select","currentValue":"medium","options":[{"value":"low","name":"Low"},{"value":"medium","name":"Medium"},{"value":"high","name":"High"}]}]}"#;
+        let after_model = r#"{"configOptions":[{"id":"model","name":"Model","category":"model","type":"select","currentValue":"gemini-4-neon","options":[{"value":"gemini-4-carbon","name":"Gemini 4 Carbon"},{"value":"gemini-4-neon","name":"Gemini 4 Neon"}]},{"id":"thought_level","name":"Thinking Level","category":"thought_level","type":"select","currentValue":"high","options":[{"value":"low","name":"Low"},{"value":"medium","name":"Medium"},{"value":"high","name":"High"},{"value":"xhigh","name":"Extra"}]}]}"#;
+        let after_effort = r#"{"configOptions":[{"id":"model","name":"Model","category":"model","type":"select","currentValue":"gemini-4-neon","options":[{"value":"gemini-4-carbon","name":"Gemini 4 Carbon"},{"value":"gemini-4-neon","name":"Gemini 4 Neon"}]},{"id":"thought_level","name":"Thinking Level","category":"thought_level","type":"select","currentValue":"xhigh","options":[{"value":"low","name":"Low"},{"value":"medium","name":"Medium"},{"value":"high","name":"High"},{"value":"xhigh","name":"Extra"}]}]}"#;
+
+        let mut chat = AcpChat::new("Agy", CWD, "", "gemini-4-neon", "xhigh", "");
+        let mut record = HostRecord::default();
+        let hello = single(sent(&chat.start()));
+        let create = single(sent(&chat.from_cli(&j(&response(id(&hello), AGY_INIT)), &mut record, t0())));
+        let model_req = single(sent(&chat.from_cli(&j(&response(id(&create), initial)), &mut record, t0())));
+        assert_eq!(
+            ("session/set_config_option".to_string(), "model".to_string(), "gemini-4-neon".to_string()),
+            (method(&model_req), s(&params(&model_req), "configId"), s(&params(&model_req), "value"))
+        );
+
+        let effort_req = single(sent(&chat.from_cli(&j(&response(id(&model_req), after_model)), &mut record, t0())));
+        assert_eq!(
+            ("session/set_config_option".to_string(), "thought_level".to_string(), "xhigh".to_string()),
+            (method(&effort_req), s(&params(&effort_req), "configId"), s(&params(&effort_req), "value"))
+        );
+
+        assert!(sent(&chat.from_cli(&j(&response(id(&effort_req), after_effort)), &mut record, t0())).is_empty());
+        assert_eq!(("gemini-4-neon".to_string(), "xhigh".to_string()), (record.model.clone(), record.effort.clone()));
+    }
+
+    #[test]
+    fn an_initial_prompt_waits_for_startup_config_options_to_apply_before_sending() {
+        let initial = r#"{"sessionId":"2b0cd842-17f7-4199-9be1-89dfd0161b95","configOptions":[{"id":"model","name":"Model","category":"model","type":"select","currentValue":"gemini-4-neon","options":[{"value":"gemini-4-neon","name":"Gemini 4 Neon"}]},{"id":"thought_level","name":"Thinking Level","category":"thought_level","type":"select","currentValue":"high","options":[{"value":"high","name":"High"},{"value":"xhigh","name":"Extra"}]}]}"#;
+        let after_effort = r#"{"configOptions":[{"id":"model","name":"Model","category":"model","type":"select","currentValue":"gemini-4-neon","options":[{"value":"gemini-4-neon","name":"Gemini 4 Neon"}]},{"id":"thought_level","name":"Thinking Level","category":"thought_level","type":"select","currentValue":"xhigh","options":[{"value":"high","name":"High"},{"value":"xhigh","name":"Extra"}]}]}"#;
+
+        let mut chat = AcpChat::new("Agy", CWD, "", "gemini-4-neon", "xhigh", "");
+        let mut record = HostRecord::default();
+        let hello = single(sent(&chat.start()));
+        assert!(chat.from_viewer(&j(&user_says("continue the build")), &mut record, t0()).is_empty());
+        let create = single(sent(&chat.from_cli(&j(&response(id(&hello), AGY_INIT)), &mut record, t0())));
+
+        let after_open = sent(&chat.from_cli(&j(&response(id(&create), initial)), &mut record, t0()));
+        let effort_req = single(after_open);
+        assert_eq!(
+            ("session/set_config_option".to_string(), "thought_level".to_string(), "xhigh".to_string()),
+            (method(&effort_req), s(&params(&effort_req), "configId"), s(&params(&effort_req), "value"))
+        );
+
+        let prompt_req = single(sent(&chat.from_cli(&j(&response(id(&effort_req), after_effort)), &mut record, t0())));
+        assert_eq!(("session/prompt".to_string(), "continue the build".to_string()), (method(&prompt_req), s(&get(&params(&prompt_req), "prompt")[0], "text")));
+        assert_eq!(
+            ("gemini-4-neon".to_string(), "xhigh".to_string(), "busy".to_string()),
+            (record.model.clone(), record.effort.clone(), record.agent_status.clone())
+        );
+    }
+
+    #[test]
+    fn acp_plan_updates_are_forwarded_as_plan_steps_system_lines() {
+        let (mut chat, mut record, _) = open("Agy");
+        prompt(&mut chat, &mut record, "do the work");
+        let updated = chat.from_cli(
+            &j(&update(AGY_ID, r#"{"sessionUpdate":"plan","entries":[{"content":"Read files","status":"completed","priority":"high"},{"content":"Edit code","status":"in_progress","priority":"medium"}]}"#)),
+            &mut record,
+            t0(),
+        );
+        let plan_line = single(kept(&updated));
+        assert_eq!(("system".to_string(), "plan_steps".to_string()), (ty(&plan_line), s(&plan_line, "subtype")));
+        let steps = get(&plan_line, "steps");
+        assert_eq!(2, steps.as_array().unwrap().len());
+        assert_eq!(("Read files".to_string(), "done".to_string()), (s(&steps[0], "title"), s(&steps[0], "status")));
+        assert_eq!(("Edit code".to_string(), "in_progress".to_string()), (s(&steps[1], "title"), s(&steps[1], "status")));
+    }
+
+    #[test]
+    fn antigravity_with_multimodal_prompt_capabilities_sends_pdfs_and_audio_inline_and_strips_bytes_from_scrollback() {
+        let agy_multimodal_init = r#"{"protocolVersion":1,"agentCapabilities":{"loadSession":true,"promptCapabilities":{"image":true,"audio":true,"embeddedContext":true},"sessionCapabilities":{"resume":{},"close":{},"load":{},"list":{},"fork":{}}},"agentInfo":{"name":"Antigravity ACP Server","version":"1.6.0"}}"#;
+        let mut chat = AcpChat::new("Agy", CWD, "", "", "", "");
+        let mut record = HostRecord::default();
+        let hello = single(sent(&chat.start()));
+        let create = single(sent(&chat.from_cli(&j(&response(id(&hello), agy_multimodal_init)), &mut record, t0())));
+        let opened = chat.from_cli(&j(&response(id(&create), &agy_new())), &mut record, t0());
+        assert!(flag(&single_where(frames(&opened), |f| ty(f) == "catalog"), "audio"));
+
+        let pdf_b64 = base64::engine::general_purpose::STANDARD.encode("%PDF-1.4\nnative".as_bytes());
+        let wav_b64 = base64::engine::general_purpose::STANDARD.encode("RIFFxxxxWAVE".as_bytes());
+        let viewer_line = j(&r#"{"type":"user","message":{"role":"user","content":[{"type":"text","text":"inspect both"},{"type":"document","title":"specs/q4 report.pdf","source":{"type":"base64","media_type":"application/pdf","data":"PDF"}},{"type":"audio","title":"clip.wav","source":{"type":"base64","media_type":"audio/wav","data":"WAV"}}]}}"#
+            .replace("PDF", &pdf_b64)
+            .replace("WAV", &wav_b64));
+        let sent_effects = chat.from_viewer(&viewer_line, &mut record, t0());
+
+        let blocks = get(&params(&single(sent(&sent_effects))), "prompt");
+        assert_eq!(3, blocks.as_array().unwrap().len());
+        assert_eq!(("text".to_string(), "inspect both".to_string()), (s(&blocks[0], "type"), s(&blocks[0], "text")));
+        assert_eq!("resource", s(&blocks[1], "type"));
+        let res = get(&blocks[1], "resource");
+        assert_eq!(
+            ("file:///q4%20report.pdf".to_string(), "application/pdf".to_string(), pdf_b64.clone()),
+            (s(&res, "uri"), s(&res, "mimeType"), s(&res, "blob"))
+        );
+        assert_eq!(("audio".to_string(), "audio/wav".to_string(), wav_b64.clone()), (s(&blocks[2], "type"), s(&blocks[2], "mimeType"), s(&blocks[2], "data")));
+
+        let shown = get(&get(&single(kept(&sent_effects)), "message"), "content");
+        assert_eq!(("text".to_string(), "inspect both".to_string()), (s(&shown[0], "type"), s(&shown[0], "text")));
+        assert_eq!(
+            ("document".to_string(), "q4 report.pdf".to_string(), "application/pdf".to_string(), String::new()),
+            (s(&shown[1], "type"), s(&shown[1], "title"), s(&get(&shown[1], "source"), "media_type"), s(&get(&shown[1], "source"), "data"))
+        );
+        assert_eq!(
+            ("audio".to_string(), "audio/wav".to_string(), String::new()),
+            (s(&shown[2], "type"), s(&get(&shown[2], "source"), "media_type"), s(&get(&shown[2], "source"), "data"))
+        );
+    }
+
+    #[test]
+    fn antigravity_session_fork_sends_jetbrains_air_message_id_and_loads_the_forked_branch() {
+        let agy_fork_init = r#"{"protocolVersion":1,"agentCapabilities":{"loadSession":true,"sessionCapabilities":{"resume":{},"list":{},"fork":{}}},"agentInfo":{"name":"Antigravity ACP Server","version":"1.6.0"}}"#;
+        let mut chat = AcpChat::new("Agy", CWD, "", "", "", "");
+        let mut record = HostRecord::default();
+        let hello = single(sent(&chat.start()));
+        let create = single(sent(&chat.from_cli(&j(&response(id(&hello), agy_fork_init)), &mut record, t0())));
+        let opened = chat.from_cli(&j(&response(id(&create), &agy_new())), &mut record, t0());
+        assert!(flag(&single_where(frames(&opened), |f| ty(f) == "catalog"), "fork"));
+
+        let fork_req = single(sent(&chat.fork("f1", "msg-42", "", "v1")));
+        assert_eq!("session/fork", method(&fork_req));
+        let fp = params(&fork_req);
+        assert_eq!("msg-42", get(&get(&get(&fp, "_meta"), "jetbrains.air.fork"), "messageId").as_str().unwrap());
+
+        let forked = chat.from_cli(&j(&response(id(&fork_req), r#"{"sessionId":"00000000-0000-0000-0000-000000000099"}"#)), &mut record, t0());
+        let reply = single(forked.iter().filter(|e| e.kind == ChatEffectKind::Reply).collect::<Vec<_>>());
+        let rf = l(&reply.data);
+        assert_eq!(
+            ("v1".to_string(), "forked".to_string(), "f1".to_string(), true, "00000000-0000-0000-0000-000000000099".to_string()),
+            (reply.tag.clone(), ty(&rf), s(&rf, "request"), flag(&rf, "ok"), s(&rf, "session"))
+        );
+        assert_eq!("session/load", method(&single(sent(&forked))));
+        assert_eq!("00000000-0000-0000-0000-000000000099", get(&params(&single(sent(&forked))), "sessionId").as_str().unwrap());
+    }
+
+    #[test]
+    fn antigravity_run_workflow_streams_live_progress_and_attaches_child_subagents_under_the_workflow_call() {
+        let (mut chat, mut record, _) = open("Agy");
+
+        let started = chat.from_cli(
+            &j(&update(AGY_ID, r#"{"sessionUpdate":"tool_call","toolCallId":"wf-1","name":"run_workflow","title":"Running workflow","status":"in_progress","rawInput":{"Description":"Audit all 4 modules","ScriptPath":"C:\\work\\audit.py"}}"#)),
+            &mut record,
+            t0(),
+        );
+        let call = block(&single(kept(&started)));
+        assert_eq!(("Workflow".to_string(), "Audit all 4 modules".to_string()), (s(&call, "name"), s(&get(&call, "input"), "description")));
+
+        let prog = chat.from_cli(
+            &j(&update(AGY_ID, r#"{"sessionUpdate":"tool_call_update","toolCallId":"wf-1","title":"Phase 2: Reviewing diffs","status":"in_progress","content":[{"type":"content","content":{"type":"text","text":"[phase 2] 2/4 done\n"}}]}"#)),
+            &mut record,
+            after(1.0),
+        );
+        let live = passed(&prog);
+        assert!(live.iter().any(|l| s(l, "subtype") == "tool_progress" && s(l, "tool_use_id") == "wf-1" && s(l, "message") == "Phase 2: Reviewing diffs"));
+        assert!(live.iter().any(|l| s(l, "subtype") == "tool_output_delta" && s(l, "tool_use_id") == "wf-1" && s(l, "delta").contains("[phase 2]")));
+
+        let found = news(
+            AGY_ID,
+            vec![
+                (SUB1, "Reviewer A", ALIVE, steps_of(&[calling(1, "2026-03-04T10:00:02Z", "view_file", &[("AbsolutePath", r#""C:\\work\\a.cs""#)])])),
+                (SUB2, "Reviewer B", ALIVE, steps_of(&[calling(1, "2026-03-04T10:00:03Z", "view_file", &[("AbsolutePath", r#""C:\\work\\b.cs""#)])])),
+            ],
+        );
+        let attached = chat.outside(found, &mut record, after(2.0));
+        let lines = kept(&attached);
+        assert_eq!(2, lines.iter().filter(|l| ty(l) == "assistant" && parent(l).as_deref() == Some("wf-1")).count());
+        assert!(lines.iter().any(|l| ty(l) == "system" && s(l, "subtype") == "task_progress" && s(l, "tool_use_id") == "wf-1" && s(l, "description").starts_with("Reviewer A:")));
+        assert!(lines.iter().any(|l| ty(l) == "system" && s(l, "subtype") == "task_progress" && s(l, "tool_use_id") == "wf-1" && s(l, "description").starts_with("Reviewer B:")));
     }
 }
