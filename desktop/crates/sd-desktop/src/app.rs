@@ -447,7 +447,11 @@ impl SessionDeckApp {
         let settings_view = cx.new(|cx| SettingsView::new(state.clone(), sink.clone(), window, cx));
         let modals = cx.new(|cx| ModalsView::new(state.clone(), sink.clone(), window, cx));
 
-        cx.defer_in(window, move |_, _, _| apply_startup_window(&settings));
+        // Win32 placement/style calls synchronously dispatch WM_MOVE/WM_SIZE/set_display into GPUI; run them on a
+        // fresh foreground turn outside App's mutable borrow so moving across monitors cannot re-enter AppCell.
+        cx.foreground_executor()
+            .spawn(async move { apply_startup_window(&settings) })
+            .detach();
         let sidebar_width_seen = state.read(cx).sidebar_width;
         let status_seen = state.read(cx).status_generation;
 
@@ -697,17 +701,26 @@ impl SessionDeckApp {
     fn run_platform(&mut self, effect: PlatformEffect, window: &mut Window, cx: &mut Context<Self>) {
         match effect {
             PlatformEffect::ShowWindow => {
-                platform::show_and_focus_main_window(WINDOW_TITLE);
-                #[cfg(not(windows))]
-                window.activate_window();
-                self.report_visibility(window, cx);
-                self.check_for_update(false, cx);
+                cx.spawn_in(window, async move |this, cx| {
+                    platform::show_and_focus_main_window(WINDOW_TITLE);
+                    let _ = this.update_in(cx, |this, window, cx| {
+                        #[cfg(not(windows))]
+                        window.activate_window();
+                        this.report_visibility(window, cx);
+                        this.check_for_update(false, cx);
+                    });
+                })
+                .detach();
             }
             PlatformEffect::SetAlwaysOnTop(on) => {
-                platform::set_always_on_top(WINDOW_TITLE, on);
+                cx.foreground_executor()
+                    .spawn(async move { platform::set_always_on_top(WINDOW_TITLE, on) })
+                    .detach();
             }
             PlatformEffect::SetShowInTaskbar(show) => {
-                platform::set_show_in_taskbar(WINDOW_TITLE, show);
+                cx.foreground_executor()
+                    .spawn(async move { platform::set_show_in_taskbar(WINDOW_TITLE, show) })
+                    .detach();
             }
             PlatformEffect::SetRunOnLogin(enabled) => {
                 let applies = platform::run_on_login_applies(self.installed, self.cutover);
@@ -776,8 +789,11 @@ impl SessionDeckApp {
             return true;
         }
         self.remember_geometry(cx);
-        platform::hide_main_window(WINDOW_TITLE);
-        self.report_visibility(window, cx);
+        cx.spawn_in(window, async move |this, cx| {
+            platform::hide_main_window(WINDOW_TITLE);
+            let _ = this.update_in(cx, |this, window, cx| this.report_visibility(window, cx));
+        })
+        .detach();
         false
     }
 
