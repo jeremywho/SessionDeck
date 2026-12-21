@@ -71,6 +71,11 @@ pub fn default_root() -> PathBuf {
     user_home().join(".claude-accounts")
 }
 
+/// The account profiles under [`default_root`].
+pub fn list_profiles() -> Vec<ClaudeProfile> {
+    discover(&default_root())
+}
+
 /// Every account folder with its launcher script, sorted by name.
 pub fn discover(root: &Path) -> Vec<ClaudeProfile> {
     let mut found = Vec::new();
