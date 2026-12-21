@@ -550,20 +550,25 @@ impl Updater {
             self.inner().staged = None;
             return Err(format!("The downloaded update {} is gone", staged.tag));
         }
-        let backend_old = match &staged.backend_exe {
-            Some(backend) => self.swap_backend(backend)?,
+        let backend = match &staged.backend_exe {
+            Some(backend) => Some(self.swap_backend(backend)?),
             None => None,
+        };
+        let unswap_backend = || {
+            if let Some(swapped) = &backend {
+                self.unswap_backend(swapped);
+            }
         };
         let (cur, old) = (self.paths.exe(), self.paths.old());
         let _ = std::fs::remove_file(&old);
         if let Err(e) = std::fs::rename(&cur, &old) {
-            self.unswap_backend(backend_old.is_some());
+            unswap_backend();
             return Err(format!("Could not set the running build aside: {e}"));
         }
         let put_back = |why: String| {
             let _ = std::fs::remove_file(&cur);
             let _ = std::fs::rename(&old, &cur);
-            self.unswap_backend(backend_old.is_some());
+            unswap_backend();
             why
         };
         if let Err(e) = std::fs::copy(&staged.exe, &cur) {
@@ -573,7 +578,7 @@ impl Updater {
             tag: staged.tag.clone(),
             old: old.to_string_lossy().into_owned(),
             boots: 0,
-            backend_old: backend_old.as_deref().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default(),
+            backend_old: backend.as_ref().and_then(|b| b.old.as_deref()).map(|p| p.to_string_lossy().into_owned()).unwrap_or_default(),
         };
         let written = serde_json::to_string(&marker)
             .map_err(|e| e.to_string())
@@ -592,8 +597,8 @@ impl Updater {
     }
 
     /// The staged backend takes `SessionDeck.exe`'s place, which the running daemon may be holding: a running exe can be
-    /// renamed. `Some(.old)` when there was one to set aside. A failure leaves the installed backend as it was.
-    fn swap_backend(&self, staged: &Path) -> Result<Option<PathBuf>, String> {
+    /// renamed. A failure leaves the installed backend as it was.
+    fn swap_backend(&self, staged: &Path) -> Result<BackendSwapped, String> {
         let (cur, old) = (self.paths.backend_exe(), self.paths.backend_old());
         let had = cur.is_file();
         if had {
@@ -607,20 +612,25 @@ impl Updater {
             }
             return Err(format!("Could not put the backend update in place: {e}"));
         }
-        Ok(had.then_some(old))
+        Ok(BackendSwapped { old: had.then_some(old) })
     }
 
     /// Undoes [`Self::swap_backend`] when the desktop build could not follow it.
-    fn unswap_backend(&self, had_old: bool) {
+    fn unswap_backend(&self, swapped: &BackendSwapped) {
         let cur = self.paths.backend_exe();
         if std::fs::remove_file(&cur).is_err() {
             let _ = std::fs::remove_file(self.paths.backend_bad());
             let _ = std::fs::rename(&cur, self.paths.backend_bad());
         }
-        if had_old {
-            let _ = std::fs::rename(self.paths.backend_old(), &cur);
+        if let Some(old) = &swapped.old {
+            let _ = std::fs::rename(old, &cur);
         }
     }
+}
+
+/// A backend [`Updater::swap_backend`] put in place; `old` is where the one it replaced was set aside, if there was one.
+struct BackendSwapped {
+    old: Option<PathBuf>,
 }
 
 #[cfg(test)]
@@ -1213,6 +1223,30 @@ mod tests {
         assert!(!paths.backend_old().exists() && !paths.marker().exists());
         assert!(paths.staging().join(backend_asset_name(TAG)).is_file(), "the staged backend is kept for another try");
         assert_eq!(up.staged_tag().as_deref(), Some(TAG));
+    }
+
+    #[test]
+    fn a_desktop_only_update_that_cannot_set_the_desktop_build_aside_leaves_the_backend_alone() {
+        let (_dir, paths) = install_both();
+        let up = staged(&paths);
+        std::fs::create_dir(paths.old()).unwrap();
+        std::fs::write(paths.old().join("in-the-way"), b"x").unwrap();
+        assert!(up.apply_staged_with(|_| panic!("nothing to launch"), || panic!("nothing to stop")).is_err());
+        assert_eq!(std::fs::read(paths.backend_exe()).unwrap(), b"running backend");
+        assert!(!paths.backend_bad().exists() && !paths.backend_old().exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_desktop_only_copy_that_fails_leaves_the_backend_alone() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let (_dir, paths) = install_both();
+        let up = staged(&paths);
+        let _locked = std::fs::OpenOptions::new().read(true).share_mode(0).open(paths.staging().join(asset_name(TAG))).unwrap();
+        assert!(up.apply_staged_with(|_| panic!("nothing to launch"), || panic!("nothing to stop")).is_err());
+        assert_eq!(std::fs::read(paths.exe()).unwrap(), b"running build");
+        assert_eq!(std::fs::read(paths.backend_exe()).unwrap(), b"running backend");
+        assert!(!paths.backend_bad().exists() && !paths.backend_old().exists());
     }
 
     #[cfg(windows)]
