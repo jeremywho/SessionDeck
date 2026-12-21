@@ -14,6 +14,10 @@ pub const BACKEND_EXE: &str = "SessionDeck.exe";
 pub const HEALTH_TIMEOUT: Duration = Duration::from_millis(1500);
 pub const DAEMON_START_TIMEOUT: Duration = Duration::from_secs(10);
 const START_POLL: Duration = Duration::from_millis(200);
+const QUIT_POLL: Duration = Duration::from_millis(100);
+/// Windows retries a refused connect for about two seconds; on loopback a listener accepts at once, so a connect
+/// still pending after this means nothing is listening.
+const LOOPBACK_CONNECT: Duration = Duration::from_millis(300);
 
 /// `SD_DATA_DIR` when set and non-empty, else `%APPDATA%\SessionDeck` (as `Settings.DataDir`).
 pub fn resolve_data_dir() -> Result<PathBuf> {
@@ -76,6 +80,39 @@ pub async fn probe_health(endpoint: &DaemonEndpoint) -> bool {
         Ok(response) => response.status() == reqwest::StatusCode::NO_CONTENT,
         Err(_) => false,
     }
+}
+
+/// `POST /admin/quit` with the admin token, waiting at most `timeout`. True when the daemon said `204`.
+pub async fn request_quit(endpoint: &DaemonEndpoint, timeout: Duration) -> bool {
+    let Ok(client) = reqwest::Client::builder().no_proxy().connect_timeout(LOOPBACK_CONNECT).timeout(timeout).build() else {
+        return false;
+    };
+    let request = client.post(format!("{}/admin/quit", endpoint.http_base())).header(crate::rest::ADMIN_TOKEN_HEADER, &endpoint.admin_token);
+    match request.send().await {
+        Ok(response) => response.status() == reqwest::StatusCode::NO_CONTENT,
+        Err(_) => false,
+    }
+}
+
+/// Asks the daemon `gateway.json` names to quit, then waits up to `wait` for its `/health` to stop answering. Each
+/// step is bounded by `wait`. Best effort: no record, or a daemon already down, is a daemon stopped. Only the daemon
+/// is asked; the `--host` processes it started are processes of their own and keep running. True when nothing
+/// answers `/health` at the end.
+pub async fn stop_daemon(data_dir: &Path, wait: Duration) -> bool {
+    let Some(endpoint) = read_gateway_record(data_dir).ok().flatten().as_ref().and_then(DaemonEndpoint::from_record) else {
+        return true;
+    };
+    request_quit(&endpoint, wait).await;
+    let Ok(client) = reqwest::Client::builder().no_proxy().connect_timeout(LOOPBACK_CONNECT).timeout(HEALTH_TIMEOUT).build() else {
+        return false;
+    };
+    let health = format!("{}/health", endpoint.http_base());
+    let gone = async {
+        while client.get(&health).send().await.is_ok_and(|r| r.status() == reqwest::StatusCode::NO_CONTENT) {
+            tokio::time::sleep(QUIT_POLL).await;
+        }
+    };
+    tokio::time::timeout(wait, gone).await.is_ok()
 }
 
 /// The endpoint `gateway.json` names, if the daemon there answers `/health`. An unreadable or half-written

@@ -24,12 +24,19 @@ jobs:
       # Until then the workflow still runs and ships an UNSIGNED exe.
       SIGNING_AVAILABLE: ${{ secrets.SIGNING_CERT_BASE64 != '' }}
       ASSET: SessionDeck-${{ inputs.version }}.exe
+      DESKTOP_ASSET: sessiondeck-desktop-${{ inputs.version }}.exe
     steps:
       - uses: actions/checkout@v4
 
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: "10.0.x"
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "desktop -> target"
 
       - name: Compute assembly version from the tag
         id: ver
@@ -55,6 +62,18 @@ jobs:
         shell: pwsh
         run: Rename-Item "publish\SessionDeck.exe" "$env:ASSET"
 
+      # The native desktop app. SD_BUILD_VERSION stamps the tag into its updater and version resource, so the
+      # installed build compares itself against the release it came from.
+      - name: Build the native desktop exe
+        working-directory: desktop
+        env:
+          SD_BUILD_VERSION: ${{ steps.ver.outputs.num }}
+        run: cargo build --release -p sd-desktop
+
+      - name: Name the desktop asset with the version
+        shell: pwsh
+        run: Copy-Item "desktop\target\release\sessiondeck-desktop.exe" "publish\$env:DESKTOP_ASSET"
+
       # --- Code signing -------------------------------------------------------------------
       # Removes the SmartScreen "unknown publisher" warning — but ONLY with a TRUSTED cert
       # (EV / Azure Trusted Signing / a cert that already has reputation). A plain OV cert
@@ -63,7 +82,7 @@ jobs:
       # This step is a starting point for a PFX-in-secrets certificate. If the cert lives in
       # an HSM / cloud signer (Azure Trusted Signing, DigiCert KeyLocker), replace this step
       # with that provider's action — the rest of the workflow stays the same.
-      - name: Sign the exe
+      - name: Sign the exes
         if: ${{ env.SIGNING_AVAILABLE == 'true' }}
         shell: pwsh
         env:
@@ -75,9 +94,11 @@ jobs:
           $signtool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe" |
                       Sort-Object FullName -Descending | Select-Object -First 1
           if (-not $signtool) { throw "signtool.exe not found on the runner" }
-          & $signtool.FullName sign /f $pfx /p $env:CERT_PWD /fd SHA256 `
-            /tr http://timestamp.digicert.com /td SHA256 "publish\$env:ASSET"
-          if ($LASTEXITCODE -ne 0) { throw "signtool failed ($LASTEXITCODE)" }
+          foreach ($exe in @("publish\$env:ASSET", "publish\$env:DESKTOP_ASSET")) {
+            & $signtool.FullName sign /f $pfx /p $env:CERT_PWD /fd SHA256 `
+              /tr http://timestamp.digicert.com /td SHA256 $exe
+            if ($LASTEXITCODE -ne 0) { throw "signtool failed on $exe ($LASTEXITCODE)" }
+          }
           Remove-Item $pfx -Force
 
       - name: Create GitHub Release
@@ -86,6 +107,6 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           ASSET_TAG: ${{ inputs.version }}
         run: |
-          $a = @("$env:ASSET_TAG", "publish\$env:ASSET", "--title", "$env:ASSET_TAG", "--generate-notes")
+          $a = @("$env:ASSET_TAG", "publish\$env:ASSET", "publish\$env:DESKTOP_ASSET", "--title", "$env:ASSET_TAG", "--generate-notes")
           if ("${{ inputs.prerelease }}" -eq "true") { $a += "--prerelease" }
           gh release create @a

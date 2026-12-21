@@ -1,3 +1,4 @@
+using System.IO;
 using System.Windows.Interop;
 using System.Windows.Media;
 
@@ -9,6 +10,24 @@ internal static class Program
 
     internal static RenderMode ResolveWpfRenderMode(string? hardwareEnv) =>
         DwmDiagnosticOptions.IsEnabled(hardwareEnv) ? RenderMode.Default : RenderMode.SoftwareOnly;
+
+    internal const string UseWpfVariable = "SD_USE_WPF";
+    internal const string NativeDesktopExe = "sessiondeck-desktop.exe";
+
+    static readonly string[] HeadlessCommands = ["--host", "--gateway", "--daemon", "--start", "--sessions", "--send", "--hook", "--list", "--prs", "--windows"];
+
+    /// <summary>
+    /// The native deck beside this exe, when a bare launch should hand off to it; null keeps this process. A headless
+    /// command, <c>--wpf</c> or <c>SD_USE_WPF</c> always stays here.
+    /// </summary>
+    internal static string? ResolveNativeDesktopHandoff(string[] args, string? currentExe, string? useWpfEnv, Func<string, bool> exists)
+    {
+        if (args.Any(a => a == "--wpf" || HeadlessCommands.Contains(a))) return null;
+        if (useWpfEnv is { } env && (env.Trim() == "1" || env.Trim().Equals("true", StringComparison.OrdinalIgnoreCase))) return null;
+        if (string.IsNullOrEmpty(currentExe) || Path.GetDirectoryName(currentExe) is not { Length: > 0 } dir) return null;
+        string sibling = Path.Combine(dir, NativeDesktopExe);
+        return exists(sibling) ? sibling : null;
+    }
 
     [STAThread]
     static void Main(string[] args)
@@ -125,6 +144,21 @@ internal static class Program
             System.IO.File.WriteAllText(
                 System.IO.Path.Combine(System.IO.Path.GetTempPath(), "sessiondeck-windows-test.txt"), sb.ToString());
             return;
+        }
+
+        if (ResolveNativeDesktopHandoff(args, Environment.ProcessPath, Environment.GetEnvironmentVariable(UseWpfVariable), File.Exists) is { } desktop)
+        {
+            try
+            {
+                var psi = new System.Diagnostics.ProcessStartInfo(desktop) { UseShellExecute = false, WorkingDirectory = Path.GetDirectoryName(desktop)! };
+                foreach (var a in args) psi.ArgumentList.Add(a);
+                System.Diagnostics.Process.Start(psi)?.Dispose();
+                return;
+            }
+            catch (Exception ex)
+            {
+                PerformanceLog.Write($"launch: could not hand off to {desktop}; running the WPF deck ({ex.Message})");
+            }
         }
 
         // First run from anywhere but the install dir -> copy self to %LOCALAPPDATA%\Programs and relaunch.

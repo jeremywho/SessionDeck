@@ -6,19 +6,28 @@ fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed={}", icon.display());
 
+    let version = app_version(std::env::var("SD_BUILD_VERSION").ok(), std::env::var("CARGO_PKG_VERSION").ok());
+    println!("cargo:rerun-if-env-changed=SD_BUILD_VERSION");
+    println!("cargo:rustc-env=SD_APP_VERSION={version}");
+
     #[cfg(target_os = "windows")]
-    compile_windows_resources(&icon);
+    compile_windows_resources(&icon, &version);
+}
+
+/// The release workflow sets `SD_BUILD_VERSION` from the tag, so the updater compares against what was shipped.
+fn app_version(build: Option<String>, pkg: Option<String>) -> String {
+    let clean = |v: Option<String>| v.map(|v| v.trim().trim_start_matches(['v', 'V']).to_string()).filter(|v| !v.is_empty());
+    clean(build).or_else(|| clean(pkg)).unwrap_or_else(|| "0.1.0".to_string())
 }
 
 /// Icon resource ordinal 1 is what gpui's Windows `load_icon()` asks for, so the title bar,
 /// taskbar and Alt+Tab all show the deck's icon.
 #[cfg(target_os = "windows")]
-fn compile_windows_resources(icon: &std::path::Path) {
+fn compile_windows_resources(icon: &std::path::Path, version: &str) {
     let icon = icon.canonicalize().unwrap_or_else(|e| panic!("app.ico not found at {}: {e}", icon.display()));
     let icon_rc_path = icon.to_string_lossy().trim_start_matches(r"\\?\").replace('\\', "\\\\");
 
-    let pkg_version = std::env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.1.0".to_string());
-    let mut parts = pkg_version.split(['.', '-']).filter_map(|p| p.parse::<u16>().ok());
+    let mut parts = version.split(['.', '-']).filter_map(|p| p.parse::<u16>().ok());
     let major = parts.next().unwrap_or(0);
     let minor = parts.next().unwrap_or(1);
     let patch = parts.next().unwrap_or(0);
@@ -38,11 +47,11 @@ BEGIN
     BEGIN
       VALUE "CompanyName", "Session Deck"
       VALUE "FileDescription", "Session Deck"
-      VALUE "FileVersion", "{pkg_version}"
+      VALUE "FileVersion", "{version}"
       VALUE "InternalName", "SessionDeckDesktop"
       VALUE "OriginalFilename", "sessiondeck-desktop.exe"
       VALUE "ProductName", "Session Deck"
-      VALUE "ProductVersion", "{pkg_version}"
+      VALUE "ProductVersion", "{version}"
     END
   END
   BLOCK "VarFileInfo"

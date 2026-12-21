@@ -355,6 +355,8 @@ pub struct SessionDeckApp {
     installed: bool,
     updater: Option<Arc<Updater>>,
     fake_update: Option<String>,
+    /// An update is being put in place off the UI thread; another click must not start a second.
+    applying_update: bool,
     run_on_login_synced: bool,
     quitting: bool,
     split: Entity<ResizableState>,
@@ -465,6 +467,7 @@ impl SessionDeckApp {
             installed,
             updater,
             fake_update,
+            applying_update: false,
             run_on_login_synced: false,
             quitting: false,
             split: cx.new(|_| ResizableState::default()),
@@ -586,7 +589,9 @@ impl SessionDeckApp {
         }
     }
 
-    /// `App.ApplyUpdate`: what the deck holds is saved first, then the staged build takes this one's place and starts.
+    /// `App.ApplyUpdate`: what the deck holds is saved first, then the staged builds take the installed ones' places,
+    /// the daemon is stopped when its build was replaced, and the new desktop build starts. Copying the builds and
+    /// waiting on the daemon run off the UI thread.
     fn apply_update(&mut self, cx: &mut Context<Self>) {
         if self.fake_update.is_some() {
             self.set_status(format!("{} is set: there is no real update to apply", updater::FAKE_UPDATE_ENV), cx);
@@ -596,16 +601,33 @@ impl SessionDeckApp {
             self.set_status(CheckOutcome::NotInstalled.feedback().0, cx);
             return;
         };
+        if self.applying_update {
+            return;
+        }
+        self.applying_update = true;
         self.remember_geometry(cx);
         crate::views::chat::flush_drafts();
         let args: Vec<String> = std::env::args().collect();
-        match updater.apply_staged(|exe| updater::launch_detached(exe, &updater::relaunch_args(&args, true))) {
-            Ok(_) => self.quit(cx),
-            Err(message) => {
-                crate::panic_log::note(&format!("update: {message}"));
-                self.set_status(message, cx);
-            }
-        }
+        cx.spawn(async move |this, cx| {
+            let applied = cx
+                .background_executor()
+                .spawn(async move {
+                    updater.apply_staged_with(
+                        |exe| updater::launch_detached(exe, &updater::relaunch_args(&args, true)),
+                        updater::stop_running_daemon,
+                    )
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| match applied {
+                Ok(_) => this.quit(cx),
+                Err(message) => {
+                    this.applying_update = false;
+                    crate::panic_log::note(&format!("update: {message}"));
+                    this.set_status(message, cx);
+                }
+            });
+        })
+        .detach();
     }
 
     fn run_on_login_target(&self) -> Result<std::path::PathBuf, String> {

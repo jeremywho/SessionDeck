@@ -98,19 +98,27 @@ internal static class Installer
         catch (Exception ex) { App.LogError(ex); }
     }
 
+    /// <summary>The native deck once it is installed beside this exe, else this exe.</summary>
+    internal static string ShortcutTarget(string installDir, Func<string, bool> exists)
+    {
+        string desktop = Path.Combine(installDir, Program.NativeDesktopExe);
+        return exists(desktop) ? desktop : Path.Combine(installDir, "SessionDeck.exe");
+    }
+
     static void TryCreateStartMenuShortcut()
     {
         try
         {
+            string target = ShortcutTarget(InstallDir, File.Exists);
             string programs = Environment.GetFolderPath(Environment.SpecialFolder.Programs);
             string lnk = Path.Combine(programs, "Session Deck.lnk");
             var t = Type.GetTypeFromProgID("WScript.Shell");
             if (t == null) return;
             dynamic shell = Activator.CreateInstance(t)!;
             var sc = shell.CreateShortcut(lnk);
-            sc.TargetPath = InstalledExe;
+            sc.TargetPath = target;
             sc.WorkingDirectory = InstallDir;
-            sc.IconLocation = InstalledExe + ",0";
+            sc.IconLocation = target + ",0";
             sc.Description = "Session Deck — Claude Code and Codex sessions side by side";
             sc.Save();
         }

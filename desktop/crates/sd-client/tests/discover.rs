@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use common::MockHttp;
 use sd_client::discover::{candidates_from, data_dir_from, is_session_marker};
-use sd_client::{ClientError, DaemonEndpoint, ensure_daemon_with, live_endpoint, probe_health, read_gateway_record};
+use sd_client::{ClientError, DaemonEndpoint, ensure_daemon_with, live_endpoint, probe_health, read_gateway_record, stop_daemon};
 
 fn write_record(dir: &Path, port: u16, desktop_port: Option<u16>, token: &str) {
     let desktop = desktop_port.map(|p| format!(",\n  \"DesktopPort\": {p}")).unwrap_or_default();
@@ -209,4 +209,55 @@ fn spawn_daemon_starts_a_windowless_process() {
     let dir = tempfile::tempdir().unwrap();
     let pid = sd_client::spawn_daemon(&harmless, dir.path()).unwrap();
     assert!(pid > 0);
+}
+
+/// A daemon whose `/health` answers until `/admin/quit` arrives with the token, unless it ignores the request.
+async fn quitting_daemon(token: &'static str, obeys: bool) -> MockHttp {
+    let quit = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    MockHttp::start(move |r| match (r.method.as_str(), r.path()) {
+        ("GET", "/health") if quit.load(std::sync::atomic::Ordering::SeqCst) => (503, None),
+        ("GET", "/health") => (204, None),
+        ("POST", "/admin/quit") if r.header("X-Admin-Token") == Some(token) => {
+            if obeys {
+                quit.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            (204, None)
+        }
+        ("POST", "/admin/quit") => (401, None),
+        _ => (404, None),
+    })
+    .await
+}
+
+#[tokio::test]
+async fn stopping_the_daemon_posts_quit_with_the_token_and_waits_for_health_to_go() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = quitting_daemon("s3cret", true).await;
+    write_record(dir.path(), 7420, Some(daemon.port), "s3cret");
+    assert!(stop_daemon(dir.path(), Duration::from_secs(2)).await);
+    let seen = daemon.taken();
+    let quit = seen.iter().find(|r| r.path() == "/admin/quit").expect("quit was asked for");
+    assert_eq!((quit.method.as_str(), quit.header("X-Admin-Token")), ("POST", Some("s3cret")));
+    assert!(seen.iter().any(|r| r.path() == "/health"), "it checked the daemon went");
+    assert!(seen.iter().all(|r| r.path() == "/admin/quit" || r.path() == "/health"), "nothing else is touched: {seen:?}");
+}
+
+#[tokio::test]
+async fn a_daemon_that_stays_up_is_given_up_on_within_the_wait() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = quitting_daemon("s3cret", false).await;
+    write_record(dir.path(), 7420, Some(daemon.port), "s3cret");
+    let started = std::time::Instant::now();
+    assert!(!stop_daemon(dir.path(), Duration::from_millis(400)).await);
+    assert!(started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
+}
+
+#[tokio::test]
+async fn no_record_or_a_daemon_already_down_is_a_daemon_stopped() {
+    let dir = tempfile::tempdir().unwrap();
+    assert!(stop_daemon(dir.path(), Duration::from_millis(500)).await);
+    write_record(dir.path(), 7420, Some(free_port()), "s3cret");
+    let started = std::time::Instant::now();
+    assert!(stop_daemon(dir.path(), Duration::from_millis(500)).await);
+    assert!(started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
 }

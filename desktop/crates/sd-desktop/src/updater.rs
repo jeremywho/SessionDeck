@@ -14,6 +14,8 @@ use serde::{Deserialize, Serialize};
 
 pub const REPO: &str = "jeremywho/SessionDeck";
 pub const EXE_NAME: &str = "sessiondeck-desktop.exe";
+/// The C# backend the deck runs as `--daemon` and `--host`; a release may ship it beside the desktop build.
+pub const BACKEND_EXE_NAME: &str = "SessionDeck.exe";
 /// Not WPF's `update.pending.json`: the two apps share the install folder and update apart.
 pub const MARKER_NAME: &str = "desktop-update.pending.json";
 pub const FAKE_UPDATE_ENV: &str = "SD_FAKE_UPDATE";
@@ -24,12 +26,14 @@ pub const CONFIRM_AFTER: Duration = Duration::from_secs(6);
 pub const MIN_ASSET_BYTES: u64 = 1_000_000;
 const API_TIMEOUT: Duration = Duration::from_secs(30);
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(120);
+/// How long the daemon is given to answer `/admin/quit`, and then to stop answering `/health`.
+pub const DAEMON_STOP_WAIT: Duration = Duration::from_secs(2);
 pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 pub type Version = (u64, u64, u64);
 
 pub fn current_version() -> &'static str {
-    env!("CARGO_PKG_VERSION")
+    option_env!("SD_APP_VERSION").unwrap_or(env!("CARGO_PKG_VERSION"))
 }
 
 /// `v0.5.147` and `0.6.0-rc1` as `(major, minor, patch)`; two to four numbers as `System.Version` takes them.
@@ -54,6 +58,10 @@ pub fn should_check_now(last: Option<Instant>, now: Instant, gap: Duration) -> b
 
 pub fn asset_name(tag: &str) -> String {
     format!("sessiondeck-desktop-{tag}.exe")
+}
+
+pub fn backend_asset_name(tag: &str) -> String {
+    format!("SessionDeck-{tag}.exe")
 }
 
 /// `SD_INSTALL_DIR`, else `%LOCALAPPDATA%\Programs\SessionDeck`, as `Installer.InstallDir`.
@@ -94,6 +102,19 @@ impl InstallPaths {
 
     pub fn bad(&self) -> PathBuf {
         self.dir.join(format!("{EXE_NAME}.bad"))
+    }
+
+    pub fn backend_exe(&self) -> PathBuf {
+        self.dir.join(BACKEND_EXE_NAME)
+    }
+
+    /// The same name WPF's `Updater.Apply` sets its exe aside under, so a backend roll back is gated on the marker.
+    pub fn backend_old(&self) -> PathBuf {
+        self.dir.join(format!("{BACKEND_EXE_NAME}.old"))
+    }
+
+    pub fn backend_bad(&self) -> PathBuf {
+        self.dir.join(format!("{BACKEND_EXE_NAME}.bad"))
     }
 
     pub fn marker(&self) -> PathBuf {
@@ -151,6 +172,9 @@ pub struct Marker {
     pub tag: String,
     pub old: String,
     pub boots: u32,
+    /// Set only when the update also replaced `SessionDeck.exe`; markers from before dual builds have none.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub backend_old: String,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -159,8 +183,9 @@ pub enum Rollback {
     Nothing,
     /// The first boot after an update: it gets its chance.
     FirstBoot,
-    /// The previous build is back in place and should be started instead of this one.
-    Reverted,
+    /// The previous build is back in place and should be started instead of this one; `backend` when the previous
+    /// `SessionDeck.exe` is back too, so the daemon running the update's should be stopped.
+    Reverted { backend: bool },
     /// The marker was unreadable or nothing was left to go back to; it is gone.
     Dropped,
 }
@@ -181,24 +206,38 @@ pub fn check_rollback(paths: &InstallPaths) -> Rollback {
         }
         return Rollback::FirstBoot;
     }
-    let reverted = paths.old().is_file() && put_old_back(paths);
+    let reverted = paths.old().is_file() && put_back(&paths.exe(), &paths.old(), &paths.bad());
+    let backend = reverted
+        && !marker.backend_old.is_empty()
+        && paths.backend_old().is_file()
+        && put_back(&paths.backend_exe(), &paths.backend_old(), &paths.backend_bad());
     let _ = std::fs::remove_file(&marker_path);
-    if reverted { Rollback::Reverted } else { Rollback::Dropped }
+    if reverted { Rollback::Reverted { backend } } else { Rollback::Dropped }
 }
 
-/// The running (bad) exe is renamed out of the way, as Windows allows, and `.old` takes its name. A failure part way
+/// The running (bad) exe is renamed out of the way, as Windows allows, and `old` takes its name. A failure part way
 /// puts the bad one back, so there is always an exe to start.
-fn put_old_back(paths: &InstallPaths) -> bool {
-    let (cur, old, bad) = (paths.exe(), paths.old(), paths.bad());
-    let _ = std::fs::remove_file(&bad);
-    if std::fs::rename(&cur, &bad).is_err() {
+fn put_back(cur: &Path, old: &Path, bad: &Path) -> bool {
+    let _ = std::fs::remove_file(bad);
+    if std::fs::rename(cur, bad).is_err() {
         return false;
     }
-    if std::fs::rename(&old, &cur).is_ok() {
+    if std::fs::rename(old, cur).is_ok() {
         return true;
     }
-    let _ = std::fs::rename(&bad, &cur);
+    let _ = std::fs::rename(bad, cur);
     false
+}
+
+/// Asks the daemon `gateway.json` names to quit and waits for it, at most [`DAEMON_STOP_WAIT`] a step, so the next
+/// start runs the `SessionDeck.exe` now in place. Its `--host` processes run from their own copies and are untouched.
+/// Blocks: call it from a thread that is in no tokio runtime.
+pub fn stop_running_daemon() {
+    let Ok(runtime) = tokio::runtime::Builder::new_current_thread().enable_all().build() else { return };
+    let data_dir = crate::platform::resolve_data_dir();
+    if !runtime.block_on(sd_client::stop_daemon(&data_dir, DAEMON_STOP_WAIT)) {
+        crate::panic_log::note("update: the daemon did not stop within the wait");
+    }
 }
 
 /// Run before anything else at startup. True when the previous build was put back and started, and this process
@@ -206,7 +245,10 @@ fn put_old_back(paths: &InstallPaths) -> bool {
 pub fn startup_rollback() -> bool {
     let Some(paths) = InstallPaths::of_running_instance() else { return false };
     match check_rollback(&paths) {
-        Rollback::Reverted => {
+        Rollback::Reverted { backend } => {
+            if backend {
+                stop_running_daemon();
+            }
             let args: Vec<String> = std::env::args().collect();
             match launch_detached(&paths.exe(), &relaunch_args(&args, false)) {
                 Ok(()) => true,
@@ -224,11 +266,12 @@ pub fn startup_rollback() -> bool {
     }
 }
 
-/// `Updater.ConfirmStartupOk`: clears the marker and the `.old` and `.bad` exes.
+/// `Updater.ConfirmStartupOk`: clears the marker and the `.old` and `.bad` exes of both builds.
 pub fn confirm_startup_ok(paths: &InstallPaths) {
     let _ = std::fs::remove_file(paths.marker());
-    let _ = std::fs::remove_file(paths.old());
-    let _ = std::fs::remove_file(paths.bad());
+    for kept in [paths.old(), paths.bad(), paths.backend_old(), paths.backend_bad()] {
+        let _ = std::fs::remove_file(kept);
+    }
 }
 
 // ---------------- gh ----------------
@@ -351,6 +394,7 @@ impl CheckOutcome {
 struct Staged {
     tag: String,
     exe: PathBuf,
+    backend_exe: Option<PathBuf>,
 }
 
 #[derive(Default)]
@@ -431,65 +475,151 @@ impl Updater {
         if !is_newer(&tag, &self.current) {
             return CheckOutcome::UpToDate(self.current.clone());
         }
-        if self.inner().staged.as_ref().is_some_and(|s| s.tag == tag && s.exe.is_file()) {
+        let listed = |name: &str| release.assets.iter().any(|a| a.name.eq_ignore_ascii_case(name));
+        let backend_asset = Some(backend_asset_name(&tag)).filter(|name| listed(name));
+        let staged_whole = |s: &Staged| {
+            s.tag == tag && s.exe.is_file() && (backend_asset.is_none() || s.backend_exe.as_ref().is_some_and(|b| b.is_file()))
+        };
+        if self.inner().staged.as_ref().is_some_and(staged_whole) {
             return CheckOutcome::AlreadyStaged(tag);
         }
         let asset = asset_name(&tag);
-        if !release.assets.iter().any(|a| a.name.eq_ignore_ascii_case(&asset)) {
+        if !listed(&asset) {
             return CheckOutcome::NoDesktopAsset(tag);
+        }
+        // Its files are about to be overwritten in place; until both are back it must not be applied as it stands.
+        if self.inner().staged.as_ref().is_some_and(|s| s.tag == tag) {
+            self.inner().staged = None;
         }
         let staging = self.paths.staging();
         if let Err(e) = std::fs::create_dir_all(&staging) {
             return CheckOutcome::Failed(format!("could not create {}: {e}", staging.display()));
         }
+        let exe = match self.download(&tag, &asset, &staging) {
+            Ok(exe) => exe,
+            Err(why) => return CheckOutcome::Failed(why),
+        };
+        // A listed backend that cannot be staged stages nothing: half an update would pair builds that were never shipped together.
+        let backend_exe = match backend_asset.map(|name| self.download(&tag, &name, &staging)).transpose() {
+            Ok(backend) => backend,
+            Err(why) => return CheckOutcome::Failed(why),
+        };
+        self.inner().staged = Some(Staged { tag: tag.clone(), exe, backend_exe });
+        CheckOutcome::Staged(tag)
+    }
+
+    /// One release asset into `staging`, checked to be big enough to be an exe.
+    fn download(&self, tag: &str, asset: &str, staging: &Path) -> Result<PathBuf, String> {
         let download = vec![
             "release".to_string(),
             "download".to_string(),
-            tag.clone(),
+            tag.to_string(),
             "--repo".to_string(),
             REPO.to_string(),
             "--pattern".to_string(),
-            asset.clone(),
+            asset.to_string(),
             "--dir".to_string(),
             staging.to_string_lossy().into_owned(),
             "--clobber".to_string(),
         ];
-        if let Err(why) = self.gh.run(&download, DOWNLOAD_TIMEOUT) {
-            return CheckOutcome::Failed(why);
-        }
-        let dest = staging.join(&asset);
+        self.gh.run(&download, DOWNLOAD_TIMEOUT)?;
+        let dest = staging.join(asset);
         match std::fs::metadata(&dest) {
-            Ok(m) if m.len() >= MIN_ASSET_BYTES => {}
-            Ok(m) => return CheckOutcome::Failed(format!("{asset} is only {} bytes", m.len())),
-            Err(_) => return CheckOutcome::Failed(format!("{asset} was not downloaded")),
+            Ok(m) if m.len() >= MIN_ASSET_BYTES => Ok(dest),
+            Ok(m) => Err(format!("{asset} is only {} bytes", m.len())),
+            Err(_) => Err(format!("{asset} was not downloaded")),
         }
-        self.inner().staged = Some(Staged { tag: tag.clone(), exe: dest });
-        CheckOutcome::Staged(tag)
     }
 
-    /// `Updater.Apply`: the staged exe takes the running one's place, which becomes `.old`, and is started with `launch`.
-    /// The caller quits right after `Ok`. The running exe can be renamed, not deleted, which is what makes this work.
+    /// [`Self::apply_staged_with`] for a release with no backend, or when no daemon needs stopping.
     pub fn apply_staged(&self, launch: impl FnOnce(&Path) -> std::io::Result<()>) -> Result<String, String> {
+        self.apply_staged_with(launch, || {})
+    }
+
+    /// `Updater.Apply`: the staged exes take the installed ones' places, which become `.old`, and the desktop build is
+    /// started with `launch`. The caller quits right after `Ok`. The running exes can be renamed, not deleted, which is
+    /// what makes this work. Both are swapped before anything else happens, and a failure in either puts both back;
+    /// only then is the daemon stopped with `stop_daemon`, so the relaunch starts the new `SessionDeck.exe`.
+    pub fn apply_staged_with(
+        &self,
+        launch: impl FnOnce(&Path) -> std::io::Result<()>,
+        stop_daemon: impl FnOnce(),
+    ) -> Result<String, String> {
         let staged = self.inner().staged.clone().ok_or_else(|| "No update has been downloaded".to_string())?;
-        if !staged.exe.is_file() {
+        if !staged.exe.is_file() || staged.backend_exe.as_ref().is_some_and(|b| !b.is_file()) {
             self.inner().staged = None;
             return Err(format!("The downloaded update {} is gone", staged.tag));
         }
+        let backend_old = match &staged.backend_exe {
+            Some(backend) => self.swap_backend(backend)?,
+            None => None,
+        };
         let (cur, old) = (self.paths.exe(), self.paths.old());
         let _ = std::fs::remove_file(&old);
-        std::fs::rename(&cur, &old).map_err(|e| format!("Could not set the running build aside: {e}"))?;
-        if let Err(e) = std::fs::copy(&staged.exe, &cur) {
+        if let Err(e) = std::fs::rename(&cur, &old) {
+            self.unswap_backend(backend_old.is_some());
+            return Err(format!("Could not set the running build aside: {e}"));
+        }
+        let put_back = |why: String| {
             let _ = std::fs::remove_file(&cur);
             let _ = std::fs::rename(&old, &cur);
-            return Err(format!("Could not put the update in place: {e}"));
+            self.unswap_backend(backend_old.is_some());
+            why
+        };
+        if let Err(e) = std::fs::copy(&staged.exe, &cur) {
+            return Err(put_back(format!("Could not put the update in place: {e}")));
         }
-        let marker = Marker { tag: staged.tag.clone(), old: old.to_string_lossy().into_owned(), boots: 0 };
-        let json = serde_json::to_string(&marker).map_err(|e| e.to_string())?;
-        std::fs::write(self.paths.marker(), json).map_err(|e| format!("Could not write the update marker: {e}"))?;
+        let marker = Marker {
+            tag: staged.tag.clone(),
+            old: old.to_string_lossy().into_owned(),
+            boots: 0,
+            backend_old: backend_old.as_deref().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default(),
+        };
+        let written = serde_json::to_string(&marker)
+            .map_err(|e| e.to_string())
+            .and_then(|json| std::fs::write(self.paths.marker(), json).map_err(|e| e.to_string()));
+        if let Err(e) = written {
+            return Err(put_back(format!("Could not write the update marker: {e}")));
+        }
         let _ = std::fs::remove_file(&staged.exe);
+        if let Some(backend) = &staged.backend_exe {
+            let _ = std::fs::remove_file(backend);
+            stop_daemon();
+        }
         self.inner().staged = None;
         launch(&cur).map_err(|e| format!("Could not start the updated build: {e}"))?;
         Ok(staged.tag)
+    }
+
+    /// The staged backend takes `SessionDeck.exe`'s place, which the running daemon may be holding: a running exe can be
+    /// renamed. `Some(.old)` when there was one to set aside. A failure leaves the installed backend as it was.
+    fn swap_backend(&self, staged: &Path) -> Result<Option<PathBuf>, String> {
+        let (cur, old) = (self.paths.backend_exe(), self.paths.backend_old());
+        let had = cur.is_file();
+        if had {
+            let _ = std::fs::remove_file(&old);
+            std::fs::rename(&cur, &old).map_err(|e| format!("Could not set the running backend aside: {e}"))?;
+        }
+        if let Err(e) = std::fs::copy(staged, &cur) {
+            let _ = std::fs::remove_file(&cur);
+            if had {
+                let _ = std::fs::rename(&old, &cur);
+            }
+            return Err(format!("Could not put the backend update in place: {e}"));
+        }
+        Ok(had.then_some(old))
+    }
+
+    /// Undoes [`Self::swap_backend`] when the desktop build could not follow it.
+    fn unswap_backend(&self, had_old: bool) {
+        let cur = self.paths.backend_exe();
+        if std::fs::remove_file(&cur).is_err() {
+            let _ = std::fs::remove_file(self.paths.backend_bad());
+            let _ = std::fs::rename(&cur, self.paths.backend_bad());
+        }
+        if had_old {
+            let _ = std::fs::rename(self.paths.backend_old(), &cur);
+        }
     }
 }
 
@@ -503,6 +633,8 @@ mod tests {
         calls: Arc<Mutex<Vec<Vec<String>>>>,
         release: Arc<Mutex<Result<String, String>>>,
         download_bytes: Arc<Mutex<Option<usize>>>,
+        /// Per-asset sizes that override `download_bytes`; `None` downloads nothing.
+        sizes: Arc<Mutex<std::collections::HashMap<String, Option<usize>>>>,
         hold: Arc<Mutex<Option<std::sync::mpsc::Receiver<()>>>>,
     }
 
@@ -512,6 +644,7 @@ mod tests {
                 calls: Arc::default(),
                 release: Arc::new(Mutex::new(release)),
                 download_bytes: Arc::new(Mutex::new(download_bytes)),
+                sizes: Arc::default(),
                 hold: Arc::default(),
             }
         }
@@ -532,7 +665,8 @@ mod tests {
             }
             let dir = args.iter().skip_while(|a| *a != "--dir").nth(1).expect("--dir").clone();
             let pattern = args.iter().skip_while(|a| *a != "--pattern").nth(1).expect("--pattern").clone();
-            if let Some(bytes) = *self.download_bytes.lock().unwrap() {
+            let bytes = self.sizes.lock().unwrap().get(&pattern).copied().unwrap_or(*self.download_bytes.lock().unwrap());
+            if let Some(bytes) = bytes {
                 std::fs::write(Path::new(&dir).join(pattern), vec![0u8; bytes]).unwrap();
             }
             Ok(String::new())
@@ -649,8 +783,11 @@ mod tests {
         }
         assert!(download.contains(&"--clobber".to_string()));
 
+        assert!(paths.staging().join("SessionDeck-v0.5.147.exe").is_file(), "the backend the release lists is staged too");
+        assert_eq!(gh.calls().len(), 3, "the release, then one download per asset");
+
         assert_eq!(up.check(true, Instant::now()), CheckOutcome::AlreadyStaged("v0.5.147".into()));
-        assert_eq!(gh.calls().len(), 3, "staged once: the next check asks and downloads nothing");
+        assert_eq!(gh.calls().len(), 4, "staged once: the next check asks and downloads nothing");
     }
 
     #[test]
@@ -743,7 +880,7 @@ mod tests {
         assert_eq!(std::fs::read(paths.old()).unwrap(), b"running build", "the running build is kept as .old");
         assert!(!paths.staging().join(asset_name("v0.5.147")).exists(), "the staged copy is cleaned up");
         let marker: Marker = serde_json::from_str(&std::fs::read_to_string(paths.marker()).unwrap()).unwrap();
-        assert_eq!(marker, Marker { tag: "v0.5.147".into(), old: paths.old().to_string_lossy().into_owned(), boots: 0 });
+        assert_eq!(marker, Marker { tag: "v0.5.147".into(), old: paths.old().to_string_lossy().into_owned(), boots: 0, backend_old: String::new() });
         assert_eq!(up.staged_tag(), None);
         assert!(up.apply_staged(|_| Ok(())).is_err(), "nothing left to apply");
     }
@@ -799,7 +936,7 @@ mod tests {
     }
 
     fn write_marker(paths: &InstallPaths, boots: u32) {
-        let m = Marker { tag: "v0.5.147".into(), old: paths.old().to_string_lossy().into_owned(), boots };
+        let m = Marker { tag: "v0.5.147".into(), old: paths.old().to_string_lossy().into_owned(), boots, backend_old: String::new() };
         std::fs::write(paths.marker(), serde_json::to_string(&m).unwrap()).unwrap();
     }
 
@@ -815,7 +952,7 @@ mod tests {
         assert_eq!(m.boots, 1);
         assert_eq!(std::fs::read(paths.exe()).unwrap(), b"new build");
 
-        assert_eq!(check_rollback(&paths), Rollback::Reverted);
+        assert_eq!(check_rollback(&paths), Rollback::Reverted { backend: false });
         assert_eq!(std::fs::read(paths.exe()).unwrap(), b"last good build");
         assert_eq!(std::fs::read(paths.bad()).unwrap(), b"new build");
         assert!(!paths.old().exists() && !paths.marker().exists());
@@ -851,8 +988,259 @@ mod tests {
     #[test]
     fn the_marker_reads_what_the_wpf_shape_writes() {
         let m: Marker = serde_json::from_str(r#"{"Tag":"v0.5.147","Old":"C:\\x\\sessiondeck-desktop.exe.old","Boots":1}"#).unwrap();
-        assert_eq!(m, Marker { tag: "v0.5.147".into(), old: r"C:\x\sessiondeck-desktop.exe.old".into(), boots: 1 });
+        assert_eq!(m, Marker { tag: "v0.5.147".into(), old: r"C:\x\sessiondeck-desktop.exe.old".into(), boots: 1, backend_old: String::new() });
         assert_eq!(serde_json::from_str::<Marker>("{}").unwrap(), Marker::default());
+        let desktop_only = serde_json::to_value(Marker { tag: "v1".into(), ..Marker::default() }).unwrap();
+        assert!(desktop_only.get("BackendOld").is_none(), "a desktop-only marker is written as before: {desktop_only}");
+        let both = serde_json::to_value(Marker { backend_old: r"C:\x\SessionDeck.exe.old".into(), ..Marker::default() }).unwrap();
+        assert_eq!(both["BackendOld"], r"C:\x\SessionDeck.exe.old");
+    }
+
+    // ---------------- both builds ----------------
+
+    const TAG: &str = "v0.5.147";
+
+    fn install_both() -> (tempfile::TempDir, InstallPaths) {
+        let (dir, paths) = install();
+        std::fs::write(paths.backend_exe(), b"running backend").unwrap();
+        (dir, paths)
+    }
+
+    fn staged_both(paths: &InstallPaths) -> (Updater, FakeGh) {
+        let gh = FakeGh::with(release_json(TAG, &[&backend_asset_name(TAG), &asset_name(TAG)]), Some(1_200_000));
+        gh.sizes.lock().unwrap().insert(backend_asset_name(TAG), Some(1_100_000));
+        let up = updater(paths, &gh);
+        assert_eq!(up.check(true, Instant::now()), CheckOutcome::Staged(TAG.into()));
+        (up, gh)
+    }
+
+    fn patterns(gh: &FakeGh) -> Vec<String> {
+        gh.calls()
+            .iter()
+            .filter_map(|c| c.iter().skip_while(|a| *a != "--pattern").nth(1).cloned())
+            .collect()
+    }
+
+    #[test]
+    fn the_backend_asset_is_named_as_wpf_names_its_release_exe() {
+        assert_eq!(backend_asset_name(TAG), "SessionDeck-v0.5.147.exe");
+        let paths = InstallPaths::new(r"C:\x");
+        assert_eq!(paths.backend_exe(), PathBuf::from(r"C:\x\SessionDeck.exe"));
+        assert_eq!(paths.backend_old(), PathBuf::from(r"C:\x\SessionDeck.exe.old"));
+        assert_eq!(paths.backend_bad(), PathBuf::from(r"C:\x\SessionDeck.exe.bad"));
+    }
+
+    #[test]
+    fn a_release_with_both_builds_stages_both_the_desktop_first() {
+        let (_dir, paths) = install_both();
+        let (up, gh) = staged_both(&paths);
+        assert_eq!(patterns(&gh), vec![asset_name(TAG), backend_asset_name(TAG)]);
+        let staged = up.inner().staged.clone().unwrap();
+        assert_eq!(staged.exe, paths.staging().join(asset_name(TAG)));
+        assert_eq!(staged.backend_exe, Some(paths.staging().join(backend_asset_name(TAG))));
+        assert_eq!(std::fs::metadata(staged.backend_exe.unwrap()).unwrap().len(), 1_100_000);
+    }
+
+    #[test]
+    fn a_release_with_the_backend_listed_in_another_case_still_stages_it() {
+        let (_dir, paths) = install_both();
+        let gh = FakeGh::with(release_json(TAG, &["sessiondeck-v0.5.147.EXE", &asset_name(TAG)]), Some(1_200_000));
+        let up = updater(&paths, &gh);
+        assert_eq!(up.check(true, Instant::now()), CheckOutcome::Staged(TAG.into()));
+        assert!(up.inner().staged.as_ref().unwrap().backend_exe.is_some());
+    }
+
+    #[test]
+    fn a_desktop_only_release_stages_no_backend_and_applying_it_leaves_the_backend_and_daemon_alone() {
+        let (_dir, paths) = install_both();
+        let up = staged(&paths);
+        assert_eq!(up.inner().staged.as_ref().unwrap().backend_exe, None);
+        let stopped = std::cell::Cell::new(0);
+        assert_eq!(up.apply_staged_with(|_| Ok(()), || stopped.set(stopped.get() + 1)), Ok(TAG.into()));
+        assert_eq!(stopped.get(), 0, "no backend was replaced, so the daemon keeps running");
+        assert_eq!(std::fs::read(paths.backend_exe()).unwrap(), b"running backend");
+        assert!(!paths.backend_old().exists());
+        let marker: Marker = serde_json::from_str(&std::fs::read_to_string(paths.marker()).unwrap()).unwrap();
+        assert_eq!(marker.backend_old, "");
+    }
+
+    #[test]
+    fn a_listed_backend_that_does_not_download_whole_stages_nothing() {
+        let (_dir, paths) = install_both();
+        for bytes in [Some(999_999), None] {
+            let gh = FakeGh::with(release_json(TAG, &[&asset_name(TAG), &backend_asset_name(TAG)]), Some(1_200_000));
+            gh.sizes.lock().unwrap().insert(backend_asset_name(TAG), bytes);
+            let up = updater(&paths, &gh);
+            assert!(matches!(up.check(true, Instant::now()), CheckOutcome::Failed(m) if m.contains("SessionDeck-v0.5.147.exe")), "{bytes:?}");
+            assert_eq!(up.staged_tag(), None, "half an update is never offered");
+        }
+    }
+
+    #[test]
+    fn a_staged_update_whose_backend_went_missing_is_staged_again_not_offered_as_it_is() {
+        let (_dir, paths) = install_both();
+        let (up, gh) = staged_both(&paths);
+        std::fs::remove_file(paths.staging().join(backend_asset_name(TAG))).unwrap();
+        assert_eq!(up.check(true, Instant::now()), CheckOutcome::Staged(TAG.into()));
+        assert_eq!(patterns(&gh), vec![asset_name(TAG), backend_asset_name(TAG), asset_name(TAG), backend_asset_name(TAG)]);
+        assert!(paths.staging().join(backend_asset_name(TAG)).is_file());
+    }
+
+    #[test]
+    fn a_failed_restage_of_the_same_release_leaves_nothing_to_apply() {
+        let (_dir, paths) = install_both();
+        let (up, gh) = staged_both(&paths);
+        std::fs::remove_file(paths.staging().join(backend_asset_name(TAG))).unwrap();
+        gh.sizes.lock().unwrap().insert(backend_asset_name(TAG), None);
+        assert!(matches!(up.check(true, Instant::now()), CheckOutcome::Failed(_)));
+        assert!(up.apply_staged_with(|_| panic!("nothing to launch"), || panic!("nothing to stop")).is_err());
+        assert_eq!(std::fs::read(paths.exe()).unwrap(), b"running build");
+        assert_eq!(std::fs::read(paths.backend_exe()).unwrap(), b"running backend");
+    }
+
+    #[test]
+    fn applying_both_swaps_both_stops_the_daemon_after_and_marks_the_backend() {
+        let (_dir, paths) = install_both();
+        let (up, _gh) = staged_both(&paths);
+        let stopped_with = std::cell::RefCell::new(None);
+        let mut launched = None;
+        let applied = up.apply_staged_with(
+            |exe| {
+                launched = Some(exe.to_path_buf());
+                assert!(stopped_with.borrow().is_some(), "the daemon is stopped before the new build starts");
+                Ok(())
+            },
+            || {
+                let both_in_place = std::fs::metadata(paths.exe()).unwrap().len() == 1_200_000
+                    && std::fs::metadata(paths.backend_exe()).unwrap().len() == 1_100_000;
+                *stopped_with.borrow_mut() = Some(both_in_place);
+            },
+        );
+        assert_eq!(applied, Ok(TAG.into()));
+        assert_eq!(*stopped_with.borrow(), Some(true), "stopped once, with both new builds already in place");
+        assert_eq!(launched, Some(paths.exe()));
+        assert_eq!(std::fs::read(paths.old()).unwrap(), b"running build");
+        assert_eq!(std::fs::read(paths.backend_old()).unwrap(), b"running backend");
+        assert!(!paths.staging().join(asset_name(TAG)).exists() && !paths.staging().join(backend_asset_name(TAG)).exists());
+        let marker: Marker = serde_json::from_str(&std::fs::read_to_string(paths.marker()).unwrap()).unwrap();
+        assert_eq!(marker.backend_old, paths.backend_old().to_string_lossy());
+        assert_eq!(marker.old, paths.old().to_string_lossy());
+        assert_eq!(up.staged_tag(), None);
+    }
+
+    #[test]
+    fn a_backend_installed_for_the_first_time_has_nothing_to_roll_back_to() {
+        let (_dir, paths) = install();
+        let (up, _gh) = staged_both(&paths);
+        let stopped = std::cell::Cell::new(false);
+        assert_eq!(up.apply_staged_with(|_| Ok(()), || stopped.set(true)), Ok(TAG.into()));
+        assert!(stopped.get());
+        assert_eq!(std::fs::metadata(paths.backend_exe()).unwrap().len(), 1_100_000);
+        assert!(!paths.backend_old().exists());
+        let marker: Marker = serde_json::from_str(&std::fs::read_to_string(paths.marker()).unwrap()).unwrap();
+        assert_eq!(marker.backend_old, "");
+    }
+
+    #[test]
+    fn a_second_failed_boot_after_both_were_replaced_rolls_both_back() {
+        let (_dir, paths) = install_both();
+        let (up, _gh) = staged_both(&paths);
+        up.apply_staged_with(|_| Ok(()), || {}).unwrap();
+
+        assert_eq!(check_rollback(&paths), Rollback::FirstBoot);
+        assert_eq!(std::fs::metadata(paths.backend_exe()).unwrap().len(), 1_100_000, "the first boot keeps the new backend");
+        assert_eq!(check_rollback(&paths), Rollback::Reverted { backend: true });
+        assert_eq!(std::fs::read(paths.exe()).unwrap(), b"running build");
+        assert_eq!(std::fs::read(paths.backend_exe()).unwrap(), b"running backend");
+        assert_eq!(std::fs::metadata(paths.bad()).unwrap().len(), 1_200_000);
+        assert_eq!(std::fs::metadata(paths.backend_bad()).unwrap().len(), 1_100_000);
+        assert!(!paths.old().exists() && !paths.backend_old().exists() && !paths.marker().exists());
+
+        confirm_startup_ok(&paths);
+        assert!(!paths.bad().exists() && !paths.backend_bad().exists());
+        assert!(paths.exe().is_file() && paths.backend_exe().is_file());
+    }
+
+    #[test]
+    fn a_wpf_leftover_beside_a_desktop_only_update_is_not_rolled_back_into_place() {
+        let (_dir, paths) = install_both();
+        std::fs::write(paths.exe(), b"new build").unwrap();
+        std::fs::write(paths.old(), b"last good build").unwrap();
+        std::fs::write(paths.backend_old(), b"wpf's own previous exe").unwrap();
+        write_marker(&paths, 1);
+        assert_eq!(check_rollback(&paths), Rollback::Reverted { backend: false });
+        assert_eq!(std::fs::read(paths.backend_exe()).unwrap(), b"running backend");
+        assert_eq!(std::fs::read(paths.backend_old()).unwrap(), b"wpf's own previous exe");
+    }
+
+    #[test]
+    fn a_confirmed_start_after_both_were_replaced_clears_both_kept_builds() {
+        let (_dir, paths) = install_both();
+        let (up, _gh) = staged_both(&paths);
+        up.apply_staged_with(|_| Ok(()), || {}).unwrap();
+        std::fs::write(paths.backend_bad(), b"bad").unwrap();
+        confirm_startup_ok(&paths);
+        for gone in [paths.marker(), paths.old(), paths.backend_old(), paths.backend_bad()] {
+            assert!(!gone.exists(), "{}", gone.display());
+        }
+        assert_eq!(std::fs::metadata(paths.exe()).unwrap().len(), 1_200_000);
+        assert_eq!(std::fs::metadata(paths.backend_exe()).unwrap().len(), 1_100_000);
+        assert_eq!(check_rollback(&paths), Rollback::Nothing);
+    }
+
+    #[test]
+    fn a_backend_that_cannot_be_set_aside_stops_the_update_before_the_desktop_build_is_touched() {
+        let (_dir, paths) = install_both();
+        let (up, _gh) = staged_both(&paths);
+        std::fs::create_dir(paths.backend_old()).unwrap();
+        std::fs::write(paths.backend_old().join("in-the-way"), b"x").unwrap();
+        assert!(up.apply_staged_with(|_| panic!("nothing to launch"), || panic!("nothing to stop")).is_err());
+        assert_eq!(std::fs::read(paths.exe()).unwrap(), b"running build");
+        assert_eq!(std::fs::read(paths.backend_exe()).unwrap(), b"running backend");
+        assert!(!paths.old().exists() && !paths.marker().exists());
+        assert_eq!(up.staged_tag().as_deref(), Some(TAG), "still offered");
+    }
+
+    #[test]
+    fn a_desktop_build_that_cannot_be_set_aside_puts_the_backend_back() {
+        let (_dir, paths) = install_both();
+        let (up, _gh) = staged_both(&paths);
+        std::fs::create_dir(paths.old()).unwrap();
+        std::fs::write(paths.old().join("in-the-way"), b"x").unwrap();
+        assert!(up.apply_staged_with(|_| panic!("nothing to launch"), || panic!("nothing to stop")).is_err());
+        assert_eq!(std::fs::read(paths.exe()).unwrap(), b"running build");
+        assert_eq!(std::fs::read(paths.backend_exe()).unwrap(), b"running backend");
+        assert!(!paths.backend_old().exists() && !paths.marker().exists());
+        assert!(paths.staging().join(backend_asset_name(TAG)).is_file(), "the staged backend is kept for another try");
+        assert_eq!(up.staged_tag().as_deref(), Some(TAG));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_desktop_copy_that_fails_after_the_backend_was_swapped_puts_both_back() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let (_dir, paths) = install_both();
+        let (up, _gh) = staged_both(&paths);
+        let _locked = std::fs::OpenOptions::new().read(true).share_mode(0).open(paths.staging().join(asset_name(TAG))).unwrap();
+        assert!(up.apply_staged_with(|_| panic!("nothing to launch"), || panic!("nothing to stop")).is_err());
+        assert_eq!(std::fs::read(paths.exe()).unwrap(), b"running build");
+        assert_eq!(std::fs::read(paths.backend_exe()).unwrap(), b"running backend", "the backend has its old build back");
+        assert!(!paths.old().exists() && !paths.backend_old().exists() && !paths.marker().exists());
+        assert_eq!(up.staged_tag().as_deref(), Some(TAG));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_backend_copy_that_fails_leaves_the_running_backend_in_place() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let (_dir, paths) = install_both();
+        let (up, _gh) = staged_both(&paths);
+        let _locked =
+            std::fs::OpenOptions::new().read(true).share_mode(0).open(paths.staging().join(backend_asset_name(TAG))).unwrap();
+        assert!(up.apply_staged_with(|_| panic!("nothing to launch"), || panic!("nothing to stop")).is_err());
+        assert_eq!(std::fs::read(paths.exe()).unwrap(), b"running build");
+        assert_eq!(std::fs::read(paths.backend_exe()).unwrap(), b"running backend");
+        assert!(!paths.backend_old().exists() && !paths.old().exists());
     }
 
     #[test]
