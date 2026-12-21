@@ -1676,15 +1676,16 @@ impl AcpChat {
             moved = false;
             let here: HashSet<&str> = (start..before).map(|i| self.log_shape[i].0.as_str()).collect();
             let mut asked: HashSet<&str> = HashSet::new();
-            for i in start..before {
+            let call = (start..before).find_map(|i| {
                 let under = self.log_shape[i].1.as_str();
                 if under.is_empty() || here.contains(under) || !asked.insert(under) {
-                    continue;
+                    return None;
                 }
-                let Some(call) = (0..start).rev().find(|&j| self.log_shape[j].0 == under) else { continue };
+                (0..start).rev().find(|&j| self.log_shape[j].0 == under)
+            });
+            if let Some(call) = call {
                 start = call;
                 moved = true;
-                break;
             }
             while start > 0 && !self.log_shape[start].2 {
                 start -= 1;
@@ -2118,11 +2119,8 @@ impl AcpChat {
         for (k, call) in calls.iter().enumerate() {
             let mut at = call.0;
             let result = format!("{}:r", call.1);
-            for j in call.0 + 1..lines.len().min(call.0 + 65) {
-                if ids[j] == result {
-                    at = j;
-                    break;
-                }
+            if let Some(j) = (call.0 + 1..lines.len().min(call.0 + 65)).find(|&j| ids[j] == result) {
+                at = j;
             }
             after.insert(at, k);
         }
@@ -3085,7 +3083,7 @@ impl AcpChat {
         let before = before.unwrap_or(0);
         let mut start = before;
         let mut size: i64 = 0;
-        while start > 0 && before - start < PAGE_LINES && (start == before || size + self.log[start - 1].len() as i64 + 1 <= PAGE_BYTES) {
+        while start > 0 && before - start < PAGE_LINES && (start == before || size + (self.log[start - 1].len() as i64) < PAGE_BYTES) {
             start -= 1;
             size += self.log[start].len() as i64 + 1;
         }

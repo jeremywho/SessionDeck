@@ -413,6 +413,7 @@ fn home_dir() -> PathBuf {
 pub(crate) const UNIX_EPOCH_TICKS: i64 = 621_355_968_000_000_000;
 
 /// .NET ticks of a time, as `DateTime.Ticks` gives them.
+#[cfg(test)]
 pub(crate) fn ticks_of(at: DateTime<Utc>) -> i64 {
     let nanos = at.timestamp_subsec_nanos() as i64;
     UNIX_EPOCH_TICKS + at.timestamp() * 10_000_000 + nanos / 100
@@ -513,12 +514,6 @@ pub(crate) fn utf16_prefix(s: &str, most: usize) -> &str {
         }
     }
     s
-}
-
-/// The rest of `s` after its first `skip` UTF-16 code units.
-pub(crate) fn utf16_suffix(s: &str, skip: usize) -> &str {
-    let head = utf16_prefix(s, skip);
-    &s[head.len()..]
 }
 
 /// `OrdinalIgnoreCase` order, which compares upper-cased characters.

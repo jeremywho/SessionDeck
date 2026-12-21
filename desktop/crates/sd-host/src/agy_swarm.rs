@@ -149,7 +149,6 @@ pub fn fail_settles() -> TimeDelta {
     TimeDelta::seconds(60)
 }
 
-#[derive(Default)]
 struct Track {
     at: u64,
     count: i32,
@@ -164,9 +163,22 @@ struct Track {
     heard_at: Option<DateTime<Utc>>,
 }
 
-impl Track {
-    fn new() -> Self {
-        Self { top: -1, ..Self::default() }
+/// A member not yet read has no newest step: `top` is -1 until one is.
+impl Default for Track {
+    fn default() -> Self {
+        Self {
+            at: 0,
+            count: 0,
+            top: -1,
+            last: None,
+            last_read: None,
+            planned: false,
+            broken: false,
+            calls: Vec::new(),
+            results: Vec::new(),
+            activity: String::new(),
+            heard_at: None,
+        }
     }
 }
 
@@ -231,7 +243,7 @@ impl AgySwarmReader {
     fn member(&mut self, entry: &AgyRosterEntry, first: bool, now: DateTime<Utc>) -> AgyMember {
         let key = format!("{}\n{}", entry.name, entry.conversation);
         let made = !self.tracks.contains_key(&key);
-        let track = self.tracks.entry(key).or_insert_with(Track::new);
+        let track = self.tracks.entry(key).or_default();
         let steps = self.disk.since(&entry.conversation, &mut track.at);
         let any = !steps.is_empty();
         for step in steps {
@@ -258,7 +270,7 @@ impl AgySwarmReader {
     }
 
     pub fn inspect(entry: &AgyRosterEntry, steps: &[AgyStep], now: DateTime<Utc>, fallback_mtime: Option<DateTime<Utc>>) -> AgyMemberSnapshot {
-        let mut track = Track::new();
+        let mut track = Track::default();
         for step in steps {
             walk(&mut track, step.clone(), fallback_mtime.unwrap_or(now));
         }
