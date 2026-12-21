@@ -2066,6 +2066,44 @@ mod tests {
     }
 
     #[test]
+    fn patch_settings_sets_and_saves_the_desktop_layout_fields_and_clears_the_chat_column_width() {
+        let rig = Rig::new();
+        let svc = rig.service(Some("{\"ReadAt\":{},\"Theme\":\"Dark\"}"));
+        let settings_changed = counter(&svc, "settings");
+        let before = svc.settings_snapshot();
+        assert_eq!((0.0, 1.0, None), (before.sidebar_width, before.chat_zoom, before.chat_column_width));
+
+        let (updated, gateway_changed) =
+            svc.patch_settings(&json("{\"sidebarWidth\":296,\"chatZoom\":1.2,\"chatColumnWidth\":1040}")).unwrap();
+        assert!(!gateway_changed);
+        assert_eq!((296.0, 1.2, Some(1040.0)), (updated.sidebar_width, updated.chat_zoom, updated.chat_column_width));
+        assert_eq!("Dark", updated.theme);
+        let saved = peek(&rig);
+        assert_eq!((296.0, 1.2, Some(1040.0)), (saved.sidebar_width, saved.chat_zoom, saved.chat_column_width));
+
+        let (updated, _) = svc.patch_settings(&json("{\"ChatColumnWidth\":null}")).unwrap();
+        assert_eq!(None, updated.chat_column_width);
+        assert_eq!((296.0, 1.2), (updated.sidebar_width, updated.chat_zoom));
+        let on_disk: Value = serde_json::from_str(&std::fs::read_to_string(rig.settings_path()).unwrap()).unwrap();
+        assert_eq!(Some(&Value::Null), on_disk.get("ChatColumnWidth"));
+        assert_eq!(None, peek(&rig).chat_column_width);
+        assert_eq!(2, settings_changed.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn the_sidebar_width_and_chat_zoom_cannot_be_patched_to_null_or_a_non_number() {
+        let rig = Rig::new();
+        let svc = rig.service(EMPTY_LEDGER);
+        svc.patch_settings(&json("{\"sidebarWidth\":300,\"chatZoom\":1.1}")).unwrap();
+        assert!(svc.patch_settings(&json("{\"sidebarWidth\":null}")).is_err());
+        assert!(svc.patch_settings(&json("{\"chatZoom\":null}")).is_err());
+        assert!(svc.patch_settings(&json("{\"chatZoom\":\"NaN\"}")).is_err());
+        assert!(svc.patch_settings(&json("{\"chatColumnWidth\":\"Infinity\"}")).is_err());
+        let now = svc.settings_snapshot();
+        assert_eq!((300.0, 1.1, None), (now.sidebar_width, now.chat_zoom, now.chat_column_width));
+    }
+
+    #[test]
     fn a_malformed_patch_changes_nothing() {
         let rig = Rig::new();
         let svc = rig.service(Some("{\"ReadAt\":{},\"Theme\":\"Dark\"}"));
