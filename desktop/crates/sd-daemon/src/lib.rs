@@ -68,4 +68,5 @@ pub mod relay_tunnel;
 pub mod wwwroot;
 
 // Wave 3B-5 (p3b-integration)
+pub mod daemon_backend;
 pub mod gateway_process;

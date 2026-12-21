@@ -9,7 +9,7 @@ sd-host = { path = "../sd-host" }
 serde = { workspace = true }
 serde_json = { workspace = true }
 chrono = { workspace = true }
-tokio = { workspace = true }
+tokio = { workspace = true, features = ["signal"] }
 tokio-tungstenite = { workspace = true }
 reqwest = { workspace = true, features = ["rustls"] }
 futures-util = { workspace = true }

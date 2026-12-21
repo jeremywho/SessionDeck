@@ -183,7 +183,7 @@ pub trait DesktopBackend: Send + Sync {
     fn host_alive(&self, host: &HostRecord) -> bool;
     fn forget_exited_host(&self, host: &HostRecord, live_session_id: &str);
     fn adopt_external(&self, request: &AdoptRequest, settings: &Settings) -> Result<HostLaunchResult, String>;
-    fn spawn_mcp_auth(&self, host: &HostRecord, server: &str) -> HostLaunchResult;
+    fn spawn_mcp_auth(&self, host: &HostRecord, server: &str) -> Result<HostLaunchResult, String>;
     /// Blocking: reads another terminal's tabs. Called off the async threads.
     fn focus_external(&self, session: &SessionInfo) -> bool;
     fn open_link(&self, uri: &str) -> OpenLinkResult;
@@ -458,9 +458,13 @@ impl DesktopDaemonContext {
         let Some(detail) = detail.filter(|d| d.host.provider.eq_ignore_ascii_case("Agy")) else {
             return DesktopResponse::not_found();
         };
-        let launched = self.backend.spawn_mcp_auth(&detail.host, &text(&doc, "server").unwrap_or_default());
-        self.rebuild_soon();
-        DesktopResponse::of(201, &launched)
+        match self.backend.spawn_mcp_auth(&detail.host, &text(&doc, "server").unwrap_or_default()) {
+            Err(message) => DesktopResponse::error(400, message),
+            Ok(launched) => {
+                self.rebuild_soon();
+                DesktopResponse::of(201, &launched)
+            }
+        }
     }
 
     async fn focus_external(&self, body: &[u8]) -> DesktopResponse {
@@ -926,9 +930,9 @@ pub(crate) mod fake_backend {
             self.s().adopted.push(request.clone());
             Ok(HostLaunchResult { host_id: "adopted".into(), ..Default::default() })
         }
-        fn spawn_mcp_auth(&self, host: &HostRecord, server: &str) -> HostLaunchResult {
+        fn spawn_mcp_auth(&self, host: &HostRecord, server: &str) -> Result<HostLaunchResult, String> {
             self.s().mcp_auth.push((host.id.clone(), server.into()));
-            HostLaunchResult { host_id: "auth".into(), provider: "Shell".into(), ..Default::default() }
+            Ok(HostLaunchResult { host_id: "auth".into(), provider: "Shell".into(), ..Default::default() })
         }
         fn focus_external(&self, session: &SessionInfo) -> bool {
             self.s().focused.push(session.session_id.clone());
