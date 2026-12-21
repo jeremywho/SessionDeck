@@ -23,6 +23,7 @@ const FIND_MIN_BACKOFF: Duration = Duration::from_millis(500);
 const FIND_MAX_BACKOFF: Duration = Duration::from_secs(10);
 /// How long the event stream may stay down before the daemon is looked for, and started, again.
 const LOOK_AGAIN_AFTER: Duration = Duration::from_secs(8);
+const STALE_CHECK_EVERY: Duration = Duration::from_secs(15);
 
 static RUNTIME: OnceLock<Runtime> = OnceLock::new();
 
@@ -295,7 +296,17 @@ async fn supervise<F, Fut>(
                 }
             }
         } else {
-            rx.recv().await
+            match tokio::time::timeout(STALE_CHECK_EVERY, rx.recv()).await {
+                Ok(next) => next,
+                Err(_) => {
+                    if sd_client::discover::is_live_daemon_stale(&data_dir, None)
+                        && let Ok(endpoint) = (sup.find)().await
+                    {
+                        sup.adopt(endpoint);
+                    }
+                    continue;
+                }
+            }
         };
         let Ok(event) = next else { return };
         let alive = match event {

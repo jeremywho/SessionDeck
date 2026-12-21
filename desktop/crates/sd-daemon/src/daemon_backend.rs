@@ -160,9 +160,18 @@ impl PhonePageSource for PageSource {
     fn auth_token(&self) -> Option<String> {
         self.page.auth_token.clone()
     }
+    fn is_interactive(&self) -> bool {
+        self.page.is_interactive()
+    }
     fn read<'a>(&'a self, request_path: &'a str) -> BoxFuture<'a, PageAnswer> {
         Box::pin(async move {
             let answer = self.page.read(request_path, &self.http).await;
+            PageAnswer { status: answer.status, content_type: answer.content_type, body: answer.body }
+        })
+    }
+    fn post<'a>(&'a self, request_path: &'a str, headers: &'a [(String, String)], body: &'a [u8]) -> BoxFuture<'a, PageAnswer> {
+        Box::pin(async move {
+            let answer = self.page.post(request_path, headers, body, &self.http).await;
             PageAnswer { status: answer.status, content_type: answer.content_type, body: answer.body }
         })
     }

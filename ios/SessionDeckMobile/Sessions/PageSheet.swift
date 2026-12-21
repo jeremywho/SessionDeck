@@ -25,7 +25,8 @@ struct PageSheet: View {
                     DirectPageWebView(url: directURL, authURL: current.authURL, token: current.token, reloads: reloads, backTrigger: backTrigger, canGoBack: $canGoBack)
                         .ignoresSafeArea(.container, edges: .bottom)
                 } else if let pairing = gateway.pairing {
-                    PageWebView(pairing: pairing, pageId: current.slug, reloads: reloads)
+                    PageWebView(pairing: pairing, pageId: current.slug, interactive: current.isInteractive, reloads: reloads)
+                        .id("\(current.id)-\(current.isInteractive)")
                         .ignoresSafeArea(.container, edges: .bottom)
                 } else {
                     Text("Not connected to the deck.").foregroundStyle(.secondary)
@@ -52,19 +53,23 @@ struct PageSheet: View {
 }
 
 /// Answers everything a loopback page asks for by asking the gateway: `sdpage://page/x` is
-/// `GET /page/x` (or `GET /pages/<id>/x`) there, with this phone's credential. Only reads are passed on.
+/// `GET /page/x` (or `GET /pages/<id>/x`) there, with this phone's credential. When `interactive`
+/// is true, same-origin POST requests are forwarded to the gateway's whitelisted `postPaths`.
 @MainActor
 final class PageLoader: NSObject, WKURLSchemeHandler {
     static let scheme = "sdpage"
     static let home = URL(string: "sdpage://page/")!
+    static let postMessageName = "sdPost"
 
     var pairing: Pairing
     let pageId: String?
+    let interactive: Bool
     private var running: [ObjectIdentifier: Task<Void, Never>] = [:]
 
-    init(pairing: Pairing, pageId: String? = nil) {
+    init(pairing: Pairing, pageId: String? = nil, interactive: Bool = false) {
         self.pairing = pairing
         self.pageId = pageId
+        self.interactive = interactive
     }
 
     /// The gateway's address for something the page asks for.
@@ -77,21 +82,61 @@ final class PageLoader: NSObject, WKURLSchemeHandler {
         return request
     }
 
+    nonisolated static func postRequest(for url: URL, via pairing: Pairing, pageId: String? = nil, headers: [String: String] = [:], body: Data = Data()) -> URLRequest {
+        var request = Self.request(for: url, via: pairing, pageId: pageId)
+        request.httpMethod = "POST"
+        for (rawKey, value) in headers {
+            let lower = rawKey.lowercased()
+            let allowed = lower == "content-type"
+                || (lower.hasPrefix("x-")
+                    && !lower.hasPrefix("x-forwarded-")
+                    && !lower.hasPrefix("x-admin-")
+                    && !lower.hasPrefix("x-relay-")
+                    && lower != "x-real-ip")
+            if allowed {
+                request.setValue(value, forHTTPHeaderField: rawKey)
+            }
+        }
+        request.httpBody = body
+        return request
+    }
+
     /// What is shown in place of the page when it cannot be had, in words, readable in light and dark.
     nonisolated static func message(_ text: String) -> Data {
         let safe = text.replacingOccurrences(of: "&", with: "&amp;").replacingOccurrences(of: "<", with: "&lt;")
         return Data("<!doctype html><meta name=viewport content='width=device-width, initial-scale=1'><meta name=color-scheme content='light dark'><body style='font: -apple-system-body; padding: 28px 22px; opacity: .75'>\(safe)</body>".utf8)
     }
 
+    func performPost(url: URL, headers: [String: String], body: Data) async -> [String: Any] {
+        guard interactive, url.scheme?.lowercased() == Self.scheme else {
+            return ["status": 405, "contentType": "text/plain; charset=utf-8", "body": "This page is read-only here."]
+        }
+        let req = Self.postRequest(for: url, via: pairing, pageId: pageId, headers: headers, body: body)
+        do {
+            let (data, response) = try await URLSession.shared.data(for: req)
+            let http = response as? HTTPURLResponse
+            let status = http?.statusCode ?? 502
+            let type = http?.value(forHTTPHeaderField: "Content-Type") ?? "text/plain; charset=utf-8"
+            return ["status": status, "contentType": type, "body": String(decoding: data, as: UTF8.self)]
+        } catch {
+            return ["status": 502, "contentType": "text/plain; charset=utf-8", "body": "The deck could not be reached: \(error.localizedDescription)"]
+        }
+    }
+
     func webView(_ webView: WKWebView, start task: WKURLSchemeTask) {
         guard let url = task.request.url else { task.didFailWithError(URLError(.badURL)); return }
-        guard (task.request.httpMethod ?? "GET").uppercased() == "GET" else {
+        let method = (task.request.httpMethod ?? "GET").uppercased()
+        let request: URLRequest
+        if method == "GET" {
+            request = Self.request(for: url, via: pairing, pageId: pageId)
+        } else if method == "POST" && interactive {
+            request = Self.postRequest(for: url, via: pairing, pageId: pageId, headers: task.request.allHTTPHeaderFields ?? [:], body: task.request.httpBody ?? Data())
+        } else {
             answer(task, url, 405, "text/plain; charset=utf-8", Data("This page is read-only here.".utf8))
             return
         }
-        let request = Self.request(for: url, via: pairing, pageId: pageId)
         let id = ObjectIdentifier(task)
-        let document = url.path.isEmpty || url.path == "/"
+        let document = method == "GET" && (url.path.isEmpty || url.path == "/")
         running[id] = Task { [weak self] in
             let status: Int, type: String, body: Data
             do {
@@ -125,10 +170,61 @@ final class PageLoader: NSObject, WKURLSchemeHandler {
     }
 }
 
+@MainActor
+private final class WeakPagePostHandler: NSObject, WKScriptMessageHandlerWithReply {
+    weak var loader: PageLoader?
+
+    init(loader: PageLoader) {
+        self.loader = loader
+    }
+
+    func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) async -> (Any?, String?) {
+        guard let loader,
+              let dict = message.body as? [String: Any],
+              let urlString = dict["url"] as? String,
+              let url = URL(string: urlString) else {
+            return (["status": 400, "contentType": "text/plain; charset=utf-8", "body": "Invalid request."], nil)
+        }
+        let headers = dict["headers"] as? [String: String] ?? [:]
+        let bodyText = dict["body"] as? String ?? ""
+        let result = await loader.performPost(url: url, headers: headers, body: Data(bodyText.utf8))
+        return (result, nil)
+    }
+}
+
 struct PageWebView: UIViewRepresentable {
     let pairing: Pairing
     let pageId: String?
+    let interactive: Bool
     let reloads: Int
+
+    private static let interactiveFetchBridge = """
+    window.__sdInteractive = true;
+    (function () {
+      const origFetch = window.fetch.bind(window);
+      window.fetch = function (input, init) {
+        const req = input instanceof Request ? input : null;
+        const method = String((init && init.method) || (req && req.method) || 'GET').toUpperCase();
+        const rawUrl = typeof input === 'string' ? input : (req ? req.url : String(input));
+        const resolved = new URL(rawUrl, window.location.href);
+        if (method === 'POST' && resolved.protocol === 'sdpage:' && window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.sdPost) {
+          const headers = {};
+          const src = (init && init.headers) || (req && req.headers);
+          if (src instanceof Headers) { src.forEach(function (v, k) { headers[k] = v; }); }
+          else if (Array.isArray(src)) { src.forEach(function (p) { headers[p[0]] = String(p[1]); }); }
+          else if (src && typeof src === 'object') { Object.keys(src).forEach(function (k) { headers[k] = String(src[k]); }); }
+          const body = init && init.body != null ? String(init.body) : '';
+          return window.webkit.messageHandlers.sdPost.postMessage({ url: resolved.href, headers: headers, body: body }).then(function (res) {
+            return new Response(res.body || '', {
+              status: res.status || 502,
+              headers: { 'Content-Type': res.contentType || 'text/plain; charset=utf-8' }
+            });
+          });
+        }
+        return origFetch(input, init);
+      };
+    })();
+    """
 
     final class Coordinator {
         var loader: PageLoader?
@@ -138,14 +234,18 @@ struct PageWebView: UIViewRepresentable {
     func makeCoordinator() -> Coordinator { Coordinator() }
 
     func makeUIView(context: Context) -> WKWebView {
-        let loader = PageLoader(pairing: pairing, pageId: pageId)
+        let loader = PageLoader(pairing: pairing, pageId: pageId, interactive: interactive)
         context.coordinator.loader = loader
         context.coordinator.reloads = reloads
         let config = WKWebViewConfiguration()
         config.setURLSchemeHandler(loader, forURLScheme: PageLoader.scheme)
-        // The page's buttons change things on the deck's machine, and nothing here can: they are shown as out of reach.
-        let still = "var s = document.createElement('style'); s.textContent = 'button, input[type=button], input[type=submit] { pointer-events: none !important; opacity: .4 !important; }'; document.documentElement.appendChild(s);"
-        config.userContentController.addUserScript(WKUserScript(source: still, injectionTime: .atDocumentEnd, forMainFrameOnly: true))
+        if interactive {
+            config.userContentController.addScriptMessageHandler(WeakPagePostHandler(loader: loader), contentWorld: .page, name: PageLoader.postMessageName)
+            config.userContentController.addUserScript(WKUserScript(source: Self.interactiveFetchBridge, injectionTime: .atDocumentStart, forMainFrameOnly: true))
+        } else {
+            let still = "var s = document.createElement('style'); s.textContent = 'button, input[type=button], input[type=submit] { pointer-events: none !important; opacity: .4 !important; }'; document.documentElement.appendChild(s);"
+            config.userContentController.addUserScript(WKUserScript(source: still, injectionTime: .atDocumentEnd, forMainFrameOnly: true))
+        }
         let view = WKWebView(frame: .zero, configuration: config)
         view.accessibilityIdentifier = "deck-page"
         view.load(URLRequest(url: PageLoader.home))

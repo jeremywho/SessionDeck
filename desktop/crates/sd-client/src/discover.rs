@@ -13,8 +13,11 @@ pub const GATEWAY_FILE: &str = "gateway.json";
 pub const BACKEND_EXE: &str = "SessionDeck.exe";
 pub const HEALTH_TIMEOUT: Duration = Duration::from_millis(1500);
 pub const DAEMON_START_TIMEOUT: Duration = Duration::from_secs(10);
+pub const REPLACE_QUIT_WAIT: Duration = Duration::from_secs(5);
 const START_POLL: Duration = Duration::from_millis(200);
 const QUIT_POLL: Duration = Duration::from_millis(100);
+const DOTNET_UNIX_EPOCH_TICKS: i64 = 621_355_968_000_000_000;
+const TICKS_PER_SECOND: i64 = 10_000_000;
 /// Windows retries a refused connect for about two seconds; on loopback a listener accepts at once, so a connect
 /// still pending after this means nothing is listening.
 const LOOPBACK_CONNECT: Duration = Duration::from_millis(300);
@@ -157,6 +160,74 @@ fn same_path(a: &Path, b: &Path) -> bool {
     a.as_os_str().to_string_lossy().eq_ignore_ascii_case(&b.as_os_str().to_string_lossy())
 }
 
+fn dotnet_ticks(time: std::time::SystemTime) -> i64 {
+    match time.duration_since(std::time::UNIX_EPOCH) {
+        Ok(d) => DOTNET_UNIX_EPOCH_TICKS + d.as_secs() as i64 * TICKS_PER_SECOND + (d.subsec_nanos() / 100) as i64,
+        Err(_) => DOTNET_UNIX_EPOCH_TICKS,
+    }
+}
+
+pub fn staged_exe_path(src_exe: &Path, data_dir: &Path) -> Result<PathBuf> {
+    let modified = std::fs::metadata(src_exe)?.modified()?;
+    let stamp = dotnet_ticks(modified).to_string();
+    let file = src_exe
+        .file_name()
+        .ok_or_else(|| ClientError::DaemonUnavailable(format!("{} has no file name", src_exe.display())))?;
+    Ok(data_dir.join("host-bin").join(&stamp).join(file))
+}
+
+/// Copies `src_exe` into `<data_dir>\host-bin\<write ticks>\<name>` so the running daemon never pins
+/// the installed `SessionDeck.exe` open across updates, matching `HostManager.HostExe`.
+pub fn stage_daemon_exe(src_exe: &Path, data_dir: &Path) -> Result<PathBuf> {
+    let exe = staged_exe_path(src_exe, data_dir)?;
+    if exe.is_file() {
+        return Ok(exe);
+    }
+    let dst = exe.parent().ok_or_else(|| ClientError::DaemonUnavailable("invalid staged path".into()))?;
+    let root = dst.parent().ok_or_else(|| ClientError::DaemonUnavailable("invalid host-bin root".into()))?;
+    let stamp = dst.file_name().and_then(|s| s.to_str()).unwrap_or("0");
+    let file = exe.file_name().ok_or_else(|| ClientError::DaemonUnavailable("invalid staged file".into()))?;
+    std::fs::create_dir_all(root)?;
+    let tmp = root.join(format!("{stamp}.{}.tmp", std::process::id()));
+    if tmp.exists() {
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+    std::fs::create_dir_all(&tmp)?;
+    std::fs::copy(src_exe, tmp.join(file))?;
+    match std::fs::rename(&tmp, dst) {
+        Ok(()) => Ok(exe),
+        Err(_) if exe.is_file() => {
+            let _ = std::fs::remove_dir_all(&tmp);
+            Ok(exe)
+        }
+        Err(e) => {
+            let _ = std::fs::remove_dir_all(&tmp);
+            Err(e.into())
+        }
+    }
+}
+
+/// True when `gateway.json` names a daemon running from a different path than the staged copy of
+/// the current backend exe.
+pub fn is_live_daemon_stale(data_dir: &Path, backend_exe_hint: Option<&Path>) -> bool {
+    let Some(src) = locate_backend_exe(backend_exe_hint) else {
+        return false;
+    };
+    let Ok(expected) = staged_exe_path(&src, data_dir) else {
+        return false;
+    };
+    let Ok(Some(record)) = read_gateway_record(data_dir) else {
+        return false;
+    };
+    should_replace_daemon(&record, &expected)
+}
+
+/// True when the recorded daemon is running from a different binary path than `target_exe`.
+pub fn should_replace_daemon(record: &GatewayRecord, target_exe: &Path) -> bool {
+    let full = |p: &Path| std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf()).to_string_lossy().to_lowercase();
+    full(Path::new(&record.exe)) != full(target_exe)
+}
+
 /// Variables a running Claude or Codex session stamps on its children (`HostManager.InheritedSessionMarkers`).
 /// The daemon's hosts would inherit them and their CLIs would believe they were nested.
 pub fn is_session_marker(name: &OsStr) -> bool {
@@ -196,10 +267,14 @@ pub fn spawn_daemon(exe: &Path, data_dir: &Path) -> Result<u32> {
     Ok(child.id())
 }
 
-/// The live daemon for `data_dir`, starting one when `gateway.json` is missing or names a daemon that does not
-/// answer, and waiting up to [`DAEMON_START_TIMEOUT`] for it to answer `/health`.
+/// The live daemon for `data_dir`, starting a `host-bin`-staged copy when `gateway.json` is missing
+/// or names a daemon that does not answer, and replacing one running from an older binary.
 pub async fn ensure_daemon(data_dir: &Path, backend_exe_hint: Option<&Path>) -> Result<DaemonEndpoint> {
-    ensure_daemon_with(data_dir, &backend_exe_candidates(backend_exe_hint), DAEMON_START_TIMEOUT, spawn_daemon).await
+    let candidates: Vec<PathBuf> = match locate_backend_exe(backend_exe_hint) {
+        Some(exe) => vec![stage_daemon_exe(&exe, data_dir).unwrap_or(exe)],
+        None => backend_exe_candidates(backend_exe_hint),
+    };
+    ensure_daemon_with(data_dir, &candidates, DAEMON_START_TIMEOUT, spawn_daemon).await
 }
 
 /// [`ensure_daemon`] with the candidate list, the wait and the way to start the daemon given.
@@ -207,20 +282,40 @@ pub async fn ensure_daemon_with<F>(data_dir: &Path, candidates: &[PathBuf], time
 where
     F: FnOnce(&Path, &Path) -> Result<u32>,
 {
-    if let Some(endpoint) = live_endpoint(data_dir).await {
-        return Ok(endpoint);
+    let target = candidates.iter().find(|p| p.is_file());
+    let mut replaced_pid = None;
+    if let Some(record) = read_gateway_record(data_dir).ok().flatten()
+        && let Some(endpoint) = DaemonEndpoint::from_record(&record)
+        && probe_health(&endpoint).await
+    {
+        match target {
+            Some(exe) if should_replace_daemon(&record, exe) => {
+                replaced_pid = Some(endpoint.pid);
+                let _ = stop_daemon(data_dir, REPLACE_QUIT_WAIT).await;
+            }
+            _ => return Ok(endpoint),
+        }
     }
-    let Some(exe) = candidates.iter().find(|p| p.is_file()) else {
+    let Some(exe) = target else {
         let looked: Vec<String> = candidates.iter().map(|p| p.display().to_string()).collect();
         return Err(ClientError::DaemonUnavailable(format!("no {BACKEND_EXE} found (looked at: {})", looked.join(", "))));
     };
     spawn(exe, data_dir)?;
     let deadline = Instant::now() + timeout;
     loop {
-        if let Some(endpoint) = live_endpoint(data_dir).await {
+        if let Some(record) = read_gateway_record(data_dir).ok().flatten()
+            && let Some(endpoint) = DaemonEndpoint::from_record(&record)
+            && replaced_pid.is_none_or(|old| endpoint.pid != old || !should_replace_daemon(&record, exe))
+            && probe_health(&endpoint).await
+        {
             return Ok(endpoint);
         }
         if Instant::now() >= deadline {
+            if replaced_pid.is_none()
+                && let Some(endpoint) = live_endpoint(data_dir).await
+            {
+                return Ok(endpoint);
+            }
             return Err(ClientError::DaemonUnavailable(format!(
                 "{} --daemon did not answer /health within {} ms",
                 exe.display(),

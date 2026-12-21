@@ -77,6 +77,7 @@ struct PhonePageInfo: Codable, Equatable, Identifiable {
     let url: String?
     let authPath: String?
     let token: String?
+    let interactive: Bool?
 
     enum CodingKeys: String, CodingKey {
         case slug = "id"
@@ -85,18 +86,22 @@ struct PhonePageInfo: Codable, Equatable, Identifiable {
         case url
         case authPath
         case token
+        case interactive
     }
 
-    init(slug: String? = nil, name: String, icon: String? = nil, url: String? = nil, authPath: String? = nil, token: String? = nil) {
+    init(slug: String? = nil, name: String, icon: String? = nil, url: String? = nil, authPath: String? = nil, token: String? = nil, interactive: Bool? = nil) {
         self.slug = slug
         self.name = name
         self.icon = icon
         self.url = url
         self.authPath = authPath
         self.token = token
+        self.interactive = interactive
     }
 
     var id: String { slug ?? name }
+
+    var isInteractive: Bool { directURL == nil && interactive == true }
 
     var effectiveIcon: String {
         if let icon, !icon.isEmpty { return icon }

@@ -1,6 +1,7 @@
 pub mod app;
 pub mod clipboard;
 pub mod daemon_bridge;
+pub mod installer;
 pub mod pane_host;
 pub mod panic_log;
 pub mod platform;

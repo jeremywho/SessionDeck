@@ -43,7 +43,7 @@ pub fn run_on_login_hint(applies: bool) -> &'static str {
 }
 
 pub fn version_label() -> String {
-    format!("v{}", env!("CARGO_PKG_VERSION"))
+    format!("v{}", crate::updater::current_version())
 }
 
 pub fn font_value(typed: &str) -> String {
@@ -1024,6 +1024,11 @@ mod tests {
         assert_eq!(relay_status(true, true, Some(&s("connecting", None, None))), (RelayTone::Pending, "Connecting…".into()));
         assert_eq!(relay_status(true, true, Some(&s("retrying", Some("ssh exited 255"), None))), (RelayTone::Down, "Down: ssh exited 255".into()));
         assert_eq!(relay_status(true, true, Some(&s("retrying", None, None))), (RelayTone::Down, "Down.".into()));
+    }
+
+    #[test]
+    fn version_label_matches_updater_current_version() {
+        assert_eq!(version_label(), format!("v{}", crate::updater::current_version()));
     }
 
     #[test]

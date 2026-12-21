@@ -1,8 +1,7 @@
 //! How busy the deck's machine is, for the phone's list header (`Gateway/MachineLoad.cs`).
 //! Percentages are 0 to 100; below zero means unknown. CPU comes from the kernel's idle and busy
-//! clocks between two samples and memory from the global status. The C# deck reads the GPU from
-//! the "GPU Engine" performance counters; this crate has no PDH bindings, so the GPU reads -1
-//! (unknown) unless the owner injects a reader.
+//! clocks between two samples, memory from the global status, and GPU from Windows PDH
+//! `\GPU Engine(*engtype_3D)\Utilization Percentage` counters.
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -105,6 +104,151 @@ fn sample_memory() -> (f64, f64, i32) {
     (0.0, 0.0, -1)
 }
 
+pub fn gpu_percent_from_samples(samples: &[f64]) -> i32 {
+    let mut sum = 0.0;
+    let mut any = false;
+    for &v in samples {
+        if v.is_finite() && v >= 0.0 {
+            sum += v;
+            any = true;
+        }
+    }
+    if !any {
+        return -1;
+    }
+    round_to(sum, 0).clamp(0.0, 100.0) as i32
+}
+
+#[cfg(windows)]
+pub struct PdhGpuSampler {
+    query: windows::Win32::System::Performance::PDH_HQUERY,
+    counter: windows::Win32::System::Performance::PDH_HCOUNTER,
+    opened: bool,
+    primed: bool,
+    unavailable: bool,
+}
+
+#[cfg(windows)]
+unsafe impl Send for PdhGpuSampler {}
+
+#[cfg(windows)]
+impl Default for PdhGpuSampler {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(windows)]
+impl PdhGpuSampler {
+    pub fn new() -> Self {
+        Self {
+            query: windows::Win32::System::Performance::PDH_HQUERY::default(),
+            counter: windows::Win32::System::Performance::PDH_HCOUNTER::default(),
+            opened: false,
+            primed: false,
+            unavailable: false,
+        }
+    }
+
+    pub fn sample(&mut self) -> i32 {
+        use windows::Win32::System::Performance::{
+            PDH_CSTATUS_NEW_DATA, PDH_CSTATUS_NO_INSTANCE, PDH_CSTATUS_VALID_DATA, PDH_FMT_COUNTERVALUE_ITEM_W,
+            PDH_FMT_DOUBLE, PDH_MORE_DATA, PdhAddEnglishCounterW, PdhCollectQueryData,
+            PdhGetFormattedCounterArrayW, PdhOpenQueryW,
+        };
+        use windows::core::w;
+
+        if self.unavailable {
+            return -1;
+        }
+        if !self.opened {
+            let status = unsafe { PdhOpenQueryW(None, 0, &mut self.query) };
+            if status != 0 {
+                self.unavailable = true;
+                return -1;
+            }
+            let status = unsafe {
+                PdhAddEnglishCounterW(
+                    self.query,
+                    w!(r"\GPU Engine(*engtype_3D)\Utilization Percentage"),
+                    0,
+                    &mut self.counter,
+                )
+            };
+            if status != 0 {
+                unsafe {
+                    let _ = windows::Win32::System::Performance::PdhCloseQuery(self.query);
+                }
+                self.query = Default::default();
+                self.unavailable = true;
+                return -1;
+            }
+            self.opened = true;
+        }
+
+        if unsafe { PdhCollectQueryData(self.query) } != 0 {
+            return -1;
+        }
+        if !self.primed {
+            self.primed = true;
+            return -1;
+        }
+
+        let mut buf_size = 0u32;
+        let mut item_count = 0u32;
+        let status = unsafe {
+            PdhGetFormattedCounterArrayW(self.counter, PDH_FMT_DOUBLE, &mut buf_size, &mut item_count, None)
+        };
+        if status == PDH_CSTATUS_NO_INSTANCE {
+            return 0;
+        }
+        if status != PDH_MORE_DATA || buf_size == 0 || item_count == 0 {
+            return -1;
+        }
+
+        let mut aligned = vec![0u64; (buf_size as usize).div_ceil(std::mem::size_of::<u64>())];
+        let ptr = aligned.as_mut_ptr() as *mut PDH_FMT_COUNTERVALUE_ITEM_W;
+        let status = unsafe {
+            PdhGetFormattedCounterArrayW(self.counter, PDH_FMT_DOUBLE, &mut buf_size, &mut item_count, Some(ptr))
+        };
+        if status != 0 {
+            return -1;
+        }
+
+        let items = unsafe { std::slice::from_raw_parts(ptr, item_count as usize) };
+        let mut values = Vec::with_capacity(items.len());
+        for item in items {
+            if item.FmtValue.CStatus == PDH_CSTATUS_VALID_DATA || item.FmtValue.CStatus == PDH_CSTATUS_NEW_DATA {
+                values.push(unsafe { item.FmtValue.Anonymous.doubleValue });
+            }
+        }
+        if values.is_empty() { 0 } else { gpu_percent_from_samples(&values) }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for PdhGpuSampler {
+    fn drop(&mut self) {
+        if self.opened {
+            unsafe {
+                let _ = windows::Win32::System::Performance::PdhCloseQuery(self.query);
+            }
+        }
+    }
+}
+
+pub fn default_gpu_reader() -> GpuReader {
+    #[cfg(windows)]
+    {
+        let mut sampler = PdhGpuSampler::new();
+        Box::new(move || sampler.sample())
+    }
+    #[cfg(not(windows))]
+    {
+        Box::new(|| -1)
+    }
+}
+
 pub type GpuReader = Box<dyn FnMut() -> i32 + Send>;
 
 /// Samples on a thread of its own and keeps the latest. CPU and memory are published at once; the
@@ -117,7 +261,7 @@ impl MachineLoadMonitor {
     pub fn new(every: Option<Duration>, gpu: Option<GpuReader>) -> Self {
         let latest: Arc<Mutex<Option<MachineLoad>>> = Arc::default();
         let every = every.unwrap_or(DEFAULT_EVERY);
-        let mut gpu = gpu.unwrap_or_else(|| Box::new(|| -1));
+        let mut gpu = gpu.unwrap_or_else(default_gpu_reader);
         let weak = Arc::downgrade(&latest);
         let spawned = std::thread::Builder::new().name("machine-load".into()).spawn(move || {
             let mut sampler = MachineLoadSampler::new();
@@ -241,6 +385,27 @@ mod tests {
     fn the_signature_is_whole_percentages() {
         let l = MachineLoad { cpu_percent: 12, memory_percent: 40, memory_used_gb: 51.2, memory_total_gb: 128.0, gpu_percent: 3, sampled_at_utc: String::new() };
         assert_eq!("12/40/3", signature_of(&l));
+    }
+
+    #[test]
+    fn gpu_percent_sums_clamps_and_ignores_invalid_readings() {
+        assert_eq!(-1, gpu_percent_from_samples(&[]));
+        assert_eq!(-1, gpu_percent_from_samples(&[f64::NAN, -1.0, f64::INFINITY]));
+        assert_eq!(0, gpu_percent_from_samples(&[0.0, 0.0]));
+        assert_eq!(30, gpu_percent_from_samples(&[12.4, 17.3]));
+        assert_eq!(100, gpu_percent_from_samples(&[65.0, 50.0]));
+        assert_eq!(12, gpu_percent_from_samples(&[12.5]));
+        assert_eq!(14, gpu_percent_from_samples(&[13.5]));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn pdh_gpu_sampler_primes_then_returns_a_bounded_percentage() {
+        let mut sampler = PdhGpuSampler::new();
+        assert_eq!(-1, sampler.sample());
+        std::thread::sleep(Duration::from_millis(150));
+        let reading = sampler.sample();
+        assert!((-1..=100).contains(&reading), "unexpected GPU reading {reading}");
     }
 
     #[test]

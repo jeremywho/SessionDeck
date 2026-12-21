@@ -52,7 +52,7 @@ impl SessionCatalog {
                 let mut row = SessionRow::with_env(host.clone(), info.clone(), env);
                 if let Some(settled) = settled_at_ms
                     && !row.live_session_id().is_empty()
-                    && let Some(&at) = settled.get(row.live_session_id())
+                    && let Some(&at) = settled.get(&row.live_session_id().to_lowercase())
                     && at > 0
                 {
                     row.hold(from_ms(at));

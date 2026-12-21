@@ -36,10 +36,7 @@ fn dispatch(args: &[String]) -> i32 {
             cli_start::attach_parent_console();
             cli_diag::run_prs()
         }
-        Some("--windows") => {
-            cli_start::attach_parent_console();
-            cli_diag::run_windows()
-        }
+        Some("--windows") => cli_diag::run_windows(),
         _ => hand_off(args),
     }
 }

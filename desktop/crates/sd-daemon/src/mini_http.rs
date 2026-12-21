@@ -35,6 +35,10 @@ impl Request {
             .unwrap_or("")
     }
 
+    pub fn headers(&self) -> &[(String, String)] {
+        &self.headers
+    }
+
     pub fn query_value(&self, name: &str) -> Option<&str> {
         self.query.get(name).map(String::as_str)
     }

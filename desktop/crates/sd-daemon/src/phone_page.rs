@@ -63,6 +63,8 @@ pub struct PhonePage {
     pub page: Url,
     /// What the page fetches from its own server, each an absolute path.
     pub paths: Vec<String>,
+    /// Opt-in loopback paths that accept POST mutations from a paired phone.
+    pub post_paths: Vec<String>,
     /// A public HTTPS dashboard opened directly by the phone (never proxied by the gateway).
     pub is_direct: bool,
     /// Same-origin path on a direct HTTPS dashboard where the phone POSTs `auth_token` as a Bearer
@@ -185,6 +187,17 @@ impl PhonePage {
             }
         }
 
+        let mut post_paths = Vec::new();
+        if let Some(listed) = root.get("postPaths") {
+            for entry in listed.as_array()? {
+                let path = entry.as_str().filter(|p| safe_path(p))?;
+                post_paths.push(path.to_string());
+            }
+            if direct && !post_paths.is_empty() {
+                return None;
+            }
+        }
+
         let mut auth_path = None;
         let mut auth_token = None;
         if let Some(raw) = root.get("authPath").filter(|v| !v.is_null()) {
@@ -209,7 +222,11 @@ impl PhonePage {
             return None;
         }
 
-        Some(PhonePage { id, name, icon, page, paths, is_direct: direct, auth_path, auth_token })
+        Some(PhonePage { id, name, icon, page, paths, post_paths, is_direct: direct, auth_path, auth_token })
+    }
+
+    pub fn is_interactive(&self) -> bool {
+        !self.is_direct && !self.post_paths.is_empty()
     }
 
     /// Where a request path under `/page` or `/pages/<id>` leads: the page for the root, a listed
@@ -222,20 +239,34 @@ impl PhonePage {
             return Some(self.page.clone());
         }
         if let Some(path) = request_path.strip_prefix("/page").filter(|_| request_path.starts_with("/page/")) {
-            return self.listed(path);
+            return self.listed(&self.paths, path);
         }
         let prefix = format!("/pages/{}", self.id);
         if request_path == prefix || request_path == format!("{prefix}/") {
             return Some(self.page.clone());
         }
         if let Some(path) = request_path.strip_prefix(&prefix).filter(|p| p.starts_with('/')) {
-            return self.listed(path);
+            return self.listed(&self.paths, path);
         }
         None
     }
 
-    fn listed(&self, path: &str) -> Option<Url> {
-        if self.paths.iter().any(|p| p == path) { self.page.join(path).ok() } else { None }
+    pub fn post_target(&self, request_path: &str) -> Option<Url> {
+        if self.is_direct || self.post_paths.is_empty() {
+            return None;
+        }
+        if let Some(path) = request_path.strip_prefix("/page").filter(|_| request_path.starts_with("/page/")) {
+            return self.listed(&self.post_paths, path);
+        }
+        let prefix = format!("/pages/{}", self.id);
+        if let Some(path) = request_path.strip_prefix(&prefix).filter(|p| p.starts_with('/')) {
+            return self.listed(&self.post_paths, path);
+        }
+        None
+    }
+
+    fn listed(&self, allowed: &[String], path: &str) -> Option<Url> {
+        if allowed.iter().any(|p| p == path) { self.page.join(path).ok() } else { None }
     }
 
     pub async fn read(&self, request_path: &str, http: &reqwest::Client) -> PhonePageAnswer {
@@ -280,6 +311,65 @@ impl PhonePage {
         PhonePageAnswer { status: 200, content_type: if text { format!("{media}; charset=utf-8") } else { media }, body: kept }
     }
 
+    pub async fn post(&self, request_path: &str, headers: &[(String, String)], body: &[u8], http: &reqwest::Client) -> PhonePageAnswer {
+        if !self.is_interactive() {
+            return PhonePageAnswer::said(405, "This page is read-only.".into());
+        }
+        let Some(target) = self.post_target(request_path) else {
+            return PhonePageAnswer::said(404, "Not part of the page.".into());
+        };
+        if body.len() > MOST_BYTES {
+            return PhonePageAnswer::said(413, format!("{} request was too large.", self.name));
+        }
+        let name = &self.name;
+        let not_answering = || PhonePageAnswer::said(502, format!("{name} is not answering on the deck's computer."));
+        let too_big = || PhonePageAnswer::said(502, format!("{name} sent more than can be shown."));
+        let mut req = http.post(target).body(body.to_vec());
+        for (k, v) in safe_forwarded_headers(headers) {
+            req = req.header(k, v);
+        }
+        let Ok(mut response) = req.send().await else {
+            return not_answering();
+        };
+        let status = response.status();
+        if status == reqwest::StatusCode::NO_CONTENT {
+            return PhonePageAnswer { status: 204, content_type: "text/plain; charset=utf-8".into(), body: Vec::new() };
+        }
+        if !status.is_success() && !status.is_client_error() {
+            return PhonePageAnswer::said(502, format!("{name} answered {}.", status.as_u16()));
+        }
+        if response.content_length().is_some_and(|n| n > MOST_BYTES as u64) {
+            return too_big();
+        }
+        let media = response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .map(|v| v.split(';').next().unwrap_or("").trim().to_ascii_lowercase())
+            .unwrap_or_default();
+        let mut kept: Vec<u8> = Vec::new();
+        loop {
+            match response.chunk().await {
+                Ok(Some(chunk)) => {
+                    if kept.len() + chunk.len() > MOST_BYTES {
+                        return too_big();
+                    }
+                    kept.extend_from_slice(&chunk);
+                }
+                Ok(None) => break,
+                Err(_) => return not_answering(),
+            }
+        }
+        if kept.is_empty() && media.is_empty() {
+            return PhonePageAnswer { status: status.as_u16(), content_type: "text/plain; charset=utf-8".into(), body: kept };
+        }
+        if !SHOWN.contains(&media.as_str()) {
+            return PhonePageAnswer::said(502, format!("{name} sent something that is not a page."));
+        }
+        let text = media.starts_with("text/") || media.ends_with("json") || media.ends_with("javascript");
+        PhonePageAnswer { status: status.as_u16(), content_type: if text { format!("{media}; charset=utf-8") } else { media }, body: kept }
+    }
+
     /// How the page is fetched: straight from this machine, no proxy, no redirect followed, no
     /// cookies, and not for long.
     pub fn fetcher() -> reqwest::Client {
@@ -291,6 +381,32 @@ impl PhonePage {
             .build()
             .unwrap_or_default()
     }
+}
+
+pub fn safe_forwarded_headers(headers: &[(String, String)]) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for (k, v) in headers {
+        if k.is_empty() || k.len() > 64 || v.len() > 1024 {
+            continue;
+        }
+        if !k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+            continue;
+        }
+        if v.chars().any(char::is_control) {
+            continue;
+        }
+        let lower = k.to_ascii_lowercase();
+        let allowed = lower == "content-type"
+            || (lower.starts_with("x-")
+                && !lower.starts_with("x-forwarded-")
+                && !lower.starts_with("x-admin-")
+                && !lower.starts_with("x-relay-")
+                && lower != "x-real-ip");
+        if allowed {
+            out.push((k.clone(), v.clone()));
+        }
+    }
+    out
 }
 
 fn slugify(name: &str) -> String {
@@ -557,5 +673,72 @@ mod tests {
         let dead = PhonePage::parse(&serde_json::json!({ "name": "Usage", "url": "http://127.0.0.1:9/", "paths": ["/api/usage"] }).to_string()).unwrap();
         let answer = dead.read("/page/api/usage", &http).await;
         assert_eq!((answer.status, answer.text()), (502, "Usage is not answering on the deck's computer.".to_string()));
+    }
+
+    #[tokio::test]
+    async fn interactive_loopback_pages_relay_whitelisted_posts_and_strip_sensitive_headers() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen_bg = seen.clone();
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = listener.accept().await else { break };
+                let mut buf = vec![0u8; 8192];
+                let n = s.read(&mut buf).await.unwrap_or(0);
+                let raw = String::from_utf8_lossy(&buf[..n]).into_owned();
+                seen_bg.lock().unwrap().push(raw.clone());
+                let (status, reason, body) = if raw.starts_with("POST /api/control ") {
+                    (200, "OK", r#"{"ok":true}"#)
+                } else {
+                    (400, "Bad Request", r#"{"error":"bad"}"#)
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let json = serde_json::json!({
+            "id": "orchestrator",
+            "name": "Orchestrator",
+            "url": format!("http://127.0.0.1:{port}/"),
+            "paths": ["/api/state"],
+            "postPaths": ["/api/control", "/api/profile"]
+        });
+        let page = PhonePage::parse(&json.to_string()).unwrap();
+        assert!(page.is_interactive());
+        assert_eq!(page.post_target("/pages/orchestrator/api/control").unwrap().path(), "/api/control");
+        assert!(page.post_target("/pages/orchestrator/api/state").is_none());
+        assert!(page.post_target("/pages/orchestrator").is_none());
+
+        let http = PhonePage::fetcher();
+        let headers = vec![
+            ("Content-Type".into(), "application/json".into()),
+            ("X-TRFleet-CSRF".into(), "csrf123".into()),
+            ("Authorization".into(), "Bearer secret".into()),
+            ("X-Forwarded-For".into(), "1.2.3.4".into()),
+            ("X-Admin-Token".into(), "adm".into()),
+        ];
+        let ok = page.post("/pages/orchestrator/api/control", &headers, br#"{"scope":"global"}"#, &http).await;
+        assert_eq!((ok.status, ok.text().as_str()), (200, r#"{"ok":true}"#));
+        let bad = page.post("/pages/orchestrator/api/profile", &headers, br#"{"name":"x"}"#, &http).await;
+        assert_eq!((bad.status, bad.text().as_str()), (400, r#"{"error":"bad"}"#));
+        let denied = page.post("/pages/orchestrator/api/state", &headers, b"{}", &http).await;
+        assert_eq!(denied.status, 404);
+
+        let captured = seen.lock().unwrap()[0].to_ascii_lowercase();
+        assert!(captured.contains("x-trfleet-csrf: csrf123"));
+        assert!(captured.contains("content-type: application/json"));
+        assert!(!captured.contains("authorization"));
+        assert!(!captured.contains("x-forwarded-for"));
+        assert!(!captured.contains("x-admin-token"));
+
+        let direct_with_post = r#"{"name":"Fleet","url":"https://fleet.0a.gg/","postPaths":["/api/control"]}"#;
+        assert!(PhonePage::parse_all(direct_with_post).is_empty());
+
+        task.abort();
     }
 }

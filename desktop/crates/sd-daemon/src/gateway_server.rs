@@ -79,7 +79,19 @@ pub trait PhonePageSource: Send + Sync {
     fn url(&self) -> String;
     fn auth_path(&self) -> Option<String>;
     fn auth_token(&self) -> Option<String>;
+    fn is_interactive(&self) -> bool {
+        false
+    }
     fn read<'a>(&'a self, request_path: &'a str) -> BoxFuture<'a, PageAnswer>;
+    fn post<'a>(&'a self, _request_path: &'a str, _headers: &'a [(String, String)], _body: &'a [u8]) -> BoxFuture<'a, PageAnswer> {
+        Box::pin(async move {
+            PageAnswer {
+                status: 405,
+                content_type: "text/plain; charset=utf-8".into(),
+                body: b"This page is read-only.".to_vec(),
+            }
+        })
+    }
 }
 
 pub type CatalogFn = Arc<dyn Fn() -> Vec<CatalogEntry> + Send + Sync>;
@@ -635,25 +647,23 @@ impl GatewayServer {
             _ => {}
         }
         if r.path == "/page" || r.path.starts_with("/page/") {
-            if r.method != "GET" {
-                return mini_http::write_status(&mut s, 405, "Method Not Allowed", "").await;
-            }
             let Some(page) = self.configured_pages().into_iter().find(|p| !p.is_direct()) else {
+                if r.method != "GET" && r.method != "POST" {
+                    return mini_http::write_status(&mut s, 405, "Method Not Allowed", "").await;
+                }
                 return mini_http::write_status(&mut s, 404, "Not Found", "").await;
             };
-            let answer = page.read(&r.path).await;
-            return write_page(&mut s, &answer).await;
+            return serve_page(&mut s, &r, &*page).await;
         }
         if let Some(c) = re(&PAGES, r"^/pages/([a-z0-9-]+)(?:/.*)?$").captures(&r.path) {
-            if r.method != "GET" {
-                return mini_http::write_status(&mut s, 405, "Method Not Allowed", "").await;
-            }
             let page_id = &c[1];
             let Some(page) = self.configured_pages().into_iter().find(|p| !p.is_direct() && p.id() == page_id) else {
+                if r.method != "GET" && r.method != "POST" {
+                    return mini_http::write_status(&mut s, 405, "Method Not Allowed", "").await;
+                }
                 return mini_http::write_status(&mut s, 404, "Not Found", "").await;
             };
-            let answer = page.read(&r.path).await;
-            return write_page(&mut s, &answer).await;
+            return serve_page(&mut s, &r, &*page).await;
         }
         if let Some(c) = re(&SWARM, r"^/sessions/([A-Za-z0-9]+)/swarm(?:/(member))?$").captures(&r.path) {
             let member = c.get(2).is_some();
@@ -701,14 +711,18 @@ impl GatewayServer {
             pages
                 .iter()
                 .map(|p| {
-                    json!({
+                    let mut obj = json!({
                         "id": p.id(),
                         "name": p.name(),
                         "icon": p.icon(),
                         "url": p.is_direct().then(|| p.url()),
                         "authPath": p.auth_path(),
                         "token": p.auth_token(),
-                    })
+                    });
+                    if p.is_interactive() {
+                        obj["interactive"] = json!(true);
+                    }
+                    obj
                 })
                 .collect()
         });
@@ -1059,10 +1073,44 @@ async fn pump(mut ws: WebSocketStream<TcpStream>, conn: &Connection, mut rx: Unb
     attach_relay::close_socket(&mut ws, code, &reason).await;
 }
 
+async fn serve_page(s: &mut TcpStream, r: &Request, page: &dyn PhonePageSource) -> io::Result<()> {
+    match r.method.as_str() {
+        "GET" => {
+            let answer = page.read(&r.path).await;
+            write_page(s, &answer).await
+        }
+        "POST" => {
+            if !page.is_interactive() {
+                return mini_http::write_status(s, 405, "Method Not Allowed", "").await;
+            }
+            if r.header("Content-Length")
+                .trim()
+                .parse::<usize>()
+                .is_ok_and(|n| n > crate::phone_page::MOST_BYTES)
+            {
+                return mini_http::write_status(s, 413, "Payload Too Large", "").await;
+            }
+            let body = mini_http::read_body(s, r, crate::phone_page::MOST_BYTES).await;
+            let answer = page.post(&r.path, r.headers(), &body).await;
+            write_page(s, &answer).await
+        }
+        _ => mini_http::write_status(s, 405, "Method Not Allowed", "").await,
+    }
+}
+
 async fn write_page(s: &mut TcpStream, answer: &PageAnswer) -> io::Result<()> {
     let reason = match answer.status {
         200 => "OK",
+        201 => "Created",
+        202 => "Accepted",
+        204 => "No Content",
+        400 => "Bad Request",
+        403 => "Forbidden",
         404 => "Not Found",
+        405 => "Method Not Allowed",
+        409 => "Conflict",
+        413 => "Payload Too Large",
+        422 => "Unprocessable Entity",
         _ => "Bad Gateway",
     };
     mini_http::write_body(s, answer.status, reason, &answer.content_type, &answer.body, "").await
@@ -1951,6 +1999,56 @@ mod tests {
         rig.server.hooks().pages = Some(Arc::new(Vec::new));
         assert_eq!(status(rig.get("/page", t)).await, StatusCode::NOT_FOUND);
         assert_eq!(json_of(rig.get("/meta", t)).await["pages"], Value::Null);
+    }
+
+    struct InteractivePage;
+
+    impl PhonePageSource for InteractivePage {
+        fn id(&self) -> String {
+            "orch".into()
+        }
+        fn name(&self) -> String {
+            "Orchestrator".into()
+        }
+        fn icon(&self) -> String {
+            "cpu".into()
+        }
+        fn is_direct(&self) -> bool {
+            false
+        }
+        fn is_interactive(&self) -> bool {
+            true
+        }
+        fn url(&self) -> String {
+            "http://127.0.0.1:7430/".into()
+        }
+        fn auth_path(&self) -> Option<String> {
+            None
+        }
+        fn auth_token(&self) -> Option<String> {
+            None
+        }
+        fn read<'a>(&'a self, request_path: &'a str) -> BoxFuture<'a, PageAnswer> {
+            let body = format!("GET:{request_path}").into_bytes();
+            Box::pin(async move { PageAnswer { status: 200, content_type: "text/html".into(), body } })
+        }
+        fn post<'a>(&'a self, request_path: &'a str, _headers: &'a [(String, String)], body: &'a [u8]) -> BoxFuture<'a, PageAnswer> {
+            let out = format!("POST:{request_path}:{}", String::from_utf8_lossy(body)).into_bytes();
+            Box::pin(async move { PageAnswer { status: 200, content_type: "application/json".into(), body: out } })
+        }
+    }
+
+    #[tokio::test]
+    async fn interactive_pages_advertise_flag_and_accept_posts() {
+        let rig = Rig::new("").await;
+        let token = rig.pair().await;
+        let t = Some(token.as_str());
+        rig.server.hooks().pages = Some(Arc::new(|| vec![Arc::new(InteractivePage) as Arc<dyn PhonePageSource>]));
+        let meta = json_of(rig.get("/meta", t)).await;
+        assert_eq!(meta["pages"][0]["interactive"], json!(true));
+        let resp = rig.post("/pages/orch/api/control", t, r#"{"mode":"PAUSED"}"#).send().await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.text().await.unwrap(), r#"POST:/pages/orch/api/control:{"mode":"PAUSED"}"#);
     }
 
     #[tokio::test]

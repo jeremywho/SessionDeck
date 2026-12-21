@@ -261,3 +261,54 @@ async fn no_record_or_a_daemon_already_down_is_a_daemon_stopped() {
     assert!(stop_daemon(dir.path(), Duration::from_millis(500)).await);
     assert!(started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
 }
+
+#[test]
+fn stage_daemon_exe_copies_into_stamped_host_bin_folder() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("SessionDeck.exe");
+    std::fs::write(&src, b"binary-bytes").unwrap();
+    let staged = sd_client::discover::stage_daemon_exe(&src, dir.path()).unwrap();
+    assert!(staged.is_file());
+    assert!(staged.starts_with(dir.path().join("host-bin")));
+    assert_eq!(std::fs::read(&staged).unwrap(), b"binary-bytes");
+    assert_eq!(staged, sd_client::discover::staged_exe_path(&src, dir.path()).unwrap());
+}
+
+#[tokio::test]
+async fn ensure_daemon_replaces_a_live_daemon_running_from_a_different_exe() {
+    let dir = tempfile::tempdir().unwrap();
+    let old = quitting_daemon("old-tok", true).await;
+    write_record(dir.path(), 7420, Some(old.port), "old-tok");
+    let new_exe = dir.path().join("host-bin").join("999").join("SessionDeck.exe");
+    std::fs::create_dir_all(new_exe.parent().unwrap()).unwrap();
+    std::fs::write(&new_exe, b"new").unwrap();
+    let fresh = health_server(204).await;
+    let fresh_port = fresh.port;
+    let fresh_exe = new_exe.clone();
+
+    let endpoint = ensure_daemon_with(
+        dir.path(),
+        std::slice::from_ref(&new_exe),
+        Duration::from_secs(5),
+        move |spawned: &Path, data: &Path| {
+            assert_eq!(spawned, fresh_exe.as_path());
+            let data = data.to_path_buf();
+            let exe_json = serde_json::to_string(&fresh_exe.to_string_lossy().into_owned()).unwrap();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(150));
+                let json = format!(
+                    "{{\n  \"Pid\": 99999,\n  \"StartTicks\": 639012345678901235,\n  \"Port\": 7420,\n  \"Exe\": {exe_json},\n  \"AdminToken\": \"new-tok\",\n  \"DesktopPort\": {fresh_port}\n}}"
+                );
+                std::fs::write(data.join("gateway.json"), json).unwrap();
+            });
+            Ok(99999)
+        },
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(endpoint.port, fresh_port);
+    assert_eq!(endpoint.admin_token, "new-tok");
+    assert_eq!(endpoint.pid, 99999);
+    assert!(old.taken().iter().any(|r| r.path() == "/admin/quit"), "old daemon was asked to quit");
+}

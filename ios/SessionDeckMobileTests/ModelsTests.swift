@@ -130,16 +130,21 @@ final class ModelsTests: XCTestCase {
         XCTAssertNil(named.page?.directURL)
         XCTAssertEqual(named.page?.effectiveIcon, "chart.bar")
 
-        let multi = try JSONDecoder().decode(Meta.self, from: Data(#"{"folders":[],"providers":[],"page":{"name":"LLM usage"},"pages":[{"id":"usage","name":"LLM usage","icon":"chart.bar","url":null},{"id":"fleet","name":"Fleet","icon":"server.rack","url":"https://fleet.0a.gg/","authPath":"/login/token","token":"t0k"}]}"#.utf8))
-        XCTAssertEqual(multi.allPages.count, 2)
+        let multi = try JSONDecoder().decode(Meta.self, from: Data(#"{"folders":[],"providers":[],"page":{"name":"LLM usage"},"pages":[{"id":"usage","name":"LLM usage","icon":"chart.bar","url":null},{"id":"fleet","name":"Fleet","icon":"server.rack","url":"https://fleet.0a.gg/","authPath":"/login/token","token":"t0k"},{"id":"orchestrator","name":"Orchestrator","icon":"cpu","url":null,"interactive":true}]}"#.utf8))
+        XCTAssertEqual(multi.allPages.count, 3)
         XCTAssertEqual(multi.allPages[0].id, "usage")
+        XCTAssertFalse(multi.allPages[0].isInteractive)
         XCTAssertNil(multi.allPages[0].directURL)
         XCTAssertNil(multi.allPages[0].authURL)
         XCTAssertEqual(multi.allPages[1].id, "fleet")
+        XCTAssertFalse(multi.allPages[1].isInteractive)
         XCTAssertEqual(multi.allPages[1].effectiveIcon, "server.rack")
         XCTAssertEqual(multi.allPages[1].directURL?.absoluteString, "https://fleet.0a.gg/")
         XCTAssertEqual(multi.allPages[1].authURL?.absoluteString, "https://fleet.0a.gg/login/token")
         XCTAssertEqual(multi.allPages[1].token, "t0k")
+        XCTAssertEqual(multi.allPages[2].id, "orchestrator")
+        XCTAssertTrue(multi.allPages[2].isInteractive)
+        XCTAssertFalse(PhonePageInfo(slug: "f", name: "Fleet", url: "https://fleet.0a.gg/", interactive: true).isInteractive)
         // Plain HTTP and protocol-relative auth paths are rejected.
         XCTAssertNil(PhonePageInfo(slug: "bad", name: "Bad", url: "http://fleet.0a.gg/").directURL)
         XCTAssertNil(PhonePageInfo(slug: "bad", name: "Bad", url: "https://fleet.0a.gg/", authPath: "//evil.example/x", token: "t").authURL)
@@ -168,6 +173,28 @@ final class ModelsTests: XCTestCase {
         XCTAssertEqual(asked("sdpage://page/api/usage", away).0, "https://deck.example.com:443/page/api/usage")
         XCTAssertEqual(asked("sdpage://page/api/usage", home, pageId: "usage").0, "http://192.168.1.5:7420/pages/usage/api/usage")
         XCTAssertEqual(asked("sdpage://page/", home, pageId: "usage").0, "http://192.168.1.5:7420/pages/usage/")
+
+        let post = PageLoader.postRequest(
+            for: URL(string: "sdpage://page/api/control")!,
+            via: home,
+            pageId: "orchestrator",
+            headers: [
+                "Content-Type": "application/json",
+                "X-TRFleet-CSRF": "csrf123",
+                "Authorization": "Bearer spoofed",
+                "X-Forwarded-For": "1.2.3.4",
+                "X-Admin-Token": "adm",
+            ],
+            body: Data(#"{"mode":"PAUSED"}"#.utf8)
+        )
+        XCTAssertEqual(post.httpMethod, "POST")
+        XCTAssertEqual(post.url?.absoluteString, "http://192.168.1.5:7420/pages/orchestrator/api/control")
+        XCTAssertEqual(post.value(forHTTPHeaderField: "Authorization"), "Bearer T0KEN")
+        XCTAssertEqual(post.value(forHTTPHeaderField: "Content-Type"), "application/json")
+        XCTAssertEqual(post.value(forHTTPHeaderField: "X-TRFleet-CSRF"), "csrf123")
+        XCTAssertNil(post.value(forHTTPHeaderField: "X-Forwarded-For"))
+        XCTAssertNil(post.value(forHTTPHeaderField: "X-Admin-Token"))
+        XCTAssertEqual(post.httpBody, Data(#"{"mode":"PAUSED"}"#.utf8))
         XCTAssertEqual(asked("sdpage://page/a%20b", home).0, "http://192.168.1.5:7420/page/a%20b")
         XCTAssertEqual(asked("sdpage://page/", home).1, "Bearer T0KEN")
         XCTAssertEqual(asked("sdpage://page/", away).1, "Bearer KEY")
