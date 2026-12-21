@@ -3707,3 +3707,2629 @@ pub(crate) mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod tests_part_a {
+    use super::tests::*;
+    use super::*;
+
+    const OC_SHELL_PENDING: &str = r#"{"sessionUpdate":"tool_call","toolCallId":"call_b9ca73159a9d4bf9862d79cc","name":"shell","title":"shell","kind":"execute","status":"pending","locations":[{"path":"C:/Temp/acplab/ws"}],"rawInput":{"cwd":"C:/Temp/acplab/ws"}}"#;
+    const OC_SHELL_RUNNING: &str = r#"{"sessionUpdate":"tool_call_update","toolCallId":"call_b9ca73159a9d4bf9862d79cc","status":"in_progress","kind":"execute","title":"echo acp-lab-one","locations":[{"path":"C:/Temp/acplab/ws"}],"rawInput":{"command":"echo acp-lab-one","cwd":"C:/Temp/acplab/ws"}}"#;
+    const OC_SHELL_DONE: &str = r#"{"sessionUpdate":"tool_call_update","toolCallId":"call_b9ca73159a9d4bf9862d79cc","status":"completed","locations":[{"path":"C:/Temp/acplab/ws"}],"content":[{"type":"content","content":{"type":"text","text":"acp-lab-one\n"}}],"rawOutput":{"metadata":{"status":"completed","truncated":false,"exit":0}}}"#;
+    const OC_WRITE_PENDING: &str = r#"{"sessionUpdate":"tool_call","toolCallId":"call_05116a2429364bc4a072b87a","name":"write","title":"write","kind":"edit","status":"pending","locations":[],"rawInput":{}}"#;
+    const OC_WRITE_RUNNING: &str = r#"{"sessionUpdate":"tool_call_update","toolCallId":"call_05116a2429364bc4a072b87a","status":"in_progress","kind":"edit","title":"write","locations":[{"path":"C:\\Temp\\acplab\\ws\\note.txt"}],"rawInput":{"path":"C:\\Temp\\acplab\\ws\\note.txt","content":"alpha\n"}}"#;
+    const OC_WRITE_DONE: &str = r#"{"sessionUpdate":"tool_call_update","toolCallId":"call_05116a2429364bc4a072b87a","status":"completed","locations":[{"path":"C:\\Temp\\acplab\\ws\\note.txt"}],"content":[{"type":"content","content":{"type":"text","text":"Created file successfully: note.txt"}}],"rawOutput":{"metadata":{"truncated":false}}}"#;
+    const OC_EDIT_PENDING: &str = r#"{"sessionUpdate":"tool_call","toolCallId":"call_300be7e6465443679e13cb7f","name":"edit","title":"edit","kind":"edit","status":"pending","locations":[],"rawInput":{}}"#;
+    const OC_EDIT_RUNNING: &str = r#"{"sessionUpdate":"tool_call_update","toolCallId":"call_300be7e6465443679e13cb7f","status":"in_progress","kind":"edit","title":"edit","locations":[{"path":"C:\\Temp\\acplab\\ws\\note.txt"}],"rawInput":{"path":"C:\\Temp\\acplab\\ws\\note.txt","oldString":"alpha","newString":"beta"}}"#;
+    const OC_EDIT_DONE: &str = r#"{"sessionUpdate":"tool_call_update","toolCallId":"call_300be7e6465443679e13cb7f","status":"completed","locations":[{"path":"C:\\Temp\\acplab\\ws\\note.txt"}],"content":[{"type":"content","content":{"type":"text","text":"Edited note.txt (1 replacement)"}},{"type":"diff","path":"C:\\Temp\\acplab\\ws\\note.txt","oldText":"alpha\n","newText":"beta\n"}],"rawOutput":{"metadata":{"truncated":false}}}"#;
+
+    const OC_DECLINED: &str = r#"{"sessionUpdate":"tool_call_update","toolCallId":"call_a6d68bfc353142359b6fbb5f","status":"failed","kind":"execute","title":"echo ask-two","locations":[{"path":"C:/Temp/acplab/ws-ask"}],"rawInput":{"command":"echo ask-two","cwd":"C:/Temp/acplab/ws-ask"},"content":[{"type":"content","content":{"type":"text","text":"The user declined this tool call"}}],"rawOutput":{"metadata":{},"error":"The user declined this tool call"}}"#;
+
+    const AGY_RUN: &str = r#"{"sessionUpdate":"tool_call","toolCallId":"call_1797129992166531750","name":"run_command","args":{"CommandLine":"echo acp-lab-one","WaitMsBeforeAsync":5000,"toolSummary":"Echo acp-lab-one"},"status":"in_progress","kind":"execute","title":"echo acp-lab-one","rawInput":{"CommandLine":"echo acp-lab-one","WaitMsBeforeAsync":5000,"toolSummary":"Echo acp-lab-one"}}"#;
+    const AGY_RUN_DONE: &str = r#"{"sessionUpdate":"tool_call_update","toolCallId":"call_1797129992166531750","name":"run_command","args":{"CommandLine":"echo acp-lab-one","WaitMsBeforeAsync":5000,"toolSummary":"Echo acp-lab-one"},"status":"completed","kind":"execute","title":"echo acp-lab-one","rawInput":{"CommandLine":"echo acp-lab-one","WaitMsBeforeAsync":5000,"toolSummary":"Echo acp-lab-one"},"rawOutput":{"output":"Created At: 2026-11-13T07:27:48-06:00\nCompleted At: 2026-11-13T07:27:48-06:00\nCommand exited with code 0.\n\nCommand output:\nacp-lab-one\r\n","exit_code":0},"content":[{"type":"content","content":{"type":"text","text":"Created At: 2026-11-13T07:27:48-06:00\nCompleted At: 2026-11-13T07:27:48-06:00\nCommand exited with code 0.\n\nCommand output:\nacp-lab-one\r\n"}}]}"#;
+    const AGY_WRITE: &str = r#"{"sessionUpdate":"tool_call","toolCallId":"call_8020681131156347865","name":"write_file","args":{"Content":"alpha\n","Overwrite":true,"Path":"C:\\Temp\\acplab\\ws\\note.txt"},"status":"in_progress","kind":"edit","title":"File note.txt","locations":[{"path":"C:\\Temp\\acplab\\ws\\note.txt"}],"rawInput":{"Content":"alpha\n","Overwrite":true,"Path":"C:\\Temp\\acplab\\ws\\note.txt"}}"#;
+    const AGY_EDIT: &str = r#"{"sessionUpdate":"tool_call","toolCallId":"call_13553632996387484225","name":"edit_file","args":{"Path":"C:\\Temp\\acplab\\ws\\note.txt","Replacement":"beta","Target":"alpha"},"status":"in_progress","kind":"edit","title":"File note.txt","locations":[{"path":"C:\\Temp\\acplab\\ws\\note.txt"}],"rawInput":{"Path":"C:\\Temp\\acplab\\ws\\note.txt","Replacement":"beta","Target":"alpha"}}"#;
+
+    const OC_ASK_WRITE: &str = r#"{"jsonrpc":"2.0","id":1,"method":"session/request_permission","params":{"sessionId":"@SID@","toolCall":{"toolCallId":"call_776d054d20db47908f36315f","name":"write","title":"C:\\Temp\\acplab\\ws-ask\\ask.txt","kind":"edit","status":"pending","locations":[{"path":"C:\\Temp\\acplab\\ws-ask\\ask.txt"}],"rawInput":{"path":"C:\\Temp\\acplab\\ws-ask\\ask.txt","content":"alpha\n"},"content":[{"type":"diff","path":"C:\\Temp\\acplab\\ws-ask\\ask.txt","oldText":null,"newText":"alpha\n"}]},"options":[{"optionId":"once","kind":"allow_once","name":"Allow once"},{"optionId":"always","kind":"allow_always","name":"Always allow"},{"optionId":"reject","kind":"reject_once","name":"Reject"}]}}"#;
+
+    const AGY_ASK: &str = r#"{"jsonrpc":"2.0","method":"session/request_permission","params":{"sessionId":"@SID@","toolCall":{"sessionUpdate":"tool_call","toolCallId":"call_1797129992166531750","name":"run_command","args":{"CommandLine":"echo acp-lab-one","WaitMsBeforeAsync":5000,"toolSummary":"Echo acp-lab-one"},"status":"pending","kind":"execute","title":"echo acp-lab-one","rawInput":{"CommandLine":"echo acp-lab-one","WaitMsBeforeAsync":5000,"toolSummary":"Echo acp-lab-one"}},"options":[{"optionId":"allow","name":"Allow","kind":"allow_once"},{"optionId":"deny","name":"Deny","kind":"reject_once"}]},"id":"@ID@"}"#;
+    const OC_ASK: &str = r#"{"jsonrpc":"2.0","id":@ID@,"method":"session/request_permission","params":{"sessionId":"@SID@","toolCall":{"toolCallId":"@CALL@","name":"shell","title":"@CMD@","kind":"execute","status":"pending","locations":[{"path":"C:/Temp/acplab/ws-ask"}],"rawInput":{"command":"@CMD@","cwd":"C:/Temp/acplab/ws-ask"}},"options":[{"optionId":"once","kind":"allow_once","name":"Allow once"},{"optionId":"always","kind":"allow_always","name":"Always allow"},{"optionId":"reject","kind":"reject_once","name":"Reject"}]}}"#;
+    const OC_RUNNING: &str = r#"{"sessionUpdate":"tool_call_update","toolCallId":"@CALL@","status":"in_progress","kind":"execute","title":"@CMD@","locations":[{"path":"C:/Temp/acplab/ws-ask"}],"rawInput":{"command":"@CMD@","cwd":"C:/Temp/acplab/ws-ask"}}"#;
+    const OC_DONE: &str = r#"{"sessionUpdate":"tool_call_update","toolCallId":"@CALL@","status":"completed","locations":[{"path":"C:/Temp/acplab/ws-ask"}],"content":[{"type":"content","content":{"type":"text","text":"@OUT@\n"}}],"rawOutput":{"metadata":{"status":"completed","truncated":false,"exit":0}}}"#;
+
+    const AGY_ASK_CALL: &str = r#"{"sessionUpdate":"tool_call","toolCallId":"call_8059714011965101313","name":"ask_question","status":"in_progress","kind":"other","title":"Run ask_question","rawInput":{"questions":[{"is_multi_select":false,"options":["(Recommended) Red, bright","Blue"],"question":"Pick primary color?"},{"is_multi_select":true,"options":["Cheese, cheddar","Pepperoni","Olives"],"question":"Pick toppings?"}]}}"#;
+    const AGY_ELICIT: &str = r#"{"jsonrpc":"2.0","method":"elicitation/create","params":{"sessionId":"@SID@","toolCallId":"call_8059714011965101313","mode":"form","message":"The agent has 2 questions.","requestedSchema":{"type":"object","properties":{"q1":{"type":"string","title":"Pick primary color?","oneOf":[{"const":"1","title":"(Recommended) Red, bright"},{"const":"2","title":"Blue"}]},"q1_other":{"type":"string","title":"Other","description":"Optional free-form answer to: Pick primary color?"},"q2":{"type":"array","title":"Pick toppings?","items":{"anyOf":[{"const":"1","title":"Cheese, cheddar"},{"const":"2","title":"Pepperoni"},{"const":"3","title":"Olives"}]}},"q2_other":{"type":"string","title":"Other","description":"Optional free-form answer to: Pick toppings?"}}}},"id":"@ID@"}"#;
+
+    const MB2: usize = 2 * 1024 * 1024;
+    const WS: &str = r"C:\Temp\acplab\ws";
+
+    fn agy_asking(id: &str) -> String {
+        AGY_ASK.replace("@SID@", AGY_ID).replace("@ID@", id)
+    }
+
+    fn oc_asking(id: i32, call: &str, command: &str, session: &str) -> String {
+        OC_ASK.replace("@SID@", session).replace("@ID@", &id.to_string()).replace("@CALL@", call).replace("@CMD@", command)
+    }
+
+    fn oc_run(call: &str, command: &str) -> String {
+        OC_RUNNING.replace("@CALL@", call).replace("@CMD@", command)
+    }
+
+    fn oc_ran(call: &str, output: &str) -> String {
+        OC_DONE.replace("@CALL@", call).replace("@OUT@", output)
+    }
+
+    fn agy_eliciting(id: &str, session: &str) -> String {
+        AGY_ELICIT.replace("@SID@", session).replace("@ID@", id)
+    }
+
+    /// `Encoding.UTF8.GetString(e.Data)`.
+    fn utf8(e: &ChatEffect) -> String {
+        String::from_utf8(e.data.clone()).expect("effect data is UTF-8")
+    }
+
+    /// `Sent(effects)` each as `GetRawText()`: the bytes the chat wrote, not a re-serialization.
+    fn raw_sent(effects: &[ChatEffect]) -> Vec<String> {
+        effects.iter().filter(|e| e.kind == ChatEffectKind::ToCli).map(utf8).collect()
+    }
+
+    fn raw_frames(effects: &[ChatEffect]) -> Vec<String> {
+        effects.iter().filter(|e| e.kind == ChatEffectKind::Frame).map(utf8).collect()
+    }
+
+    /// `effects.Single()`.
+    fn only(effects: &[ChatEffect]) -> &ChatEffect {
+        single(effects.iter().collect::<Vec<_>>())
+    }
+
+    /// `effects.Single(e => e.Kind == kind)`.
+    fn only_of(effects: &[ChatEffect], kind: ChatEffectKind) -> &ChatEffect {
+        single(effects.iter().filter(|e| e.kind == kind).collect::<Vec<_>>())
+    }
+
+    fn has_kind(effects: &[ChatEffect], kind: ChatEffectKind) -> bool {
+        effects.iter().any(|e| e.kind == kind)
+    }
+
+    /// `FindIndex`: -1 when there is none.
+    fn index_of(effects: &[ChatEffect], kind: ChatEffectKind) -> i64 {
+        effects.iter().position(|e| e.kind == kind).map_or(-1, |i| i as i64)
+    }
+
+    /// `GetProperty(name).GetBoolean()`.
+    fn flag(v: &Value, name: &str) -> bool {
+        v.get(name).and_then(Value::as_bool).unwrap_or_else(|| panic!("no boolean {name} in {v}"))
+    }
+
+    /// `GetProperty(name).GetInt32()` / `GetInt64()`.
+    fn int(v: &Value, name: &str) -> i64 {
+        v.get(name).and_then(Value::as_i64).unwrap_or_else(|| panic!("no integer {name} in {v}"))
+    }
+
+    /// `GetProperty(name).EnumerateArray()`.
+    fn items(v: &Value, name: &str) -> Vec<Value> {
+        v.get(name).and_then(Value::as_array).cloned().unwrap_or_else(|| panic!("no array {name} in {v}"))
+    }
+
+    /// `GetProperty(name).GetArrayLength()`.
+    fn count(v: &Value, name: &str) -> usize {
+        items(v, name).len()
+    }
+
+    /// `JsonElement.GetString()` of an array element: a string, or null read as empty.
+    fn string(v: &Value) -> String {
+        match v {
+            Value::String(t) => t.clone(),
+            Value::Null => String::new(),
+            other => panic!("not a string: {other}"),
+        }
+    }
+
+    fn types(lines: &[Value]) -> Vec<String> {
+        lines.iter().map(ty).collect()
+    }
+
+    fn event_types(lines: &[Value]) -> Vec<String> {
+        lines.iter().map(|l| s(&l["event"], "type")).collect()
+    }
+
+    fn seed_lines(seed: &ChatSeed) -> Vec<Value> {
+        seed.lines.iter().map(|b| l(b)).collect()
+    }
+
+    fn strings(v: &[&str]) -> Vec<String> {
+        v.iter().map(|x| x.to_string()).collect()
+    }
+
+    fn pairs(v: &[(&str, &str)]) -> Vec<(String, String)> {
+        v.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect()
+    }
+
+    fn first_prompt_text(m: &Value) -> String {
+        s(&params(m)["prompt"][0], "text")
+    }
+
+    #[test]
+    fn it_offers_the_agent_nothing_and_opens_a_new_session_in_the_folder() {
+        let mut chat = AcpChat::new("Agy", CWD, "", "", "", "");
+        let mut record = HostRecord::default();
+        let hello = single(sent(&chat.start()));
+        let p = params(&hello);
+        assert_eq!(("initialize", "2.0", 1), (method(&hello).as_str(), s(&hello, "jsonrpc").as_str(), int(&p, "protocolVersion")));
+        let can = &p["clientCapabilities"];
+        assert_eq!((false, false, false), (flag(&can["fs"], "readTextFile"), flag(&can["fs"], "writeTextFile"), flag(can, "terminal")));
+        assert!(can["elicitation"]["form"].is_object());
+
+        let create = single(sent(&chat.from_cli(&j(&response(id(&hello), AGY_INIT)), &mut record, t0())));
+        assert_eq!(("session/new", CWD, 0), (method(&create).as_str(), s(&params(&create), "cwd").as_str(), count(&params(&create), "mcpServers")));
+        assert_ne!(id(&hello), id(&create));
+
+        let opened = chat.from_cli(&j(&response(id(&create), &agy_new())), &mut record, t0());
+        assert!(sent(&opened).is_empty());
+        assert_eq!((AGY_ID, "gemini-4-carbon", "medium", "default"), (record.session_id.as_str(), record.model.as_str(), record.effort.as_str(), record.permission_mode.as_str()));
+        let shown = frames(&opened);
+        assert_eq!(strings(&["catalog", "settings"]), types(&shown));
+        let catalog = &shown[0];
+        assert_eq!("Antigravity", s(catalog, "agent"));
+        assert_eq!(
+            vec![
+                ("gemini-4-carbon".to_string(), "Gemini 4 Carbon".to_string(), "low,medium,high".to_string()),
+                ("gemini-4-argon".to_string(), "Gemini 4 Argon".to_string(), "low,medium,high".to_string()),
+            ],
+            items(catalog, "models").iter().map(|m| (s(m, "value"), s(m, "name"), items(m, "efforts").iter().map(string).collect::<Vec<_>>().join(","))).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            strings(&["default|Default|Default", "accept-edits|Accept edits|Accept edits", "plan|Plan|Plan"]),
+            items(catalog, "modes").iter().map(|m| m.as_array().unwrap().iter().map(string).collect::<Vec<_>>().join("|")).collect::<Vec<_>>()
+        );
+        let raw = raw_frames(&opened);
+        assert_eq!(raw[0], chat.catalog_frame());
+        let settings = &shown[1];
+        assert_eq!(("default", "gemini-4-carbon", "medium"), (s(settings, "mode").as_str(), s(settings, "model").as_str(), s(settings, "effort").as_str()));
+        assert_eq!(raw[1], chat.settings_frame());
+    }
+
+    #[test]
+    fn open_codes_effort_option_has_its_own_id_and_is_still_read_as_the_effort() {
+        let (chat, record, opened) = open("OpenCode");
+        assert_eq!((OC_ID, "opencode/gemini-4-hydrogen", "default", "build"), (record.session_id.as_str(), record.model.as_str(), record.effort.as_str(), record.permission_mode.as_str()));
+        let catalog = single_where(frames(&opened), |f| ty(f) == "catalog");
+        assert_eq!("OpenCode", s(&catalog, "agent"));
+        assert_eq!("low,high,max,default", items(&catalog["models"][0], "efforts").iter().map(string).collect::<Vec<_>>().join(","));
+        assert_eq!(strings(&["build", "plan"]), items(&catalog, "modes").iter().map(|m| string(&m[0])).collect::<Vec<_>>());
+        let settings = j(&chat.settings_frame());
+        assert_eq!(("build", "opencode/gemini-4-hydrogen", "default"), (s(&settings, "mode").as_str(), s(&settings, "model").as_str(), s(&settings, "effort").as_str()));
+    }
+
+    #[test]
+    fn a_session_started_on_a_conversation_reopens_it_and_the_replay_becomes_the_scrollback() {
+        let mut chat = AcpChat::new("OpenCode", CWD, OC_ID, "", "", "");
+        let mut record = HostRecord::default();
+        let hello = single(sent(&chat.start()));
+        let load = single(sent(&chat.from_cli(&j(&response(id(&hello), OC_INIT)), &mut record, t0())));
+        assert_eq!(("session/load", OC_ID, CWD), (method(&load).as_str(), s(&params(&load), "sessionId").as_str(), s(&params(&load), "cwd").as_str()));
+        assert!(chat.from_viewer(&j(&user_says("what next")), &mut record, t0()).is_empty());
+
+        for told in [
+            chunk_of("user_message_chunk", "Do these in order, one tool call each.", "msg_1d5188c07001fdiBvEW46G1J9u"),
+            chunk_of("agent_message_chunk", "I'll do these three steps in order.", "msg_1d5188c24001bKuq4rxATpy9ex"),
+            r#"{"sessionUpdate":"tool_call","toolCallId":"call_b9ca73159a9d4bf9862d79cc","name":"shell","title":"echo acp-lab-one","kind":"execute","status":"pending","locations":[{"path":"C:\\Temp\\acplab\\ws"}],"rawInput":{"command":"echo acp-lab-one","cwd":"C:\\Temp\\acplab\\ws"}}"#.to_string(),
+            OC_SHELL_DONE.to_string(),
+            chunk_of("agent_message_chunk", "done", "msg_1d518aac6001wQC1v4NzTuijhq"),
+        ] {
+            assert!(chat.from_cli(&j(&update(OC_ID, &told)), &mut record, t0()).is_empty());
+        }
+
+        let loaded = chat.from_cli(&j(&response(id(&load), &oc_config())), &mut record, t0());
+        let reset = only_of(&loaded, ChatEffectKind::Reset);
+        let seed = reset.seed.as_ref().expect("a reset carries a seed");
+        assert_eq!((OC_ID, "Do these in order, one tool call each.", "", false), (seed.session.as_str(), seed.title.as_str(), seed.path.as_str(), seed.earlier));
+        let lines = seed_lines(seed);
+        assert_eq!(
+            pairs(&[
+                ("user", "msg_1d5188c07001fdiBvEW46G1J9u"),
+                ("assistant", "msg_1d5188c24001bKuq4rxATpy9ex"),
+                ("assistant", "call_b9ca73159a9d4bf9862d79cc"),
+                ("user", "call_b9ca73159a9d4bf9862d79cc:r"),
+                ("assistant", "msg_1d518aac6001wQC1v4NzTuijhq"),
+            ]),
+            lines.iter().map(|l| (ty(l), s(l, "uuid"))).collect::<Vec<_>>()
+        );
+        for line in &lines {
+            assert!(flag(line, "history"));
+        }
+        assert_eq!(
+            ("Do these in order, one tool call each.", "I'll do these three steps in order.", "done"),
+            (said(&lines[0]).as_str(), said(&lines[1]).as_str(), said(&lines[4]).as_str())
+        );
+        assert_eq!(("tool_use", "Shell", "echo acp-lab-one"), (s(&block(&lines[2]), "type").as_str(), s(&block(&lines[2]), "name").as_str(), s(&block(&lines[2])["input"], "command").as_str()));
+        assert_eq!(("tool_result", "acp-lab-one\n", false), (s(&block(&lines[3]), "type").as_str(), s(&block(&lines[3]), "content").as_str(), flag(&block(&lines[3]), "is_error")));
+        assert_eq!((OC_ID, "Do these in order, one tool call each."), (record.session_id.as_str(), record.title.as_str()));
+
+        assert!(!sent(&loaded).iter().any(|m| method(m) == "session/prompt"));
+        assert!(chat.tick(&mut record, after(0.5)).is_empty());
+        let released = chat.tick(&mut record, after(1.0));
+        let asked = single_where(sent(&released), |m| method(m) == "session/prompt");
+        assert_eq!(("session/prompt", OC_ID, "what next"), (method(&asked).as_str(), s(&params(&asked), "sessionId").as_str(), first_prompt_text(&asked).as_str()));
+        assert_eq!("what next", said(&single_where(kept(&released), |l| ty(l) == "user")));
+    }
+
+    #[test]
+    fn a_conversation_reopened_at_the_start_takes_the_name_the_agent_lists_it_under() {
+        let mut chat = AcpChat::new("OpenCode", CWD, OC_ID, "", "", "");
+        let mut record = HostRecord::default();
+        let hello = single(sent(&chat.start()));
+        let load = single(sent(&chat.from_cli(&j(&response(id(&hello), OC_INIT)), &mut record, t0())));
+        chat.from_cli(&j(&update(OC_ID, &chunk_of("user_message_chunk", "Do these in order, one tool call each.", "msg_1d5188c07001fdiBvEW46G1J9u"))), &mut record, t0());
+        let loaded = chat.from_cli(&j(&response(id(&load), &oc_config())), &mut record, t0());
+        assert_eq!("Do these in order, one tool call each.", record.title);
+        let lookup = single(sent(&loaded));
+        assert_eq!(("session/list", CWD), (method(&lookup).as_str(), s(&params(&lookup), "cwd").as_str()));
+        assert!(index_of(&loaded, ChatEffectKind::Reset) < index_of(&loaded, ChatEffectKind::ToCli), "the name is asked for once the scrollback is the conversation's");
+
+        let named = chat.from_cli(
+            &j(&response(
+                id(&lookup),
+                &page(
+                    Some("eyJvcmRlciI6ImRlc2MifQ"),
+                    &[
+                        listed(OC_OTHER, Some(WS), "Exact reply instruction", "2026-11-13T13:26:56.168Z"),
+                        listed(OC_ID, Some(WS), "Create and update note.txt", "2026-11-13T13:28:47.366Z"),
+                    ],
+                ),
+            )),
+            &mut record,
+            t0(),
+        );
+        let frame = of(only(&named));
+        assert_eq!((ChatEffectKind::Frame, "title", "Create and update note.txt"), (only(&named).kind, ty(&frame).as_str(), s(&frame, "title").as_str()));
+        assert_eq!("Create and update note.txt", record.title);
+
+        let again = single(sent(&chat.sessions("s1", "viewer-a")));
+        chat.from_cli(&j(&response(id(&again), &page(None, &[listed(OC_OTHER, Some(WS), "Exact reply instruction", "2026-11-13T13:26:56.168Z")]))), &mut record, t0());
+        let moved = single(sent(&chat.resume("r1", OC_OTHER, "viewer-a")));
+        let there = chat.from_cli(&j(&response(id(&moved), &oc_config())), &mut record, t0());
+        assert_eq!("Exact reply instruction", only_of(&there, ChatEffectKind::Reset).seed.as_ref().unwrap().title);
+        assert!(sent(&there).is_empty());
+    }
+
+    #[test]
+    fn a_name_that_arrives_for_a_conversation_since_left_is_not_given_to_the_one_open_now() {
+        let mut chat = AcpChat::new("OpenCode", CWD, OC_ID, "", "", "");
+        let mut record = HostRecord::default();
+        let hello = single(sent(&chat.start()));
+        let load = single(sent(&chat.from_cli(&j(&response(id(&hello), OC_INIT)), &mut record, t0())));
+        let lookup = single(sent(&chat.from_cli(&j(&response(id(&load), &oc_config())), &mut record, t0())));
+        let moved = single(sent(&chat.resume("r1", OC_OTHER, "viewer-a")));
+        chat.from_cli(&j(&response(id(&moved), &oc_config())), &mut record, t0());
+        let before = record.title.clone();
+
+        let late = chat.from_cli(&j(&response(id(&lookup), &page(None, &[listed(OC_ID, Some(WS), "Create and update note.txt", "2026-11-13T13:28:47.366Z")]))), &mut record, t0());
+        assert!(!has_kind(&late, ChatEffectKind::Frame));
+        assert_eq!(before, record.title);
+    }
+
+    #[test]
+    fn a_name_said_during_the_replay_is_the_reopened_conversations_and_is_not_asked_for() {
+        let (mut chat, mut record, _) = open("OpenCode");
+        let before = record.title.clone();
+        let moved = single(sent(&chat.resume("r1", OC_OTHER, "viewer-a")));
+        assert!(chat.from_cli(&j(&update(OC_OTHER, r#"{"sessionUpdate":"session_info_update","title":"Exact reply instruction"}"#)), &mut record, t0()).is_empty());
+        assert_eq!(before, record.title);
+        let there = chat.from_cli(&j(&response(id(&moved), &oc_config())), &mut record, t0());
+        assert_eq!("Exact reply instruction", only_of(&there, ChatEffectKind::Reset).seed.as_ref().unwrap().title);
+        assert_eq!("Exact reply instruction", record.title);
+        assert!(sent(&there).is_empty());
+    }
+
+    fn a_rename_is_kept_here_and_nothing_is_said_to_the_agent(provider: &str) {
+        let names = SharedNames::default();
+        let mut chat = AcpChat::new(provider, CWD, "", "", "", "").with_names(Box::new(names.clone()));
+        let mut record = HostRecord::default();
+        let hello = single(sent(&chat.start()));
+        let create = single(sent(&chat.from_cli(&j(&response(id(&hello), init_of(provider))), &mut record, t0())));
+        chat.from_cli(&j(&response(id(&create), &new_of(provider))), &mut record, t0());
+        let session = session_of(provider);
+
+        let renamed = chat.rename("n1", "ship the thing", "viewer-a", &mut record);
+        assert!(sent(&renamed).is_empty());
+        assert!(kept(&renamed).is_empty());
+        assert!(passed(&renamed).is_empty());
+        let title = single(frames(&renamed));
+        assert_eq!(("title", "ship the thing"), (ty(&title).as_str(), s(&title, "title").as_str()));
+        let reply = only_of(&renamed, ChatEffectKind::Reply);
+        assert_eq!(("viewer-a", r#"{"type":"renamed","request":"n1","ok":true,"name":"ship the thing"}"#), (reply.tag.as_str(), utf8(reply).as_str()));
+        assert_eq!(("ship the thing", "ship the thing"), (record.title.as_str(), names.of(session).as_str()));
+
+        let turn = prompt(&mut chat, &mut record, "what is left to do");
+        assert_eq!("ship the thing", record.title);
+        assert!(!has_kind(&chat.from_cli(&j(&update(session, r#"{"sessionUpdate":"session_info_update","title":"Remaining Work Summary"}"#)), &mut record, t0()), ChatEffectKind::Frame));
+        assert_eq!("ship the thing", record.title);
+
+        let again = chat.rename("n2", "ship it today", "viewer-a", &mut record);
+        assert!(sent(&again).is_empty());
+        assert_eq!(("ship it today", "ship it today"), (record.title.as_str(), names.of(session).as_str()));
+        chat.from_cli(&j(&response(id(&turn), &stopped("end_turn"))), &mut record, t0());
+        assert_eq!("ship it today", record.title);
+    }
+
+    #[test]
+    fn a_rename_is_kept_here_and_nothing_is_said_to_the_agent_agy() {
+        a_rename_is_kept_here_and_nothing_is_said_to_the_agent("Agy");
+    }
+
+    #[test]
+    fn a_rename_is_kept_here_and_nothing_is_said_to_the_agent_open_code() {
+        a_rename_is_kept_here_and_nothing_is_said_to_the_agent("OpenCode");
+    }
+
+    #[test]
+    fn a_rename_with_no_conversation_or_nowhere_to_keep_it_is_refused_and_changes_nothing() {
+        let mut early = AcpChat::new("OpenCode", CWD, "", "", "", "");
+        let mut record = HostRecord::default();
+        let hello = single(sent(&early.start()));
+        early.from_cli(&j(&response(id(&hello), OC_INIT)), &mut record, t0());
+        let none = single(early.rename("n1", "too soon", "viewer-a", &mut record));
+        assert_eq!(
+            (ChatEffectKind::Reply, "viewer-a", r#"{"type":"renamed","request":"n1","ok":false,"error":"There is no conversation to name yet."}"#),
+            (none.kind, none.tag.as_str(), utf8(&none).as_str())
+        );
+
+        let mut full = AcpChat::new("OpenCode", CWD, "", "", "", "").with_names(Box::new(NoRoomForNames));
+        let hello = single(sent(&full.start()));
+        let create = single(sent(&full.from_cli(&j(&response(id(&hello), OC_INIT)), &mut record, t0())));
+        full.from_cli(&j(&response(id(&create), &oc_new())), &mut record, t0());
+        let unsaved = single(full.rename("n2", "nowhere to go", "viewer-b", &mut record));
+        assert_eq!((ChatEffectKind::Reply, r#"{"type":"renamed","request":"n2","ok":false,"error":"The name could not be saved."}"#), (unsaved.kind, utf8(&unsaved).as_str()));
+        assert_eq!("", record.title);
+
+        let (mut moving, mut moved, _) = open("OpenCode");
+        single(sent(&moving.resume("r1", OC_OTHER, "viewer-a")));
+        let changing = single(moving.rename("n3", "mid move", "viewer-a", &mut moved));
+        assert_eq!(r#"{"type":"renamed","request":"n3","ok":false,"error":"The session is already changing."}"#, utf8(&changing));
+    }
+
+    #[test]
+    fn a_given_name_stays_with_its_conversation_through_a_restart_a_move_and_the_list() {
+        let mut names = SharedNames::default();
+        names.set(OC_ID, "ship the thing");
+
+        let mut chat = AcpChat::new("OpenCode", CWD, OC_ID, "", "", "").with_names(Box::new(names.clone()));
+        let mut record = HostRecord::default();
+        let hello = single(sent(&chat.start()));
+        let load = single(sent(&chat.from_cli(&j(&response(id(&hello), OC_INIT)), &mut record, t0())));
+        chat.from_cli(&j(&update(OC_ID, &chunk_of("user_message_chunk", "Do these in order, one tool call each.", "msg_1d5188c07001fdiBvEW46G1J9u"))), &mut record, t0());
+        let loaded = chat.from_cli(&j(&response(id(&load), &oc_config())), &mut record, t0());
+        assert_eq!("ship the thing", only_of(&loaded, ChatEffectKind::Reset).seed.as_ref().unwrap().title);
+        assert_eq!("ship the thing", record.title);
+        assert!(sent(&loaded).is_empty());
+
+        let list = single(sent(&chat.sessions("s1", "viewer-a")));
+        names.set(OC_THIRD, "the ask lab");
+        let listed_frame = of(&single(chat.from_cli(
+            &j(&response(
+                id(&list),
+                &page(
+                    None,
+                    &[
+                        listed(OC_OTHER, Some(WS), "Exact reply instruction", "2026-11-13T13:26:56.168Z"),
+                        listed(OC_THIRD, Some(WS), "Create ask.txt with alpha", "2026-11-13T13:48:00.000Z"),
+                    ],
+                ),
+            )),
+            &mut record,
+            t0(),
+        )));
+        assert_eq!(
+            pairs(&[(OC_THIRD, "the ask lab"), (OC_OTHER, "Exact reply instruction")]),
+            items(&listed_frame, "sessions").iter().map(|e| (s(e, "id"), s(e, "title"))).collect::<Vec<_>>()
+        );
+
+        let moved = single(sent(&chat.resume("r1", OC_OTHER, "viewer-a")));
+        let there = chat.from_cli(&j(&response(id(&moved), &oc_config())), &mut record, t0());
+        assert_eq!("Exact reply instruction", only_of(&there, ChatEffectKind::Reset).seed.as_ref().unwrap().title);
+        let told = chat.from_cli(&j(&update(OC_OTHER, r#"{"sessionUpdate":"session_info_update","title":"Exact Reply"}"#)), &mut record, t0());
+        assert_eq!("Exact Reply", s(&single(frames(&told)), "title"));
+        let home = single(sent(&chat.resume("r2", OC_ID, "viewer-a")));
+        let back = chat.from_cli(&j(&response(id(&home), &oc_config())), &mut record, t0());
+        assert_eq!("ship the thing", only_of(&back, ChatEffectKind::Reset).seed.as_ref().unwrap().title);
+    }
+
+    #[test]
+    fn a_name_looked_up_in_the_agents_list_does_not_replace_one_given_meanwhile() {
+        let mut chat = AcpChat::new("OpenCode", CWD, OC_ID, "", "", "");
+        let mut record = HostRecord::default();
+        let hello = single(sent(&chat.start()));
+        let load = single(sent(&chat.from_cli(&j(&response(id(&hello), OC_INIT)), &mut record, t0())));
+        let lookup = single(sent(&chat.from_cli(&j(&response(id(&load), &oc_config())), &mut record, t0())));
+        chat.rename("n1", "ship the thing", "viewer-a", &mut record);
+        let late = chat.from_cli(&j(&response(id(&lookup), &page(None, &[listed(OC_ID, Some(WS), "Create and update note.txt", "2026-11-13T13:28:47.366Z")]))), &mut record, t0());
+        assert!(!has_kind(&late, ChatEffectKind::Frame));
+        assert_eq!("ship the thing", record.title);
+    }
+
+    #[test]
+    fn an_agent_that_cannot_list_is_not_asked_for_the_name() {
+        const LOADS_ONLY: &str = r#"{"protocolVersion":1,"agentCapabilities":{"loadSession":true,"promptCapabilities":{"embeddedContext":true,"image":true},"sessionCapabilities":{"additionalDirectories":{},"close":{}}},"agentInfo":{"name":"OpenCode","version":"2.2.6"}}"#;
+        let mut chat = AcpChat::new("OpenCode", CWD, OC_ID, "", "", "");
+        let mut record = HostRecord::default();
+        let hello = single(sent(&chat.start()));
+        let load = single(sent(&chat.from_cli(&j(&response(id(&hello), LOADS_ONLY)), &mut record, t0())));
+        assert_eq!("session/load", method(&load));
+        assert!(sent(&chat.from_cli(&j(&response(id(&load), &oc_config())), &mut record, t0())).is_empty());
+    }
+
+    #[test]
+    fn the_conversation_it_was_started_on_being_gone_starts_a_new_one_and_says_so() {
+        let mut chat = AcpChat::new("OpenCode", CWD, OC_OTHER, "", "", "");
+        let mut record = HostRecord::default();
+        let hello = single(sent(&chat.start()));
+        let load = single(sent(&chat.from_cli(&j(&response(id(&hello), OC_INIT)), &mut record, t0())));
+        assert_eq!("session/load", method(&load));
+        let failed = chat.from_cli(&j(&failure(id(&load), "Session not found")), &mut record, t0());
+        assert_eq!("session/new", method(&single(sent(&failed))));
+        let note = single(kept(&failed));
+        assert_eq!(
+            ("host", "stderr", "Could not resume that conversation: Session not found A new one was started."),
+            (ty(&note).as_str(), s(&note, "subtype").as_str(), s(&note, "text").as_str())
+        );
+        assert!(!has_kind(&failed, ChatEffectKind::Reset));
+        chat.from_cli(&j(&response(id(&single(sent(&failed))), &oc_new())), &mut record, t0());
+        assert_eq!(OC_ID, record.session_id);
+    }
+
+    #[test]
+    fn a_session_the_agent_would_not_open_is_asked_for_again_by_the_next_message_and_nothing_typed_is_lost() {
+        let mut chat = AcpChat::new("OpenCode", CWD, "", "", "", "");
+        let mut record = HostRecord::default();
+        let hello = single(sent(&chat.start()));
+        let create = single(sent(&chat.from_cli(&j(&response(id(&hello), OC_INIT)), &mut record, t0())));
+        assert!(chat.from_viewer(&j(&user_says("typed early")), &mut record, t0()).is_empty());
+        let failed = chat.from_cli(&j(&failure(id(&create), "Internal error: Internal service failure")), &mut record, t0());
+        assert!(sent(&failed).is_empty());
+        let note = single(kept(&failed));
+        assert_eq!(
+            ("host", "stderr", "OpenCode could not start a conversation: Internal error: Internal service failure Send a message to try again."),
+            (ty(&note).as_str(), s(&note, "subtype").as_str(), s(&note, "text").as_str())
+        );
+
+        let again = single(sent(&chat.from_viewer(&j(&user_says("hello?")), &mut record, t0())));
+        assert_eq!(("session/new", CWD), (method(&again).as_str(), s(&params(&again), "cwd").as_str()));
+        assert_ne!(id(&create), id(&again));
+        assert!(sent(&chat.from_viewer(&j(&user_says("still there?")), &mut record, t0())).is_empty());
+
+        let opened = chat.from_cli(&j(&response(id(&again), &oc_new())), &mut record, t0());
+        assert_eq!(OC_ID, record.session_id);
+        let first = single(sent(&opened));
+        assert_eq!(("session/prompt", "typed early"), (method(&first).as_str(), first_prompt_text(&first).as_str()));
+        let second = single(sent(&chat.from_cli(&j(&response(id(&first), &stopped("end_turn"))), &mut record, t0())));
+        assert_eq!("hello?", first_prompt_text(&second));
+        let third = single(sent(&chat.from_cli(&j(&response(id(&second), &stopped("end_turn"))), &mut record, t0())));
+        assert_eq!("still there?", first_prompt_text(&third));
+    }
+
+    #[test]
+    fn an_agent_that_cannot_load_gets_a_new_session_and_a_move_is_refused() {
+        let mut chat = AcpChat::new("OpenCode", CWD, OC_OTHER, "", "", "");
+        let mut record = HostRecord::default();
+        let hello = single(sent(&chat.start()));
+        let create = single(sent(&chat.from_cli(&j(&response(id(&hello), BARE_INIT)), &mut record, t0())));
+        assert_eq!("session/new", method(&create));
+        chat.from_cli(&j(&response(id(&create), &oc_new())), &mut record, t0());
+
+        let refused = single(chat.resume("r1", OC_THIRD, "viewer-a"));
+        assert_eq!((ChatEffectKind::Reply, "viewer-a"), (refused.kind, refused.tag.as_str()));
+        assert_eq!(("resumed", false, "OpenCode cannot reopen a conversation."), (ty(&of(&refused)).as_str(), flag(&of(&refused), "ok"), s(&of(&refused), "error").as_str()));
+        let listed_reply = single(chat.sessions("s1", "viewer-a"));
+        assert_eq!((ChatEffectKind::Reply, "viewer-a", 0), (listed_reply.kind, listed_reply.tag.as_str(), count(&of(&listed_reply), "sessions")));
+    }
+
+    #[test]
+    fn what_a_restarted_session_had_is_put_back_once_and_only_when_the_agent_offers_it() {
+        let (mut chat, mut record, opened) = open_with("OpenCode", "opencode/deepseek-v4.1-flash-free", "high", "plan", MB2);
+        let sets = sent(&opened);
+        for set_one in &sets {
+            assert_eq!(("session/set_config_option", OC_ID), (method(set_one).as_str(), s(&params(set_one), "sessionId").as_str()));
+        }
+        assert_eq!(
+            pairs(&[("model", "opencode/deepseek-v4.1-flash-free"), ("effort", "high"), ("mode", "plan")]),
+            sets.iter().map(|m| (s(&params(m), "configId"), s(&params(m), "value"))).collect::<Vec<_>>()
+        );
+
+        let taken = chat.from_cli(&j(&response(id(&sets[0]), &oc_config_with("opencode/deepseek-v4.1-flash-free", "default", "build"))), &mut record, t0());
+        assert!(passed(&taken).is_empty());
+        assert_eq!(strings(&["catalog", "settings"]), types(&frames(&taken)));
+        assert_eq!("opencode/deepseek-v4.1-flash-free", record.model);
+
+        let load = single(sent(&chat.resume("r1", OC_OTHER, "viewer-a")));
+        let loaded = chat.from_cli(&j(&response(id(&load), &oc_config())), &mut record, t0());
+        assert!(!sent(&loaded).iter().any(|m| method(m) == "session/set_config_option"));
+
+        let (_, _, agy) = open_with("Agy", "gemini-4-carbon", "high", "yolo", MB2);
+        let only_set = single(sent(&agy));
+        assert_eq!(("thought_level", "high"), (s(&params(&only_set), "configId").as_str(), s(&params(&only_set), "value").as_str()));
+    }
+
+    #[test]
+    fn a_restarted_session_reopened_by_load_is_put_back_after_the_load_answers() {
+        let mut chat = AcpChat::new("OpenCode", CWD, OC_ID, "opencode/deepseek-v4.1-flash-free", "default", "plan");
+        let mut record = HostRecord::default();
+        let hello = single(sent(&chat.start()));
+        let load = single(sent(&chat.from_cli(&j(&response(id(&hello), OC_INIT)), &mut record, t0())));
+        assert_eq!("session/load", method(&load));
+        assert!(chat.from_cli(&j(&update(OC_ID, &chunk_of("agent_message_chunk", "done", "msg_1d518aac6001wQC1v4NzTuijhq"))), &mut record, t0()).is_empty());
+        let loaded = chat.from_cli(&j(&response(id(&load), &oc_config())), &mut record, t0());
+        let sets: Vec<Value> = sent(&loaded).into_iter().filter(|m| method(m) != "session/list").collect();
+        for set_one in &sets {
+            assert_eq!(("session/set_config_option", OC_ID), (method(set_one).as_str(), s(&params(set_one), "sessionId").as_str()));
+        }
+        assert_eq!(pairs(&[("model", "opencode/deepseek-v4.1-flash-free"), ("mode", "plan")]), sets.iter().map(|m| (s(&params(m), "configId"), s(&params(m), "value"))).collect::<Vec<_>>());
+        assert!(has_kind(&loaded, ChatEffectKind::Reset));
+    }
+
+    #[test]
+    fn a_setting_a_viewer_picks_goes_to_the_agent_by_its_option_id_and_the_viewer_hears_how_it_went() {
+        let (mut chat, mut record, _) = open("OpenCode");
+        let model = chat.from_viewer(&j(&set("sd-set-1", r#"{"subtype":"set_model","model":"opencode/big-pickle"}"#)), &mut record, t0());
+        assert!(passed(&model).is_empty());
+        let asked = single(sent(&model));
+        assert_eq!(
+            ("session/set_config_option", OC_ID, "model", "opencode/big-pickle"),
+            (method(&asked).as_str(), s(&params(&asked), "sessionId").as_str(), s(&params(&asked), "configId").as_str(), s(&params(&asked), "value").as_str())
+        );
+        let done = chat.from_cli(&j(&response(id(&asked), &oc_config_with("opencode/big-pickle", "default", "build"))), &mut record, t0());
+        let told = single(passed(&done))["response"].clone();
+        assert_eq!(("success", "sd-set-1", "build"), (s(&told, "subtype").as_str(), s(&told, "request_id").as_str(), s(&told["response"], "mode").as_str()));
+        assert_eq!("opencode/big-pickle", s(&single_where(frames(&done), |f| ty(f) == "settings"), "model"));
+        assert_eq!("opencode/big-pickle", record.model);
+
+        let effort = single(sent(&chat.from_viewer(&j(&set("sd-set-2", r#"{"subtype":"apply_flag_settings","settings":{"effortLevel":"max"}}"#)), &mut record, t0())));
+        assert_eq!(("effort", "max"), (s(&params(&effort), "configId").as_str(), s(&params(&effort), "value").as_str()));
+        chat.from_cli(&j(&response(id(&effort), &oc_config_with("opencode/big-pickle", "max", "build"))), &mut record, t0());
+        assert_eq!("max", record.effort);
+
+        let mode = single(sent(&chat.from_viewer(&j(&set("sd-set-3", r#"{"subtype":"set_permission_mode","mode":"plan"}"#)), &mut record, t0())));
+        assert_eq!(("mode", "plan"), (s(&params(&mode), "configId").as_str(), s(&params(&mode), "value").as_str()));
+        let failed = chat.from_cli(&j(&failure(id(&mode), "agent plan is not available")), &mut record, t0());
+        let error = single(passed(&failed))["response"].clone();
+        assert_eq!(("error", "sd-set-3", "agent plan is not available"), (s(&error, "subtype").as_str(), s(&error, "request_id").as_str(), s(&error, "error").as_str()));
+        assert!(frames(&failed).is_empty());
+        assert_eq!("build", record.permission_mode);
+
+        for body in [r#"{"subtype":"set_permission_mode","mode":"bypassPermissions"}"#, r#"{"subtype":"set_max_thinking_tokens"}"#, r#"{"subtype":"set_model","model":""}"#] {
+            let refused = chat.from_viewer(&j(&set("sd-set-9", body)), &mut record, t0());
+            assert!(sent(&refused).is_empty());
+            let no = single(passed(&refused))["response"].clone();
+            assert_eq!(("error", "sd-set-9", "OpenCode has no such setting"), (s(&no, "subtype").as_str(), s(&no, "request_id").as_str(), s(&no, "error").as_str()));
+        }
+
+        let mut early = AcpChat::new("OpenCode", CWD, "", "", "", "");
+        early.start();
+        let before = early.from_viewer(&j(&set("sd-set-4", r#"{"subtype":"set_model","model":"opencode/big-pickle"}"#)), &mut HostRecord::default(), t0());
+        assert!(sent(&before).is_empty());
+        assert_eq!("error", s(&single(passed(&before))["response"], "subtype"));
+    }
+
+    #[test]
+    fn a_message_is_shown_as_sent_and_starts_a_turn_and_the_agents_echo_of_it_is_not_a_second_line() {
+        let (mut chat, mut record, _) = open("Agy");
+        let went = chat.from_viewer(&j(&user_says("Reply with exactly: ok")), &mut record, after(1.0));
+        let user = single(kept(&went));
+        assert_eq!(("user", "Reply with exactly: ok", true), (ty(&user).as_str(), said(&user).as_str(), flag(&user, "isReplay")));
+        assert!(s(&user, "uuid").starts_with("u-"));
+        let init = single(passed(&went));
+        assert_eq!(
+            ("system", "init", AGY_ID, "gemini-4-carbon", "default"),
+            (ty(&init).as_str(), s(&init, "subtype").as_str(), s(&init, "session_id").as_str(), s(&init, "model").as_str(), s(&init, "permissionMode").as_str())
+        );
+        let asked = single(sent(&went));
+        assert_eq!(("session/prompt", AGY_ID), (method(&asked).as_str(), s(&params(&asked), "sessionId").as_str()));
+        assert_eq!(pairs(&[("text", "Reply with exactly: ok")]), items(&params(&asked), "prompt").iter().map(|b| (s(b, "type"), s(b, "text"))).collect::<Vec<_>>());
+        assert_eq!(("busy", "UserPromptSubmit", Some(after(1.0))), (record.agent_status.as_str(), record.last_event.as_str(), record.status_at));
+        assert_eq!(("title", "Reply with exactly: ok"), (ty(&single(frames(&went))).as_str(), s(&single(frames(&went)), "title").as_str()));
+
+        assert!(chat.from_cli(&j(&update(AGY_ID, &chunk_of("user_message_chunk", "Reply with exactly: ok", ""))), &mut record, t0()).is_empty());
+        let named = chat.from_cli(&j(&update(AGY_ID, r#"{"sessionUpdate":"session_info_update","title":"Ok Reply Test"}"#)), &mut record, t0());
+        assert_eq!("Ok Reply Test", s(&single(frames(&named)), "title"));
+        assert_eq!("Ok Reply Test", record.title);
+
+        let words = chat.from_cli(&j(&update(AGY_ID, &chunk_of("agent_message_chunk", "ok", ""))), &mut record, t0());
+        assert!(kept(&words).is_empty());
+        let live = passed(&words);
+        assert_eq!(strings(&["content_block_start", "content_block_delta"]), event_types(&live));
+        assert_eq!(
+            ("text", "text_delta", "ok"),
+            (s(&live[0]["event"]["content_block"], "type").as_str(), s(&live[1]["event"]["delta"], "type").as_str(), s(&live[1]["event"]["delta"], "text").as_str())
+        );
+
+        let end = chat.from_cli(&j(&response(id(&asked), &stopped("end_turn"))), &mut record, after(5.0));
+        let ended = kept(&end);
+        assert_eq!(strings(&["assistant", "result"]), types(&ended));
+        assert_eq!("ok", said(&ended[0]));
+        assert_eq!(("success", false, ""), (s(&ended[1], "subtype").as_str(), flag(&ended[1], "is_error"), s(&ended[1], "result").as_str()));
+        assert_eq!(("idle", "Stop", Some(after(5.0))), (record.agent_status.as_str(), record.last_event.as_str(), record.status_at));
+    }
+
+    #[test]
+    fn messages_typed_before_the_session_opens_or_during_a_turn_wait_and_go_in_order() {
+        let mut chat = AcpChat::new("OpenCode", CWD, "", "", "", "");
+        let mut record = HostRecord::default();
+        let hello = single(sent(&chat.start()));
+        assert!(chat.from_viewer(&j(&user_says("early")), &mut record, t0()).is_empty());
+        let create = single(sent(&chat.from_cli(&j(&response(id(&hello), OC_INIT)), &mut record, t0())));
+        let opened = chat.from_cli(&j(&response(id(&create), &oc_new())), &mut record, t0());
+        let first = single(sent(&opened));
+        assert_eq!(("session/prompt", "early"), (method(&first).as_str(), first_prompt_text(&first).as_str()));
+        assert_eq!("early", said(&single(kept(&opened))));
+
+        assert!(chat.from_viewer(&j(&user_says("second")), &mut record, t0()).is_empty());
+        assert!(chat.from_viewer(&j(&user_says("third")), &mut record, t0()).is_empty());
+        let ended = chat.from_cli(&j(&response(id(&first), &stopped("end_turn"))), &mut record, t0());
+        assert_eq!(strings(&["result", "user"]), types(&kept(&ended)));
+        let next = single(sent(&ended));
+        assert_eq!("second", first_prompt_text(&next));
+        assert_eq!("busy", record.agent_status);
+        let last = single(sent(&chat.from_cli(&j(&response(id(&next), &stopped("end_turn"))), &mut record, t0())));
+        assert_eq!("third", first_prompt_text(&last));
+        assert!(sent(&chat.from_cli(&j(&response(id(&last), &stopped("end_turn"))), &mut record, t0())).is_empty());
+        assert_eq!("idle", record.agent_status);
+    }
+
+    #[test]
+    fn a_picture_goes_to_the_agent_with_its_bytes_and_is_shown_without_them() {
+        let (mut chat, mut record, _) = open("OpenCode");
+        let line = j(r#"{"type":"user","message":{"role":"user","content":[{"type":"text","text":"what is this"},{"type":"image","source":{"type":"base64","media_type":"image/png","data":"QUJD"}}]}}"#);
+        let went = chat.from_viewer(&line, &mut record, t0());
+        let blocks = params(&single(sent(&went)))["prompt"].clone();
+        assert_eq!(2, blocks.as_array().expect("prompt is an array").len());
+        assert_eq!(("text", "what is this"), (s(&blocks[0], "type").as_str(), s(&blocks[0], "text").as_str()));
+        assert_eq!(("image", "image/png", "QUJD"), (s(&blocks[1], "type").as_str(), s(&blocks[1], "mimeType").as_str(), s(&blocks[1], "data").as_str()));
+        let shown = single(kept(&went))["message"]["content"].clone();
+        assert_eq!(("text", "what is this"), (s(&shown[0], "type").as_str(), s(&shown[0], "text").as_str()));
+        let picture = shown[1]["source"].clone();
+        assert_eq!(("image", "image/png", "", 4), (s(&shown[1], "type").as_str(), s(&picture, "media_type").as_str(), s(&picture, "data").as_str(), int(&picture, "omitted")));
+
+        chat.from_cli(&j(&response(id(&single(sent(&went))), &stopped("end_turn"))), &mut record, t0());
+        let only_picture = j(r#"{"type":"user","message":{"role":"user","content":[{"type":"image","source":{"type":"base64","media_type":"image/jpeg","data":"/9j/"}}]}}"#);
+        let image = single(items(&params(&single(sent(&chat.from_viewer(&only_picture, &mut record, t0())))), "prompt"));
+        assert_eq!(("image", "image/jpeg"), (s(&image, "type").as_str(), s(&image, "mimeType").as_str()));
+        assert!(chat.from_viewer(&j(&user_says("")), &mut record, t0()).is_empty());
+    }
+
+    #[test]
+    fn a_pdf_is_saved_to_disk_for_the_agent_and_shown_as_a_document_block() {
+        use base64::Engine;
+        let temp = tempfile::tempdir().expect("a temporary folder");
+        let attach_dir = temp.path().join("sd-acp-pdf");
+        let mut chat = AcpChat::new("Agy", CWD, "", "", "", "").with_attachments_dir(attach_dir);
+        let mut record = HostRecord::default();
+        let hello = single(sent(&chat.start()));
+        let create = single(sent(&chat.from_cli(&j(&response(id(&hello), AGY_INIT)), &mut record, t0())));
+        chat.from_cli(&j(&response(id(&create), &agy_new())), &mut record, t0());
+
+        let b64 = base64::engine::general_purpose::STANDARD.encode("%PDF-1.4\nhello".as_bytes());
+        let line = j(&r#"{"type":"user","message":{"role":"user","content":[{"type":"text","text":"summarize"},{"type":"document","title":"q4/report.pdf","source":{"type":"base64","media_type":"application/pdf","data":"DATA"}}]}}"#.replace("DATA", &b64));
+        let went = chat.from_viewer(&line, &mut record, t0());
+
+        let blocks = params(&single(sent(&went)))["prompt"].clone();
+        assert_eq!(2, blocks.as_array().expect("prompt is an array").len());
+        assert_eq!(("text", "summarize"), (s(&blocks[0], "type").as_str(), s(&blocks[0], "text").as_str()));
+        let ref_text = s(&blocks[1], "text");
+        let lead = "[Attached PDF: report.pdf -> ";
+        assert!(ref_text.starts_with(lead), "{ref_text}");
+        let rest = &ref_text[lead.len()..];
+        let saved_path = &rest[..rest.len() - rest.chars().last().expect("a path and a closing mark").len_utf8()];
+        assert!(std::path::Path::new(saved_path).is_file(), "{saved_path}");
+        assert_eq!("%PDF-1.4\nhello", std::fs::read_to_string(saved_path).unwrap());
+
+        let shown = single(kept(&went))["message"]["content"].clone();
+        assert_eq!(("text", "summarize"), (s(&shown[0], "type").as_str(), s(&shown[0], "text").as_str()));
+        assert_eq!(
+            ("document", "report.pdf", "application/pdf", ""),
+            (s(&shown[1], "type").as_str(), s(&shown[1], "title").as_str(), s(&shown[1]["source"], "media_type").as_str(), s(&shown[1]["source"], "data").as_str())
+        );
+    }
+
+    #[test]
+    fn chunks_of_one_message_land_as_one_line_when_another_kind_or_message_follows_and_at_the_end_of_the_turn() {
+        let (mut chat, mut record, _) = open("OpenCode");
+        let turn = prompt(&mut chat, &mut record, "Count from 1 to 400, one number per line, nothing else.");
+        const THOUGHT: &str = "msg_1d51989af001lMH5gFDtAlRZZH:reasoning:0";
+        const REPLY: &str = "msg_1d51989af001lMH5gFDtAlRZZH";
+        const NEXT: &str = "msg_1d5199eeb001FD0QopL6Xm58tU";
+
+        let first = chat.from_cli(&j(&update(OC_ID, &chunk_of("agent_thought_chunk", "The user wants 1 to 400, one number per line. Just output it", THOUGHT))), &mut record, t0());
+        assert!(kept(&first).is_empty());
+        let live = passed(&first);
+        assert_eq!(strings(&["content_block_start", "content_block_delta"]), event_types(&live));
+        assert_eq!("thinking", s(&live[0]["event"]["content_block"], "type"));
+        assert_eq!(
+            ("thinking_delta", "The user wants 1 to 400, one number per line. Just output it"),
+            (s(&live[1]["event"]["delta"], "type").as_str(), s(&live[1]["event"]["delta"], "thinking").as_str())
+        );
+        let more = chat.from_cli(&j(&update(OC_ID, &chunk_of("agent_thought_chunk", ". That's a lot of tokens but fine.\n\n", THOUGHT))), &mut record, t0());
+        assert_eq!(strings(&["content_block_delta"]), event_types(&passed(&more)));
+        assert!(kept(&more).is_empty());
+
+        let told = chat.from_cli(&j(&update(OC_ID, &chunk_of("agent_message_chunk", "1\n2\n3\n", REPLY))), &mut record, t0());
+        let thinking = single(kept(&told));
+        assert_eq!(("assistant", format!("{THOUGHT}:t").as_str(), "thinking"), (ty(&thinking).as_str(), s(&thinking, "uuid").as_str(), s(&block(&thinking), "type").as_str()));
+        assert_eq!("The user wants 1 to 400, one number per line. Just output it. That's a lot of tokens but fine.", s(&block(&thinking), "thinking"));
+        assert_eq!("text", s(&passed(&told)[0]["event"]["content_block"], "type"));
+        assert!(kept(&chat.from_cli(&j(&update(OC_ID, &chunk_of("agent_message_chunk", "4", REPLY))), &mut record, t0())).is_empty());
+
+        let another = single(kept(&chat.from_cli(&j(&update(OC_ID, &chunk_of("agent_message_chunk", "note.txt", NEXT))), &mut record, t0())));
+        assert_eq!((REPLY, "1\n2\n3\n4"), (s(&another, "uuid").as_str(), said(&another).as_str()));
+        let end = kept(&chat.from_cli(&j(&response(id(&turn), &stopped("end_turn"))), &mut record, t0()));
+        assert_eq!(strings(&["assistant", "result"]), types(&end));
+        assert_eq!((NEXT, "note.txt"), (s(&end[0], "uuid").as_str(), said(&end[0]).as_str()));
+
+        let (mut agy, mut agy_record, _) = open("Agy");
+        let agy_turn = prompt(&mut agy, &mut agy_record, "Count");
+        assert!(kept(&agy.from_cli(&j(&update(AGY_ID, &chunk_of("agent_message_chunk", "1\n2\n", ""))), &mut agy_record, t0())).is_empty());
+        assert!(kept(&agy.from_cli(&j(&update(AGY_ID, &chunk_of("agent_message_chunk", "3", ""))), &mut agy_record, t0())).is_empty());
+        let whole = kept(&agy.from_cli(&j(&response(id(&agy_turn), &stopped("end_turn"))), &mut agy_record, t0()));
+        assert_eq!(strings(&["assistant", "result"]), types(&whole));
+        assert_eq!("1\n2\n3", said(&whole[0]));
+    }
+
+    #[test]
+    fn open_codes_calls_show_once_they_run_and_each_result_lands_once() {
+        let (mut chat, mut record, _) = open("OpenCode");
+        prompt(&mut chat, &mut record, "Do these in order, one tool call each.");
+        chat.from_cli(&j(&update(OC_ID, &chunk_of("agent_message_chunk", "I'll do these three steps in order.", "msg_1d5188c24001bKuq4rxATpy9ex"))), &mut record, t0());
+
+        let announced = kept(&chat.from_cli(&j(&update(OC_ID, OC_SHELL_PENDING)), &mut record, t0()));
+        assert_eq!(strings(&["assistant"]), types(&announced));
+        assert_eq!("text", s(&block(&announced[0]), "type"));
+        let running = single(kept(&chat.from_cli(&j(&update(OC_ID, OC_SHELL_RUNNING)), &mut record, t0())));
+        assert_eq!(
+            ("tool_use", "call_b9ca73159a9d4bf9862d79cc", "Shell", "echo acp-lab-one"),
+            (s(&block(&running), "type").as_str(), s(&block(&running), "id").as_str(), s(&block(&running), "name").as_str(), s(&block(&running)["input"], "command").as_str())
+        );
+        let input = block(&running)["input"].as_object().expect("input is an object").clone();
+        assert_eq!("command", single(input.keys().cloned().collect::<Vec<_>>()));
+        assert_eq!("Shell", record.last_tool);
+        assert!(chat.from_cli(&j(&update(OC_ID, OC_SHELL_RUNNING)), &mut record, t0()).is_empty());
+        let result = single(kept(&chat.from_cli(&j(&update(OC_ID, OC_SHELL_DONE)), &mut record, t0())));
+        assert_eq!(("user", "call_b9ca73159a9d4bf9862d79cc:r"), (ty(&result).as_str(), s(&result, "uuid").as_str()));
+        assert_eq!(
+            ("tool_result", "call_b9ca73159a9d4bf9862d79cc", "acp-lab-one\n", false),
+            (s(&block(&result), "type").as_str(), s(&block(&result), "tool_use_id").as_str(), s(&block(&result), "content").as_str(), flag(&block(&result), "is_error"))
+        );
+        assert!(chat.from_cli(&j(&update(OC_ID, OC_SHELL_DONE)), &mut record, t0()).is_empty());
+
+        assert!(chat.from_cli(&j(&update(OC_ID, OC_WRITE_PENDING)), &mut record, t0()).is_empty());
+        let write = block(&single(kept(&chat.from_cli(&j(&update(OC_ID, OC_WRITE_RUNNING)), &mut record, t0()))));
+        assert_eq!(("Edit", r"C:\Temp\acplab\ws\note.txt", "alpha\n"), (s(&write, "name").as_str(), s(&write["input"], "file_path").as_str(), s(&write["input"], "content").as_str()));
+        assert_eq!("Created file successfully: note.txt", s(&block(&single(kept(&chat.from_cli(&j(&update(OC_ID, OC_WRITE_DONE)), &mut record, t0())))), "content"));
+
+        assert!(chat.from_cli(&j(&update(OC_ID, OC_EDIT_PENDING)), &mut record, t0()).is_empty());
+        let edit = block(&single(kept(&chat.from_cli(&j(&update(OC_ID, OC_EDIT_RUNNING)), &mut record, t0()))))["input"].clone();
+        assert_eq!((r"C:\Temp\acplab\ws\note.txt", "alpha", "beta"), (s(&edit, "file_path").as_str(), s(&edit, "old_string").as_str(), s(&edit, "new_string").as_str()));
+        let edited = block(&single(kept(&chat.from_cli(&j(&update(OC_ID, OC_EDIT_DONE)), &mut record, t0()))));
+        assert_eq!(("Edited note.txt (1 replacement)", false), (s(&edited, "content").as_str(), flag(&edited, "is_error")));
+    }
+
+    #[test]
+    fn a_call_that_failed_or_exited_non_zero_is_an_error() {
+        let (mut chat, mut record, _) = open("OpenCode");
+        prompt(&mut chat, &mut record, "Run the shell command: echo ask-two. Then reply with exactly: ran");
+        chat.from_cli(
+            &j(&update(OC_ID, r#"{"sessionUpdate":"tool_call_update","toolCallId":"call_a6d68bfc353142359b6fbb5f","status":"in_progress","kind":"execute","title":"echo ask-two","locations":[{"path":"C:/Temp/acplab/ws-ask"}],"rawInput":{"command":"echo ask-two","cwd":"C:/Temp/acplab/ws-ask"}}"#)),
+            &mut record,
+            t0(),
+        );
+        let declined = block(&single(kept(&chat.from_cli(&j(&update(OC_ID, OC_DECLINED)), &mut record, t0()))));
+        assert_eq!(("The user declined this tool call", true), (s(&declined, "content").as_str(), flag(&declined, "is_error")));
+
+        chat.from_cli(&j(&update(OC_ID, OC_SHELL_RUNNING)), &mut record, t0());
+        let exited = block(&single(kept(&chat.from_cli(&j(&update(OC_ID, &OC_SHELL_DONE.replace(r#""exit":0"#, r#""exit":1"#))), &mut record, t0()))));
+        assert!(flag(&exited, "is_error"));
+
+        let (mut agy, mut agy_record, _) = open("Agy");
+        prompt(&mut agy, &mut agy_record, "Run it");
+        agy.from_cli(&j(&update(AGY_ID, AGY_RUN)), &mut agy_record, t0());
+        let agy_exit = block(&single(kept(&agy.from_cli(&j(&update(AGY_ID, &AGY_RUN_DONE.replace(r#""exit_code":0"#, r#""exit_code":2"#))), &mut agy_record, t0()))));
+        assert!(flag(&agy_exit, "is_error"));
+    }
+
+    fn a_command_with_nothing_said_about_it_is_shown_by_the_command_alone(summary: &str) {
+        let (mut chat, mut record, _) = open("Agy");
+        prompt(&mut chat, &mut record, "Run it.");
+        let run = block(&single(kept(&chat.from_cli(&j(&update(AGY_ID, &AGY_RUN.replace(r#""toolSummary":"Echo acp-lab-one""#, summary))), &mut record, t0()))));
+        assert_eq!("echo acp-lab-one", s(&run["input"], "command"));
+        assert!(run["input"].get("summary").is_none());
+    }
+
+    #[test]
+    fn a_command_with_nothing_said_about_it_is_shown_by_the_command_alone_empty_summary() {
+        a_command_with_nothing_said_about_it_is_shown_by_the_command_alone(r#""toolSummary":"""#);
+    }
+
+    #[test]
+    fn a_command_with_nothing_said_about_it_is_shown_by_the_command_alone_blank_summary() {
+        a_command_with_nothing_said_about_it_is_shown_by_the_command_alone(r#""toolSummary":"   ""#);
+    }
+
+    #[test]
+    fn a_command_with_nothing_said_about_it_is_shown_by_the_command_alone_no_summary() {
+        a_command_with_nothing_said_about_it_is_shown_by_the_command_alone(r#""other":1"#);
+    }
+
+    #[test]
+    fn antigravitys_calls_are_read_by_meaning_from_its_own_input_names() {
+        let (mut chat, mut record, _) = open("Agy");
+        prompt(&mut chat, &mut record, "Do these in order, one tool call each.");
+        let run = block(&single(kept(&chat.from_cli(&j(&update(AGY_ID, AGY_RUN)), &mut record, t0()))));
+        assert_eq!(("Shell", "echo acp-lab-one"), (s(&run, "name").as_str(), s(&run["input"], "command").as_str()));
+        assert_eq!("Echo acp-lab-one", s(&run["input"], "summary"));
+        assert_eq!("tool_result", s(&block(&single(kept(&chat.from_cli(&j(&update(AGY_ID, AGY_RUN_DONE)), &mut record, t0())))), "type"));
+        let write = block(&single(kept(&chat.from_cli(&j(&update(AGY_ID, AGY_WRITE)), &mut record, t0()))));
+        assert_eq!(("Edit", r"C:\Temp\acplab\ws\note.txt", "alpha\n"), (s(&write, "name").as_str(), s(&write["input"], "file_path").as_str(), s(&write["input"], "content").as_str()));
+        let edit = block(&single(kept(&chat.from_cli(&j(&update(AGY_ID, AGY_EDIT)), &mut record, t0()))))["input"].clone();
+        assert_eq!((r"C:\Temp\acplab\ws\note.txt", "alpha", "beta"), (s(&edit, "file_path").as_str(), s(&edit, "old_string").as_str(), s(&edit, "new_string").as_str()));
+    }
+
+    #[test]
+    fn antigravitys_command_output_is_shown_without_the_header_it_wraps_it_in() {
+        let (mut chat, mut record, _) = open("Agy");
+        prompt(&mut chat, &mut record, "Run the shell command: echo acp-lab-one");
+        chat.from_cli(&j(&update(AGY_ID, AGY_RUN)), &mut record, t0());
+        let result = block(&single(kept(&chat.from_cli(&j(&update(AGY_ID, AGY_RUN_DONE)), &mut record, t0()))));
+        assert_eq!(("acp-lab-one\r\n", false), (s(&result, "content").as_str(), flag(&result, "is_error")));
+    }
+
+    #[test]
+    fn an_edit_known_only_by_its_diff_is_read_from_the_diff_and_a_new_file_has_no_old_text() {
+        let (mut chat, mut record, _) = open("OpenCode");
+        prompt(&mut chat, &mut record, "Create ask.txt containing alpha");
+        let recorded = kept(&chat.from_cli(&j(&OC_ASK_WRITE.replace("@SID@", OC_ID)), &mut record, t0()));
+        let shown = block(recorded.iter().find(|l| ty(l) == "assistant").expect("an assistant line"));
+        assert_eq!(("Edit", r"C:\Temp\acplab\ws-ask\ask.txt", "alpha\n"), (s(&shown, "name").as_str(), s(&shown["input"], "file_path").as_str(), s(&shown["input"], "content").as_str()));
+
+        let (mut diff_only, mut diff_record, _) = open("OpenCode");
+        prompt(&mut diff_only, &mut diff_record, "Create ask.txt containing alpha");
+        let without_input = OC_ASK_WRITE.replace("@SID@", OC_ID).replace(r#""rawInput":{"path":"C:\\Temp\\acplab\\ws-ask\\ask.txt","content":"alpha\n"},"#, "");
+        assert!(!without_input.contains("rawInput"));
+        let asked = kept(&diff_only.from_cli(&j(&without_input), &mut diff_record, t0()));
+        let input = block(asked.iter().find(|l| ty(l) == "assistant").expect("an assistant line"))["input"].clone();
+        assert_eq!((r"C:\Temp\acplab\ws-ask\ask.txt", "", "alpha\n"), (s(&input, "file_path").as_str(), s(&input, "old_string").as_str(), s(&input, "new_string").as_str()));
+        assert_eq!("Edit", s(&single_where(asked, |l| ty(l) == "control_request")["request"], "tool_name"));
+    }
+
+    fn a_call_is_named_by_its_kind_else_by_the_agents_name_for_it(kind: &str, name: &str, title: &str, shown: &str) {
+        let (mut chat, mut record, _) = open("OpenCode");
+        prompt(&mut chat, &mut record, "go");
+        let call = json!({ "sessionUpdate": "tool_call", "toolCallId": "call_kind", "name": name, "title": title, "kind": kind, "status": "in_progress", "rawInput": {} }).to_string();
+        assert_eq!(shown, s(&block(&single(kept(&chat.from_cli(&j(&update(OC_ID, &call)), &mut record, t0())))), "name"));
+    }
+
+    #[test]
+    fn a_call_is_named_by_its_kind_else_by_the_agents_name_for_it_read() {
+        a_call_is_named_by_its_kind_else_by_the_agents_name_for_it("read", "read", "read", "Read");
+    }
+
+    #[test]
+    fn a_call_is_named_by_its_kind_else_by_the_agents_name_for_it_search() {
+        a_call_is_named_by_its_kind_else_by_the_agents_name_for_it("search", "grep", "grep", "Search");
+    }
+
+    #[test]
+    fn a_call_is_named_by_its_kind_else_by_the_agents_name_for_it_fetch() {
+        a_call_is_named_by_its_kind_else_by_the_agents_name_for_it("fetch", "webfetch", "webfetch", "Fetch");
+    }
+
+    #[test]
+    fn a_call_is_named_by_its_kind_else_by_the_agents_name_for_it_think() {
+        a_call_is_named_by_its_kind_else_by_the_agents_name_for_it("think", "", "", "Think");
+    }
+
+    #[test]
+    fn a_call_is_named_by_its_kind_else_by_the_agents_name_for_it_delete() {
+        a_call_is_named_by_its_kind_else_by_the_agents_name_for_it("delete", "", "", "Delete");
+    }
+
+    #[test]
+    fn a_call_is_named_by_its_kind_else_by_the_agents_name_for_it_move() {
+        a_call_is_named_by_its_kind_else_by_the_agents_name_for_it("move", "", "", "Move");
+    }
+
+    #[test]
+    fn a_call_is_named_by_its_kind_else_by_the_agents_name_for_it_other_glob() {
+        a_call_is_named_by_its_kind_else_by_the_agents_name_for_it("other", "glob", "glob", "Glob");
+    }
+
+    #[test]
+    fn a_call_is_named_by_its_kind_else_by_the_agents_name_for_it_other_titled() {
+        a_call_is_named_by_its_kind_else_by_the_agents_name_for_it("other", "", "Find the notes", "Find the notes");
+    }
+
+    #[test]
+    fn a_call_is_named_by_its_kind_else_by_the_agents_name_for_it_nothing() {
+        a_call_is_named_by_its_kind_else_by_the_agents_name_for_it("", "", "", "Tool");
+    }
+
+    #[test]
+    fn antigravitys_permission_request_reaches_the_viewers_and_their_answer_names_its_own_option() {
+        let (mut chat, mut record, _) = open("Agy");
+        prompt(&mut chat, &mut record, "Run the shell command: echo acp-lab-one");
+        chat.from_cli(&j(&update(AGY_ID, AGY_RUN)), &mut record, t0());
+        chat.from_cli(
+            &j(&update(AGY_ID, &AGY_RUN.replace(r#""status":"in_progress""#, r#""status":"pending""#).replace(r#""sessionUpdate":"tool_call""#, r#""sessionUpdate":"tool_call_update""#))),
+            &mut record,
+            t0(),
+        );
+
+        let asked = chat.from_cli(&j(&agy_asking("1")), &mut record, after(2.0));
+        assert!(sent(&asked).is_empty());
+        let request = single(kept(&asked));
+        let r = request["request"].clone();
+        assert_eq!(
+            ("control_request", "acp-1", "can_use_tool", "Shell", "call_1797129992166531750", "echo acp-lab-one"),
+            (ty(&request).as_str(), s(&request, "request_id").as_str(), s(&r, "subtype").as_str(), s(&r, "tool_name").as_str(), s(&r, "tool_use_id").as_str(), s(&r["input"], "command").as_str())
+        );
+        assert_eq!(0, count(&r, "permission_suggestions"));
+        assert_eq!(
+            ("waiting", "PermissionRequest", "Shell", Some(after(2.0))),
+            (record.agent_status.as_str(), record.last_event.as_str(), record.last_tool.as_str(), record.status_at)
+        );
+
+        let allowed = chat.from_viewer(&j(&reply_to("acp-1", r#"{"behavior":"allow","updatedInput":{}}"#)), &mut record, t0());
+        assert_eq!(r#"{"jsonrpc":"2.0","id":"1","result":{"outcome":{"outcome":"selected","optionId":"allow"}}}"#, single(raw_sent(&allowed)));
+        assert_eq!(("control_response", "acp-1"), (ty(&single(kept(&allowed))).as_str(), s(&single(kept(&allowed))["response"], "request_id").as_str()));
+        assert_eq!("busy", record.agent_status);
+        assert!(chat.from_viewer(&j(&reply_to("acp-1", r#"{"behavior":"allow"}"#)), &mut record, t0()).is_empty());
+        assert!(chat.from_viewer(&j(&reply_to("acp-99", r#"{"behavior":"allow"}"#)), &mut record, t0()).is_empty());
+
+        chat.from_cli(&j(&agy_asking("2")), &mut record, t0());
+        assert_eq!(
+            r#"{"jsonrpc":"2.0","id":"2","result":{"outcome":{"outcome":"selected","optionId":"deny"}}}"#,
+            single(raw_sent(&chat.from_viewer(&j(&reply_to("acp-2", r#"{"behavior":"deny","message":"no"}"#)), &mut record, t0())))
+        );
+        chat.from_cli(&j(&agy_asking("3")), &mut record, t0());
+        assert_eq!(
+            r#"{"jsonrpc":"2.0","id":"3","result":{"outcome":{"outcome":"selected","optionId":"allow"}}}"#,
+            single(raw_sent(&chat.from_viewer(&j(&reply_to("acp-3", r#"{"behavior":"allow","updatedPermissions":[{"type":"addRules"}]}"#)), &mut record, t0())))
+        );
+    }
+
+    #[test]
+    fn an_always_from_an_agent_not_known_to_keep_it_is_offered_for_the_session() {
+        let (mut chat, mut record, _) = open("Agy");
+        prompt(&mut chat, &mut record, "Do these in order, one tool call each.");
+        let asked = single_where(kept(&chat.from_cli(&j(&oc_asking(0, "call_23c1050025b94e628e200a89", "echo ask-lab-one", AGY_ID)), &mut record, t0())), |l| ty(l) == "control_request");
+        assert_eq!("session", s(&single(items(&asked["request"], "permission_suggestions")), "destination"));
+    }
+
+    #[test]
+    fn open_codes_permission_request_offers_always_for_the_folder_and_each_answer_picks_the_option_of_its_kind() {
+        let (mut chat, mut record, _) = open("OpenCode");
+        prompt(&mut chat, &mut record, "Do these in order, one tool call each.");
+        const CALL: &str = "call_23c1050025b94e628e200a89";
+        chat.from_cli(&j(&update(OC_ID, &oc_run(CALL, "echo ask-lab-one"))), &mut record, t0());
+        let asked = single(kept(&chat.from_cli(&j(&oc_asking(0, CALL, "echo ask-lab-one", OC_ID)), &mut record, t0())));
+        assert_eq!("acp-0", s(&asked, "request_id"));
+        let remember = single(items(&asked["request"], "permission_suggestions"));
+        assert_eq!(
+            ("addRules", "allow", "localSettings", ""),
+            (s(&remember, "type").as_str(), s(&remember, "behavior").as_str(), s(&remember, "destination").as_str(), s(&single(items(&remember, "rules")), "toolName").as_str())
+        );
+        assert_eq!(
+            r#"{"jsonrpc":"2.0","id":0,"result":{"outcome":{"outcome":"selected","optionId":"once"}}}"#,
+            single(raw_sent(&chat.from_viewer(&j(&reply_to("acp-0", r#"{"behavior":"allow","updatedInput":{}}"#)), &mut record, t0())))
+        );
+
+        chat.from_cli(&j(&oc_asking(1, "call_00_EdU22LcwIgSzhONPHAUF6900", "echo ask-four", OC_ID)), &mut record, t0());
+        assert_eq!(
+            r#"{"jsonrpc":"2.0","id":1,"result":{"outcome":{"outcome":"selected","optionId":"always"}}}"#,
+            single(raw_sent(&chat.from_viewer(
+                &j(&reply_to("acp-1", r#"{"behavior":"allow","updatedPermissions":[{"type":"addRules","rules":[{"toolName":""}],"behavior":"allow","destination":"localSettings"}]}"#)),
+                &mut record,
+                t0()
+            )))
+        );
+
+        chat.from_cli(&j(&oc_asking(2, "call_a6d68bfc353142359b6fbb5f", "echo ask-two", OC_ID)), &mut record, t0());
+        assert_eq!(
+            r#"{"jsonrpc":"2.0","id":2,"result":{"outcome":{"outcome":"selected","optionId":"reject"}}}"#,
+            single(raw_sent(&chat.from_viewer(&j(&reply_to("acp-2", r#"{"behavior":"deny","message":"no"}"#)), &mut record, t0())))
+        );
+    }
+
+    #[test]
+    fn a_permission_request_without_a_call_is_called_off_and_anything_else_asked_is_not_handled() {
+        let (mut chat, mut record, _) = open("OpenCode");
+        prompt(&mut chat, &mut record, "go");
+        let bare = chat.from_cli(
+            &j(&r#"{"jsonrpc":"2.0","id":5,"method":"session/request_permission","params":{"sessionId":"@SID@","options":[{"optionId":"once","kind":"allow_once","name":"Allow once"}]}}"#.replace("@SID@", OC_ID)),
+            &mut record,
+            t0(),
+        );
+        assert_eq!(r#"{"jsonrpc":"2.0","id":5,"result":{"outcome":{"outcome":"cancelled"}}}"#, single(raw_sent(&bare)));
+        assert!(kept(&bare).is_empty());
+        assert_eq!("busy", record.agent_status);
+
+        let other = chat.from_cli(
+            &j(&r#"{"jsonrpc":"2.0","id":"rd-1","method":"fs/read_text_file","params":{"sessionId":"@SID@","path":"C:\\Temp\\acplab\\ws\\note.txt"}}"#.replace("@SID@", OC_ID)),
+            &mut record,
+            t0(),
+        );
+        let no = single(sent(&other));
+        assert_eq!(("rd-1", -32601), (s(&no, "id").as_str(), int(&no["error"], "code")));
+        assert!(s(&no["error"], "message").contains("fs/read_text_file"));
+        assert!(kept(&other).is_empty());
+    }
+
+    #[test]
+    fn a_permission_request_for_another_session_is_called_off() {
+        let (mut chat, mut record, _) = open("OpenCode");
+        prompt(&mut chat, &mut record, "go");
+        let elsewhere = chat.from_cli(&j(&oc_asking(6, "call_23c1050025b94e628e200a89", "echo ask-lab-one", OC_OTHER)), &mut record, t0());
+        assert_eq!(r#"{"jsonrpc":"2.0","id":6,"result":{"outcome":{"outcome":"cancelled"}}}"#, single(raw_sent(&elsewhere)));
+        assert!(kept(&elsewhere).is_empty());
+        assert_eq!("busy", record.agent_status);
+    }
+
+    #[test]
+    fn a_call_that_runs_while_its_question_is_open_closes_the_question() {
+        let (mut chat, mut record, _) = open("OpenCode");
+        prompt(&mut chat, &mut record, "Run the shell command: echo ask-four. Then, as a separate tool call, run the shell command: echo ask-five.");
+        const CALL: &str = "call_00_xkxvj92386fr6thcbdq1lpak";
+        chat.from_cli(&j(&update(OC_ID, &oc_run(CALL, "echo ask-five"))), &mut record, t0());
+        chat.from_cli(&j(&oc_asking(1, CALL, "echo ask-five", OC_ID)), &mut record, t0());
+        assert_eq!("waiting", record.agent_status);
+
+        let ran = chat.from_cli(&j(&update(OC_ID, &oc_ran(CALL, "ask-five"))), &mut record, t0());
+        assert_eq!(r#"{"jsonrpc":"2.0","id":1,"result":{"outcome":{"outcome":"selected","optionId":"once"}}}"#, single(raw_sent(&ran)));
+        let closed = kept(&ran);
+        assert_eq!(strings(&["control_cancel_request", "user"]), types(&closed));
+        assert_eq!("acp-1", s(&closed[0], "request_id"));
+        assert_eq!("ask-five\n", s(&block(&closed[1]), "content"));
+        assert_eq!("busy", record.agent_status);
+        assert!(chat.from_viewer(&j(&reply_to("acp-1", r#"{"behavior":"allow"}"#)), &mut record, t0()).is_empty());
+
+        const DECLINED: &str = "call_a6d68bfc353142359b6fbb5f";
+        chat.from_cli(&j(&oc_asking(2, DECLINED, "echo ask-two", OC_ID)), &mut record, t0());
+        let failed = chat.from_cli(&j(&update(OC_ID, OC_DECLINED)), &mut record, t0());
+        assert_eq!(r#"{"jsonrpc":"2.0","id":2,"result":{"outcome":{"outcome":"cancelled"}}}"#, single(raw_sent(&failed)));
+        assert_eq!(strings(&["control_cancel_request", "user"]), types(&kept(&failed)));
+    }
+
+    #[test]
+    fn antigravitys_elicitation_becomes_an_ask_user_question_card_and_sends_structured_answers_back() {
+        let (mut chat, mut record, _) = open("Agy");
+        prompt(&mut chat, &mut record, "Ask me two questions.");
+        let call_line = single(kept(&chat.from_cli(&j(&update(AGY_ID, AGY_ASK_CALL)), &mut record, t0())));
+        assert_eq!("AskUserQuestion", s(&block(&call_line), "name"));
+        assert_eq!("Pick primary color?", s(&block(&call_line)["input"]["questions"][0], "question"));
+
+        let asked = chat.from_cli(&j(&agy_eliciting("1", AGY_ID)), &mut record, after(2.0));
+        assert!(sent(&asked).is_empty());
+        let req_line = single(kept(&asked));
+        let req = req_line["request"].clone();
+        assert_eq!(
+            ("control_request", "acp-e-1", "can_use_tool", "AskUserQuestion", "call_8059714011965101313"),
+            (ty(&req_line).as_str(), s(&req_line, "request_id").as_str(), s(&req, "subtype").as_str(), s(&req, "tool_name").as_str(), s(&req, "tool_use_id").as_str())
+        );
+        let qs = items(&req["input"], "questions");
+        assert_eq!(2, qs.len());
+        assert_eq!(
+            ("q1", "q1_other", "Pick primary color?", false, true),
+            (s(&qs[0], "key").as_str(), s(&qs[0], "otherKey").as_str(), s(&qs[0], "question").as_str(), flag(&qs[0], "multiSelect"), flag(&qs[0], "allowOther"))
+        );
+        assert_eq!(
+            ("q2", "q2_other", "Pick toppings?", true, true),
+            (s(&qs[1], "key").as_str(), s(&qs[1], "otherKey").as_str(), s(&qs[1], "question").as_str(), flag(&qs[1], "multiSelect"), flag(&qs[1], "allowOther"))
+        );
+        assert_eq!(
+            ("waiting", "PermissionRequest", "AskUserQuestion", Some(after(2.0))),
+            (record.agent_status.as_str(), record.last_event.as_str(), record.last_tool.as_str(), record.status_at)
+        );
+
+        let reply = chat.from_viewer(
+            &j(&reply_to(
+                "acp-e-1",
+                r#"{"behavior":"allow","updatedInput":{"answers":{"Pick primary color?":"(Recommended) Red, bright","Pick toppings?":"Cheese, cheddar, Pepperoni, Extra garlic, crispy"},"elicit":{"q1":"1","q2":["1","2"],"q2_other":"Extra garlic, crispy"}}}"#,
+            )),
+            &mut record,
+            after(4.0),
+        );
+        assert_eq!(r#"{"jsonrpc":"2.0","id":"1","result":{"action":"accept","content":{"q1":"1","q2":["1","2"],"q2_other":"Extra garlic, crispy"}}}"#, single(raw_sent(&reply)));
+        assert_eq!(("control_response", "acp-e-1"), (ty(&single(kept(&reply))).as_str(), s(&single(kept(&reply))["response"], "request_id").as_str()));
+        assert_eq!("busy", record.agent_status);
+
+        chat.from_cli(&j(&agy_eliciting("2", AGY_ID)), &mut record, after(5.0));
+        let legacy = chat.from_viewer(
+            &j(&reply_to("acp-e-2", r#"{"behavior":"allow","updatedInput":{"answers":{"Pick primary color?":"(Recommended) Red, bright","Pick toppings?":"Cheese, cheddar, Pepperoni, Extra garlic, crispy"}}}"#)),
+            &mut record,
+            after(6.0),
+        );
+        assert_eq!(r#"{"jsonrpc":"2.0","id":"2","result":{"action":"accept","content":{"q1":"1","q2":["1","2"],"q2_other":"Extra garlic, crispy"}}}"#, single(raw_sent(&legacy)));
+
+        chat.from_cli(&j(&agy_eliciting("3", AGY_ID)), &mut record, after(7.0));
+        let skipped = chat.from_viewer(&j(&reply_to("acp-e-3", r#"{"behavior":"deny","message":"The user declined this."}"#)), &mut record, after(8.0));
+        assert_eq!(r#"{"jsonrpc":"2.0","id":"3","result":{"action":"decline"}}"#, single(raw_sent(&skipped)));
+        assert_eq!("busy", record.agent_status);
+
+        chat.from_cli(&j(&agy_eliciting("4", AGY_ID)), &mut record, after(9.0));
+        let halted = chat.from_viewer(&j(r#"{"type":"control_request","request_id":"interrupt-1","request":{"subtype":"interrupt"}}"#), &mut record, after(10.0));
+        assert_eq!(r#"{"jsonrpc":"2.0","id":"4","result":{"action":"cancel"}}"#, raw_sent(&halted)[0]);
+        assert_eq!("control_cancel_request", ty(&single(kept(&halted))));
+        assert_eq!("acp-e-4", s(&single(kept(&halted)), "request_id"));
+    }
+
+    #[test]
+    fn elicitation_orders_numbered_questions_numerically_handles_open_ended_and_rejects_url_or_foreign_sessions() {
+        let (mut chat, mut record, _) = open("Agy");
+        prompt(&mut chat, &mut record, "go");
+
+        let foreign = chat.from_cli(&j(&agy_eliciting("9", "other-session")), &mut record, t0());
+        assert_eq!(r#"{"jsonrpc":"2.0","id":"9","result":{"action":"cancel"}}"#, single(raw_sent(&foreign)));
+        assert!(kept(&foreign).is_empty());
+        assert_eq!("busy", record.agent_status);
+
+        let url_elicit = chat.from_cli(
+            &j(&r#"{"jsonrpc":"2.0","id":"u1","method":"elicitation/create","params":{"sessionId":"@SID@","mode":"url","message":"Open","url":"https://example.com"}}"#.replace("@SID@", AGY_ID)),
+            &mut record,
+            t0(),
+        );
+        assert_eq!(-32601, int(&single(sent(&url_elicit))["error"], "code"));
+
+        let many = r#"{"jsonrpc":"2.0","id":"10","method":"elicitation/create","params":{"sessionId":"@SID@","mode":"form","message":"Questions","requestedSchema":{"type":"object","properties":{"q10":{"type":"string","title":"Tenth?","oneOf":[{"const":"a","title":"Alpha"}]},"q1_other":{"type":"string","title":"Other","description":"Optional free-form answer to: Explain your goal"},"q2":{"type":"string","title":"Second?","oneOf":[{"const":"b","title":"Beta"}]}}}}}"#.replace("@SID@", AGY_ID);
+        let asked = chat.from_cli(&j(&many), &mut record, t0());
+        let qs = items(&single(kept(&asked))["request"]["input"], "questions");
+        assert_eq!(strings(&["Explain your goal", "Second?", "Tenth?"]), qs.iter().map(|q| s(q, "question")).collect::<Vec<_>>());
+        assert_eq!(0, count(&qs[0], "options"));
+        assert!(flag(&qs[0], "allowOther"));
+        assert!(!flag(&qs[1], "allowOther"));
+
+        let reply = chat.from_viewer(
+            &j(&reply_to("acp-e-10", r#"{"behavior":"allow","updatedInput":{"answers":{"Explain your goal":"Ship fast","Second?":"Beta","Tenth?":"Alpha"},"elicit":{"q1_other":"Ship fast","q2":"b","q10":"a"}}}"#)),
+            &mut record,
+            t0(),
+        );
+        assert_eq!(r#"{"jsonrpc":"2.0","id":"10","result":{"action":"accept","content":{"q1_other":"Ship fast","q2":"b","q10":"a"}}}"#, single(raw_sent(&reply)));
+    }
+
+    #[test]
+    fn elicitation_arriving_during_session_load_is_deferred_until_after_reset_and_replayed_ask_question_keeps_its_shape() {
+        let mut chat = AcpChat::new("Agy", CWD, AGY_ID, "", "", "");
+        let mut record = HostRecord::default();
+        let hello = single(sent(&chat.start()));
+        let load = single(sent(&chat.from_cli(&j(&response(id(&hello), AGY_INIT)), &mut record, t0())));
+        let replayed_ask = AGY_ASK_CALL.replace(r#""status":"in_progress""#, r#""status":"completed""#);
+        assert!(chat.from_cli(&j(&update(AGY_ID, &replayed_ask)), &mut record, t0()).is_empty());
+        assert!(chat.from_cli(&j(&agy_eliciting("11", AGY_ID)), &mut record, t0()).is_empty());
+
+        let loaded = chat.from_cli(&j(&response(id(&load), &agy_new())), &mut record, t0());
+        let reset = only_of(&loaded, ChatEffectKind::Reset);
+        let replayed = seed_lines(reset.seed.as_ref().expect("a reset carries a seed")).into_iter().find(|l| ty(l) == "assistant").expect("an assistant line");
+        assert_eq!("AskUserQuestion", s(&block(&replayed), "name"));
+        assert_eq!("Pick primary color?", s(&block(&replayed)["input"]["questions"][0], "question"));
+
+        let req = single_where(kept(&loaded), |l| ty(l) == "control_request");
+        assert_eq!("acp-e-11", s(&req, "request_id"));
+        assert_eq!("waiting", record.agent_status);
+    }
+
+    #[test]
+    fn a_stop_a_viewer_asks_for_cancels_the_turn_and_its_questions_and_says_it_was_interrupted() {
+        let (mut chat, mut record, _) = open("Agy");
+        let turn = prompt(&mut chat, &mut record, "Count from 1 to 400, one number per line, nothing else.");
+        chat.from_cli(&j(&update(AGY_ID, &chunk_of("agent_message_chunk", "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n1", ""))), &mut record, t0());
+        let stop = chat.from_viewer(&j(&interrupt("interrupt-1")), &mut record, t0());
+        let cancel = single(sent(&stop));
+        assert_eq!(("session/cancel", AGY_ID, false), (method(&cancel).as_str(), s(&params(&cancel), "sessionId").as_str(), cancel.get("id").is_some()));
+        assert_eq!(
+            ("control_response", "success", "interrupt-1"),
+            (ty(&single(passed(&stop))).as_str(), s(&single(passed(&stop))["response"], "subtype").as_str(), s(&single(passed(&stop))["response"], "request_id").as_str())
+        );
+
+        let ended = kept(&chat.from_cli(&j(&response(id(&turn), &stopped("cancelled"))), &mut record, t0()));
+        assert_eq!(strings(&["assistant", "user", "result"]), types(&ended));
+        assert_eq!("[Request interrupted by user]", said(&ended[1]));
+        assert_eq!(("error_during_execution", false), (s(&ended[2], "subtype").as_str(), flag(&ended[2], "is_error")));
+        assert_eq!("idle", record.agent_status);
+
+        let idle = chat.from_viewer(&j(&interrupt("interrupt-2")), &mut record, t0());
+        assert!(sent(&idle).is_empty());
+        assert_eq!("success", s(&single(passed(&idle))["response"], "subtype"));
+
+        let again = prompt(&mut chat, &mut record, "Run the shell command: echo acp-lab-one");
+        chat.from_cli(&j(&update(AGY_ID, AGY_RUN)), &mut record, t0());
+        chat.from_cli(&j(&agy_asking("4")), &mut record, t0());
+        let stop_asked = chat.from_viewer(&j(&interrupt("interrupt-3")), &mut record, t0());
+        assert_eq!(
+            strings(&[r#"{"jsonrpc":"2.0","id":"4","result":{"outcome":{"outcome":"cancelled"}}}"#, "session/cancel"]),
+            stop_asked
+                .iter()
+                .filter(|e| e.kind == ChatEffectKind::ToCli)
+                .map(|e| {
+                    let m = method(&of(e));
+                    if !m.is_empty() { m } else { utf8(e) }
+                })
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(("control_cancel_request", "acp-4"), (ty(&single(kept(&stop_asked))).as_str(), s(&single(kept(&stop_asked)), "request_id").as_str()));
+        assert!(chat.from_viewer(&j(&reply_to("acp-4", r#"{"behavior":"allow"}"#)), &mut record, t0()).is_empty());
+        assert_eq!(
+            "[Request interrupted by user]",
+            said(&single_where(kept(&chat.from_cli(&j(&response(id(&again), &stopped("cancelled"))), &mut record, t0())), |l| ty(l) == "user"))
+        );
+    }
+
+    #[test]
+    fn a_turn_ended_as_cancelled_after_a_declined_call_was_not_interrupted() {
+        let (mut chat, mut record, _) = open("OpenCode");
+        let turn = prompt(&mut chat, &mut record, "Run the shell command: echo ask-two. Then reply with exactly: ran");
+        const CALL: &str = "call_a6d68bfc353142359b6fbb5f";
+        chat.from_cli(&j(&update(OC_ID, &chunk_of("agent_thought_chunk", "The user wants me to run a shell command and reply exactly \"ran\".", "msg_1d52c9f6b001CfZ8V6swf62K0e:reasoning:0"))), &mut record, t0());
+        chat.from_cli(
+            &j(&update(OC_ID, r#"{"sessionUpdate":"tool_call","toolCallId":"call_a6d68bfc353142359b6fbb5f","name":"shell","title":"shell","kind":"execute","status":"pending","locations":[{"path":"C:/Temp/acplab/ws-ask"}],"rawInput":{"cwd":"C:/Temp/acplab/ws-ask"}}"#)),
+            &mut record,
+            t0(),
+        );
+        chat.from_cli(&j(&update(OC_ID, &oc_run(CALL, "echo ask-two"))), &mut record, t0());
+        chat.from_cli(&j(&oc_asking(0, CALL, "echo ask-two", OC_ID)), &mut record, t0());
+        assert_eq!(
+            r#"{"jsonrpc":"2.0","id":0,"result":{"outcome":{"outcome":"selected","optionId":"reject"}}}"#,
+            single(raw_sent(&chat.from_viewer(&j(&reply_to("acp-0", r#"{"behavior":"deny","message":"no"}"#)), &mut record, t0())))
+        );
+        assert!(flag(&block(&single(kept(&chat.from_cli(&j(&update(OC_ID, OC_DECLINED)), &mut record, t0())))), "is_error"));
+
+        let ended = kept(&chat.from_cli(&j(&response(id(&turn), r#"{"stopReason":"cancelled","usage":{"inputTokens":14323,"outputTokens":39,"totalTokens":15933},"_meta":{}}"#)), &mut record, t0()));
+        assert_eq!(strings(&["result"]), types(&ended));
+        assert_eq!(("error_during_execution", false), (s(&ended[0], "subtype").as_str(), flag(&ended[0], "is_error")));
+    }
+
+    #[test]
+    fn how_a_turn_ended_is_said_and_a_held_message_goes_next() {
+        let (mut chat, mut record, _) = open("OpenCode");
+        fn end(chat: &mut AcpChat, record: &mut HostRecord, said: &str, answer: &str, error: bool) -> Vec<Value> {
+            let turn = prompt(chat, record, said);
+            let told = if error { format!(r#"{{"jsonrpc":"2.0","id":{},"error":{answer}}}"#, id(&turn)) } else { response(id(&turn), answer) };
+            kept(&chat.from_cli(&j(&told), record, t0()))
+        }
+
+        let refused = end(&mut chat, &mut record, "one", &stopped("refusal"), false);
+        assert_eq!(strings(&["result"]), types(&refused));
+        assert_eq!(("error", true, "The model declined to answer."), (s(&refused[0], "subtype").as_str(), flag(&refused[0], "is_error"), s(&refused[0], "result").as_str()));
+
+        let cut = end(&mut chat, &mut record, "two", &stopped("max_tokens"), false);
+        assert_eq!(strings(&["result", "host"]), types(&cut));
+        assert_eq!(
+            ("success", false, "The reply was cut off at the model's length limit."),
+            (s(&cut[0], "subtype").as_str(), flag(&cut[0], "is_error"), s(&cut[0], "result").as_str())
+        );
+        assert_eq!(("note", "The reply was cut off at the model's length limit."), (s(&cut[1], "subtype").as_str(), s(&cut[1], "text").as_str()));
+
+        let failed = end(&mut chat, &mut record, "three", r#"{"code":-32603,"message":"Internal error: model unavailable"}"#, true);
+        assert_eq!(
+            ("error", true, "Internal error: model unavailable"),
+            (s(&single(failed.clone()), "subtype").as_str(), flag(&single(failed.clone()), "is_error"), s(&single(failed), "result").as_str())
+        );
+        let mute = end(&mut chat, &mut record, "four", r#"{"code":-32603}"#, true);
+        assert_eq!("OpenCode did not finish the turn", s(&single(mute), "result"));
+        assert_eq!(("idle", "Stop"), (record.agent_status.as_str(), record.last_event.as_str()));
+
+        let turn = prompt(&mut chat, &mut record, "five");
+        assert!(chat.from_viewer(&j(&user_says("six")), &mut record, t0()).is_empty());
+        let next = single(sent(&chat.from_cli(&j(&failure(id(&turn), "boom")), &mut record, t0())));
+        assert_eq!(("session/prompt", "six"), (method(&next).as_str(), first_prompt_text(&next).as_str()));
+    }
+}
+
+#[cfg(test)]
+mod tests_part_b {
+    use super::tests::*;
+    use super::*;
+    use crate::agy_disk::AgySubagent;
+    use crate::agy_disk::tests::{asked, calling, notice, outcome, planned};
+
+    const AGY_RUN: &str = r#"{"sessionUpdate":"tool_call","toolCallId":"call_1797129992166531750","name":"run_command","args":{"CommandLine":"echo acp-lab-one","WaitMsBeforeAsync":5000,"toolSummary":"Echo acp-lab-one"},"status":"in_progress","kind":"execute","title":"echo acp-lab-one","rawInput":{"CommandLine":"echo acp-lab-one","WaitMsBeforeAsync":5000,"toolSummary":"Echo acp-lab-one"}}"#;
+    const AGY_RUN_DONE: &str = r#"{"sessionUpdate":"tool_call_update","toolCallId":"call_1797129992166531750","name":"run_command","args":{"CommandLine":"echo acp-lab-one","WaitMsBeforeAsync":5000,"toolSummary":"Echo acp-lab-one"},"status":"completed","kind":"execute","title":"echo acp-lab-one","rawInput":{"CommandLine":"echo acp-lab-one","WaitMsBeforeAsync":5000,"toolSummary":"Echo acp-lab-one"},"rawOutput":{"output":"Created At: 2026-11-13T07:27:48-06:00\nCompleted At: 2026-11-13T07:27:48-06:00\nCommand exited with code 0.\n\nCommand output:\nacp-lab-one\r\n","exit_code":0},"content":[{"type":"content","content":{"type":"text","text":"Created At: 2026-11-13T07:27:48-06:00\nCompleted At: 2026-11-13T07:27:48-06:00\nCommand exited with code 0.\n\nCommand output:\nacp-lab-one\r\n"}}]}"#;
+    const THREE_COMMANDS: &str = r#"{"sessionUpdate":"available_commands_update","availableCommands":[{"name":"goal","description":"Run until done"},{"name":"plan","description":"Plan first"},{"name":"old-skill","description":"On its way out"}]}"#;
+    const RELOADED_COMMANDS: &str = r#"{"sessionUpdate":"available_commands_update","availableCommands":[{"name":"goal","description":"Run until done"},{"name":"plan","description":"Plan carefully first"},{"name":"fresh-skill","description":"Just written"}]}"#;
+
+    fn hd(kind: ChatEffectKind, tag: &str, t: &str, request: &str, ok: bool) -> (ChatEffectKind, String, String, String, bool) {
+        (kind, tag.to_string(), t.to_string(), request.to_string(), ok)
+    }
+
+    fn some(text: &str) -> Option<String> {
+        Some(text.to_string())
+    }
+
+    fn lines_of(v: &Value) -> Vec<Value> {
+        v.get("lines").unwrap_or_else(|| panic!("no lines in {v}")).as_array().unwrap_or_else(|| panic!("lines not an array in {v}")).clone()
+    }
+
+    fn sessions_of(v: &Value) -> Vec<Value> {
+        v.get("sessions").unwrap_or_else(|| panic!("no sessions in {v}")).as_array().unwrap_or_else(|| panic!("sessions not an array in {v}")).clone()
+    }
+
+    fn next_of(v: &Value) -> Value {
+        v.get("next").unwrap_or_else(|| panic!("no next in {v}")).clone()
+    }
+
+    fn chunk(kind: &str, said: &str) -> String {
+        chunk_of(kind, said, "")
+    }
+
+    fn catalog_reload(effects: &[ChatEffect]) -> bool {
+        single_where(frames(effects), |f| ty(f) == "catalog")["reload"].as_bool().unwrap()
+    }
+
+    #[test]
+    fn only_this_folders_conversations_are_listed_newest_first_without_the_open_one() {
+        let (mut chat, mut record, _) = open("Agy");
+        let list = single(sent(&chat.sessions("s1", "viewer-a")));
+        assert_eq!(("session/list", CWD, false), (method(&list).as_str(), s(&params(&list), "cwd").as_str(), params(&list).get("cursor").is_some()));
+        let answered = chat.from_cli(
+            &j(&response(
+                id(&list),
+                &page(
+                    None,
+                    &[
+                        listed("cb8b2f78-96ca-4832-bebf-4edd3db028ea", Some("/C:/Temp/acplab/ws"), "Sequential Tool Execution Tasks", "2026-11-13T13:32:14Z"),
+                        listed(AGY_ID, Some("/C:/Temp/acplab/ws"), "Sequential File And Shell Tasks", "2026-11-13T13:29:25Z"),
+                        listed("11111111-1111-4111-8111-111111111111", Some(r"C:\temp\acplab\ws"), "Has no folder of its own", "2026-08-14T15:47:54Z"),
+                        listed("22222222-2222-4222-8222-222222222222", Some(r"C:\Temp\acplab\ws"), "Nor has this one", "2026-08-14T15:45:49Z"),
+                        listed("9a1e3c55-0d6b-4c51-a1f4-5b7e7a0c2d11", Some("/C:/Repos/elsewhere"), "Elsewhere", "2026-11-13T13:40:00Z"),
+                        listed("8b2f4d66-1e7c-4d62-b2a5-6c8f8b1d3e22", Some(r"C:\temp\acplab\ws-ask"), "Next door", "2026-11-13T13:41:00Z"),
+                        listed("44444444-4444-4444-8444-444444444444", None, "No folder given", "2026-09-01T00:00:00Z"),
+                        listed("../escape", Some("/C:/Temp/acplab/ws"), "Not an id", "2026-11-13T13:50:00Z"),
+                    ],
+                ),
+            )),
+            &mut record,
+            t0(),
+        );
+        let reply = single(answered);
+        assert_eq!((ChatEffectKind::Reply, "viewer-a"), (reply.kind, reply.tag.as_str()));
+        let frame = of(&reply);
+        assert_eq!(("sessions", "s1", AGY_ID), (ty(&frame).as_str(), s(&frame, "request").as_str(), s(&frame, "current").as_str()));
+        assert_eq!(
+            vec![
+                ("cb8b2f78-96ca-4832-bebf-4edd3db028ea".to_string(), "Sequential Tool Execution Tasks".to_string(), ms("2026-11-13T13:32:14Z")),
+                ("44444444-4444-4444-8444-444444444444".to_string(), "No folder given".to_string(), ms("2026-09-01T00:00:00Z")),
+            ],
+            sessions_of(&frame).iter().map(|x| (s(x, "id"), s(x, "title"), x["at"].as_i64().unwrap())).collect::<Vec<_>>()
+        );
+        for x in sessions_of(&frame) {
+            assert!(!x["live"].as_bool().unwrap());
+        }
+    }
+
+    #[test]
+    fn where_no_folder_is_written_as_a_url_path_a_folder_written_plainly_is_where_it_says() {
+        let (mut chat, mut record, _) = open("OpenCode");
+        let list = single(sent(&chat.sessions("s1", "viewer-a")));
+        let frame = of(&single(chat.from_cli(
+            &j(&response(
+                id(&list),
+                &page(
+                    None,
+                    &[
+                        listed(OC_OTHER, Some(r"c:\temp\acplab\ws\"), "Exact reply instruction", "2026-11-13T13:26:56.168Z"),
+                        listed(OC_THIRD, Some(r"C:\Temp\acplab\ws-ask"), "Ask lab", "2026-11-13T13:48:00.000Z"),
+                    ],
+                ),
+            )),
+            &mut record,
+            t0(),
+        )));
+        assert_eq!(vec![OC_OTHER], sessions_of(&frame).iter().map(|x| s(x, "id")).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn a_list_in_pages_is_followed_to_an_empty_page() {
+        let (mut chat, mut record, _) = open("OpenCode");
+        let first = single(sent(&chat.sessions("s1", "viewer-a")));
+        let second = single(sent(&chat.from_cli(
+            &j(&response(
+                id(&first),
+                &page(
+                    Some("eyJvcmRlciI6ImRlc2MifQ"),
+                    &[
+                        listed(OC_ID, Some(r"C:\Temp\acplab\ws"), "Create and update note.txt", "2026-11-13T13:28:47.366Z"),
+                        listed(OC_OTHER, Some(r"C:\Temp\acplab\ws"), "Exact reply instruction", "2026-11-13T13:26:56.168Z"),
+                    ],
+                ),
+            )),
+            &mut record,
+            t0(),
+        )));
+        assert_eq!(
+            ("session/list", CWD, "eyJvcmRlciI6ImRlc2MifQ"),
+            (method(&second).as_str(), s(&params(&second), "cwd").as_str(), s(&params(&second), "cursor").as_str())
+        );
+        let third = single(sent(&chat.from_cli(
+            &j(&response(
+                id(&second),
+                &page(
+                    Some("eyJvcmRlciI6ImRlc2MiLCJwIjoyfQ"),
+                    &[
+                        listed(OC_OTHER, Some(r"C:\Temp\acplab\ws"), "Exact reply instruction", "2026-11-13T13:26:56.168Z"),
+                        listed(OC_THIRD, Some(r"C:\Temp\acplab\ws"), "Ask lab", "2026-11-13T13:48:00.000Z"),
+                    ],
+                ),
+            )),
+            &mut record,
+            t0(),
+        )));
+        assert_eq!("eyJvcmRlciI6ImRlc2MiLCJwIjoyfQ", s(&params(&third), "cursor"));
+        let reply = single(chat.from_cli(&j(&response(id(&third), &page(Some("eyJvcmRlciI6ImRlc2MiLCJwIjozfQ"), &[]))), &mut record, t0()));
+        assert_eq!((ChatEffectKind::Reply, "viewer-a"), (reply.kind, reply.tag.as_str()));
+        assert_eq!(vec![OC_THIRD, OC_OTHER], sessions_of(&of(&reply)).iter().map(|x| s(x, "id")).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn a_list_that_never_ends_is_shown_as_it_stands_after_the_last_page_asked_for() {
+        let (mut chat, mut record, _) = open("OpenCode");
+        let mut ask = single(sent(&chat.sessions("s1", "viewer-a")));
+        let mut asked_for: usize = 1;
+        let answered;
+        loop {
+            let effects = chat.from_cli(
+                &j(&response(
+                    id(&ask),
+                    &page(
+                        Some(&format!("cursor-{asked_for}")),
+                        &[listed(&format!("ses_page{asked_for:02}"), Some(r"C:\Temp\acplab\ws"), &format!("Page {asked_for}"), &format!("2026-11-{asked_for:02}T00:00:00Z"))],
+                    ),
+                )),
+                &mut record,
+                t0(),
+            );
+            if sent(&effects).is_empty() {
+                answered = effects;
+                break;
+            }
+            ask = single(sent(&effects));
+            asked_for += 1;
+            assert!(asked_for <= LIST_PAGES, "asked for more pages than the limit");
+        }
+        assert_eq!(LIST_PAGES, asked_for);
+        assert_eq!(LIST_PAGES, sessions_of(&of(&single_where(answered, |e| e.kind == ChatEffectKind::Reply))).len());
+    }
+
+    #[test]
+    fn nothing_is_listed_before_a_session_opens_or_when_the_agent_cannot_list() {
+        let mut chat = AcpChat::new("OpenCode", CWD, "", "", "", "");
+        let mut record = HostRecord::default();
+        let hello = single(sent(&chat.start()));
+        chat.from_cli(&j(&response(id(&hello), OC_INIT)), &mut record, t0());
+        let early = single(chat.sessions("s1", "viewer-a"));
+        assert_eq!((ChatEffectKind::Reply, 0), (early.kind, sessions_of(&of(&early)).len()));
+
+        let mut bare = AcpChat::new("OpenCode", CWD, "", "", "", "");
+        let bare_hello = single(sent(&bare.start()));
+        let create = single(sent(&bare.from_cli(&j(&response(id(&bare_hello), BARE_INIT)), &mut record, t0())));
+        bare.from_cli(&j(&response(id(&create), &oc_new())), &mut record, t0());
+        let none = single(bare.sessions("s2", "viewer-b"));
+        assert_eq!(
+            (ChatEffectKind::Reply, "viewer-b", OC_ID, 0),
+            (none.kind, none.tag.as_str(), s(&of(&none), "current").as_str(), sessions_of(&of(&none)).len())
+        );
+    }
+
+    #[test]
+    fn one_folder_is_one_folder_however_an_agent_spells_it() {
+        for (spelled, same) in [
+            (r"C:\temp\acplab\ws", true),
+            ("/C:/Temp/acplab/ws", true),
+            ("/C:/Temp/acplab/ws/", true),
+            (r"C:\Temp\acplab\ws\", true),
+            ("C:/Temp/acplab/ws", true),
+            (r"C:\Temp\acplab\ws-ask", false),
+            (r"C:\Temp\acplab", false),
+            ("/C:/Repos/elsewhere", false),
+        ] {
+            assert_eq!(same, AcpChat::same_folder(spelled, CWD), "row {spelled:?}");
+        }
+    }
+
+    #[test]
+    fn the_root_of_a_drive_is_itself_however_spelled() {
+        assert!(AcpChat::same_folder("/C:/", r"C:\") && AcpChat::same_folder("C:/", r"c:\"));
+    }
+
+    #[test]
+    fn a_session_id_is_short_and_plain() {
+        for (session, ok) in [
+            (AGY_ID, true),
+            (OC_ID, true),
+            ("a.b_c-1", true),
+            ("", false),
+            ("../escape", false),
+            ("a b", false),
+            ("a/b", false),
+            ("a\\b", false),
+            ("ses\n", false),
+            ("\"quoted\"", false),
+        ] {
+            assert_eq!(ok, AcpChat::is_session_id(session), "row {session:?}");
+        }
+    }
+
+    #[test]
+    fn a_session_id_is_at_most_128_characters() {
+        assert!(AcpChat::is_session_id(&"a".repeat(128)));
+        assert!(!AcpChat::is_session_id(&"a".repeat(129)));
+    }
+
+    #[test]
+    fn the_agents_own_count_of_its_context_is_kept_on_the_record() {
+        for (provider, usage) in [
+            ("Agy", r#"{"sessionUpdate":"usage_update","used":9703,"size":1048576}"#),
+            ("OpenCode", r#"{"sessionUpdate":"usage_update","used":9703,"size":1048576,"cost":{"amount":0,"currency":"USD"}}"#),
+        ] {
+            let (mut chat, mut record, _) = open(provider);
+            assert_eq!((0i64, 0i64), (record.context_tokens, record.context_window), "row {provider}");
+            let before = (record.context_tokens, record.context_window);
+            assert!(chat.from_cli(&j(&update(session_of(provider), usage)), &mut record, t0()).is_empty(), "row {provider}");
+            assert_eq!((9703i64, 1048576i64), (record.context_tokens, record.context_window), "row {provider}");
+            assert_ne!(before, (record.context_tokens, record.context_window), "row {provider}");
+        }
+    }
+
+    #[test]
+    fn a_count_that_is_not_one_changes_nothing() {
+        for usage in [
+            r#"{"sessionUpdate":"usage_update"}"#,
+            r#"{"sessionUpdate":"usage_update","used":"many","size":1048576}"#,
+            r#"{"sessionUpdate":"usage_update","used":-5,"size":1048576}"#,
+            r#"{"sessionUpdate":"usage_update","used":1.5,"size":1048576}"#,
+        ] {
+            let (mut chat, mut record, _) = open("Agy");
+            chat.from_cli(&j(&update(AGY_ID, r#"{"sessionUpdate":"usage_update","used":500,"size":1000}"#)), &mut record, t0());
+            chat.from_cli(&j(&update(AGY_ID, usage)), &mut record, t0());
+            assert_eq!((500i64, 1000i64), (record.context_tokens, record.context_window), "row {usage}");
+        }
+    }
+
+    #[test]
+    fn a_count_with_no_size_keeps_the_count_and_says_no_size() {
+        for usage in [
+            r#"{"sessionUpdate":"usage_update","used":700}"#,
+            r#"{"sessionUpdate":"usage_update","used":700,"size":-1}"#,
+            r#"{"sessionUpdate":"usage_update","used":700,"size":"big"}"#,
+        ] {
+            let (mut chat, mut record, _) = open("Agy");
+            chat.from_cli(&j(&update(AGY_ID, r#"{"sessionUpdate":"usage_update","used":500,"size":1000}"#)), &mut record, t0());
+            chat.from_cli(&j(&update(AGY_ID, usage)), &mut record, t0());
+            assert_eq!((700i64, 0i64), (record.context_tokens, record.context_window), "row {usage}");
+        }
+    }
+
+    #[test]
+    fn moving_to_another_conversation_takes_its_count_or_none_and_never_keeps_the_old_one() {
+        let (mut chat, mut record, _) = open("OpenCode");
+        chat.from_cli(&j(&update(OC_ID, r#"{"sessionUpdate":"usage_update","used":90000,"size":262144}"#)), &mut record, t0());
+
+        let load = single(sent(&chat.resume("r1", OC_OTHER, "viewer-a")));
+        chat.from_cli(&j(&update(OC_OTHER, r#"{"sessionUpdate":"usage_update","used":1200,"size":262144}"#)), &mut record, t0());
+        assert_eq!(90000, record.context_tokens);
+        chat.from_cli(&j(&response(id(&load), &oc_config())), &mut record, t0());
+        assert_eq!((OC_OTHER, 1200i64, 262144i64), (record.session_id.as_str(), record.context_tokens, record.context_window));
+
+        let next = single(sent(&chat.resume("r2", OC_THIRD, "viewer-a")));
+        chat.from_cli(&j(&response(id(&next), &oc_config())), &mut record, t0());
+        assert_eq!((OC_THIRD, 0i64, 0i64), (record.session_id.as_str(), record.context_tokens, record.context_window));
+    }
+
+    #[test]
+    fn what_an_agent_says_after_its_turn_ended_is_kept_when_it_pauses_and_not_left_for_the_next_message() {
+        let (mut chat, mut record) = after_a_turn("Agy");
+
+        let began = chat.from_cli(&j(&update(AGY_ID, AGY_RUN)), &mut record, after(1.0));
+        assert_eq!("busy", record.agent_status);
+        let live = passed(&began);
+        assert_eq!(("system", "init"), (ty(&live[0]).as_str(), s(&live[0], "subtype").as_str()));
+        assert_eq!("tool_use", s(&block(&single(kept(&began))), "type"));
+        assert_eq!("tool_result", s(&block(&single(kept(&chat.from_cli(&j(&update(AGY_ID, AGY_RUN_DONE)), &mut record, after(3.0))))), "type"));
+
+        let mut typed = chat.from_cli(&j(&update(AGY_ID, &chunk("agent_message_chunk", "Done, "))), &mut record, after(20.0));
+        typed.extend(chat.from_cli(&j(&update(AGY_ID, &chunk("agent_message_chunk", "the diagrams are ready."))), &mut record, after(21.0)));
+        assert!(kept(&typed).is_empty());
+        assert!(!passed(&typed).iter().any(|x| ty(x) == "system"));
+        assert!(chat.tick(&mut record, after(22.9)).is_empty());
+
+        let line = single(kept(&chat.tick(&mut record, after(23.0))));
+        assert_eq!(("assistant", "Done, the diagrams are ready."), (ty(&line).as_str(), said(&line).as_str()));
+        assert!(chat.tick(&mut record, after(24.0)).is_empty());
+        assert_eq!("busy", record.agent_status);
+
+        assert!(chat.tick(&mut record, after(50.9)).is_empty());
+        let over = single(kept(&chat.tick(&mut record, after(51.0))));
+        assert_eq!(("result", "success", false), (ty(&over).as_str(), s(&over, "subtype").as_str(), over["is_error"].as_bool().unwrap()));
+        assert_eq!(("idle", "Stop"), (record.agent_status.as_str(), record.last_event.as_str()));
+        assert!(chat.tick(&mut record, after(500.0)).is_empty());
+    }
+
+    #[test]
+    fn a_message_sent_while_the_agent_was_still_saying_something_unasked_comes_after_it() {
+        let (mut chat, mut record) = after_a_turn("Agy");
+        chat.from_cli(&j(&update(AGY_ID, &chunk("agent_message_chunk", "Done, the diagrams are ready."))), &mut record, after(20.0));
+        let from_viewer = chat.from_viewer(&j(&user_says("Are you still working?")), &mut record, after(20.5));
+        let lines = kept(&from_viewer);
+        assert_eq!(vec!["assistant", "user"], lines.iter().map(ty).collect::<Vec<_>>());
+        assert_eq!(("Done, the diagrams are ready.", "Are you still working?"), (said(&lines[0]).as_str(), said(&lines[1]).as_str()));
+        assert_eq!("session/prompt", method(&single(sent(&from_viewer))));
+        chat.from_cli(&j(&response(id(&single(sent(&from_viewer))), &stopped("end_turn"))), &mut record, after(30.0));
+        assert!(chat.tick(&mut record, after(600.0)).is_empty());
+    }
+
+    #[test]
+    fn inside_a_turn_a_pause_ends_nothing() {
+        let (mut chat, mut record, _) = open("Agy");
+        let turn = prompt(&mut chat, &mut record, "think hard");
+        chat.from_cli(&j(&update(AGY_ID, &chunk("agent_message_chunk", "Half a sentence"))), &mut record, after(1.0));
+        assert!(chat.tick(&mut record, after(10.0)).is_empty());
+        assert!(chat.tick(&mut record, after(1000.0)).is_empty());
+        let ended = kept(&chat.from_cli(&j(&response(id(&turn), &stopped("end_turn"))), &mut record, after(1001.0)));
+        assert_eq!(vec!["assistant", "result"], ended.iter().map(ty).collect::<Vec<_>>());
+        assert_eq!("Half a sentence", said(&ended[0]));
+    }
+
+    #[test]
+    fn unasked_work_is_not_over_while_a_call_is_running_until_nothing_has_been_heard_for_ten_minutes() {
+        let (mut chat, mut record) = after_a_turn("Agy");
+        chat.from_cli(&j(&update(AGY_ID, AGY_RUN)), &mut record, after(1.0));
+        assert!(chat.tick(&mut record, after(40.0)).is_empty());
+        assert!(chat.tick(&mut record, after(600.0)).is_empty());
+        assert_eq!("busy", record.agent_status);
+        let over = single(kept(&chat.tick(&mut record, after(601.0))));
+        assert_eq!(("result", "call_1797129992166531750"), (ty(&over).as_str(), single(still_running(&over)).as_str()));
+        assert_eq!("scheduled", record.agent_status);
+    }
+
+    #[test]
+    fn a_call_that_reports_its_end_after_the_turn_and_news_that_is_not_work_start_nothing() {
+        let (mut chat, mut record, _) = open("Agy");
+        let turn = prompt(&mut chat, &mut record, "run it");
+        chat.from_cli(&j(&update(AGY_ID, AGY_RUN)), &mut record, after(1.0));
+        chat.from_cli(&j(&response(id(&turn), &stopped("end_turn"))), &mut record, after(2.0));
+        let late = chat.from_cli(&j(&update(AGY_ID, AGY_RUN_DONE)), &mut record, after(3.0));
+        assert!(passed(&late).is_empty());
+        assert_eq!("idle", record.agent_status);
+        assert!(passed(&chat.from_cli(&j(&update(AGY_ID, THREE_COMMANDS)), &mut record, after(4.0))).is_empty());
+        assert!(!passed(&chat.from_cli(&j(&update(AGY_ID, &chunk("agent_message_chunk", ""))), &mut record, after(5.0))).iter().any(|x| ty(x) == "system"));
+        assert_eq!("idle", record.agent_status);
+        let ended = chat.tick(&mut record, after(60.0));
+        assert_eq!("", said(&single(kept(&ended))));
+        assert_eq!("idle", record.agent_status);
+    }
+
+    #[test]
+    fn a_turn_that_ends_with_a_timer_running_leaves_the_session_scheduled_until_the_timer_has_fired_and_its_work_is_done() {
+        let (mut chat, mut record, _) = open("Agy");
+        let turn = prompt(&mut chat, &mut record, "/schedule in a minute, say it");
+        chat.from_cli(&j(&update(AGY_ID, &schedule("call_s1", "in_progress", false))), &mut record, after(3.0));
+        chat.from_cli(&j(&response(id(&turn), &stopped("end_turn"))), &mut record, after(6.0));
+        assert_eq!(("scheduled", "Stop"), (record.agent_status.as_str(), record.last_event.as_str()));
+        assert!(chat.tick(&mut record, after(40.0)).is_empty());
+        assert_eq!("scheduled", record.agent_status);
+
+        let fired = chat.from_cli(&j(&update(AGY_ID, &schedule("call_s1", "completed", true))), &mut record, after(63.0));
+        assert_eq!("busy", record.agent_status);
+        assert!(passed(&fired).iter().any(|x| ty(x) == "system" && s(x, "subtype") == "init"));
+        chat.from_cli(&j(&update(AGY_ID, &chunk("agent_message_chunk", "TIMER-FIRED"))), &mut record, after(66.0));
+        assert_eq!("busy", record.agent_status);
+        assert_eq!("TIMER-FIRED", said(&single(kept(&chat.tick(&mut record, after(68.0))))));
+        assert_eq!("result", ty(&single(kept(&chat.tick(&mut record, after(96.0))))));
+        assert_eq!("idle", record.agent_status);
+
+        assert!(passed(&chat.from_cli(&j(&update(AGY_ID, &schedule("call_s1", "completed", true))), &mut record, after(100.0))).is_empty());
+        assert_eq!("idle", record.agent_status);
+    }
+
+    #[test]
+    fn a_call_read_back_unfinished_does_not_keep_work_nobody_asked_for_open() {
+        let (mut chat, mut record, _) = open("OpenCode");
+        let load = single(sent(&chat.resume("r1", OC_OTHER, "viewer-a")));
+        chat.from_cli(&j(&update(OC_OTHER, AGY_RUN)), &mut record, after(1.0));
+        chat.from_cli(&j(&response(id(&load), &oc_config())), &mut record, after(2.0));
+
+        chat.from_cli(&j(&update(OC_OTHER, &chunk("agent_message_chunk", "by the way"))), &mut record, after(10.0));
+        assert_eq!("busy", record.agent_status);
+        assert_eq!("by the way", said(&single(kept(&chat.tick(&mut record, after(12.0))))));
+        assert_eq!("result", ty(&single(kept(&chat.tick(&mut record, after(40.0))))));
+        assert_eq!("idle", record.agent_status);
+    }
+
+    #[test]
+    fn while_another_timer_is_still_running_the_session_goes_back_to_scheduled_and_a_timer_that_fires_silently_ends_it() {
+        let (mut chat, mut record, _) = open("Agy");
+        let turn = prompt(&mut chat, &mut record, "two timers");
+        chat.from_cli(&j(&update(AGY_ID, &schedule("call_s1", "in_progress", false))), &mut record, after(1.0));
+        chat.from_cli(&j(&update(AGY_ID, &schedule("call_s2", "in_progress", false))), &mut record, after(2.0));
+        chat.from_cli(&j(&response(id(&turn), &stopped("end_turn"))), &mut record, after(3.0));
+        assert_eq!("scheduled", record.agent_status);
+
+        chat.from_cli(&j(&update(AGY_ID, &schedule("call_s1", "completed", true))), &mut record, after(60.0));
+        assert_eq!("busy", record.agent_status);
+        chat.from_cli(&j(&update(AGY_ID, &chunk("agent_message_chunk", "first one"))), &mut record, after(61.0));
+        chat.tick(&mut record, after(63.0));
+        chat.tick(&mut record, after(91.0));
+        assert_eq!("scheduled", record.agent_status);
+
+        chat.from_cli(&j(&update(AGY_ID, &schedule("call_s2", "failed", true))), &mut record, after(120.0));
+        assert_eq!("busy", record.agent_status);
+        assert!(chat.tick(&mut record, after(149.0)).is_empty());
+        assert_eq!("result", ty(&single(kept(&chat.tick(&mut record, after(150.0))))));
+        assert_eq!("idle", record.agent_status);
+    }
+
+    #[test]
+    fn only_a_timer_of_the_process_running_now_counts() {
+        let (mut chat, mut record, _) = open("Agy");
+        let turn = prompt(&mut chat, &mut record, "run it");
+        chat.from_cli(&j(&update(AGY_ID, AGY_RUN)), &mut record, after(1.0));
+        chat.from_cli(&j(&response(id(&turn), &stopped("end_turn"))), &mut record, after(2.0));
+        assert_eq!("scheduled", record.agent_status);
+
+        let (mut moved, mut moved_record, _) = open("OpenCode");
+        let load = single(sent(&moved.resume("r1", OC_OTHER, "viewer-a")));
+        moved.from_cli(&j(&update(OC_OTHER, &schedule("call_old", "in_progress", false))), &mut moved_record, after(1.0));
+        moved.from_cli(&j(&response(id(&load), &oc_config())), &mut moved_record, after(2.0));
+        assert_eq!("idle", moved_record.agent_status);
+        moved.tick(&mut moved_record, after(4.0));
+        let next = prompt(&mut moved, &mut moved_record, "hello");
+        moved.from_cli(&j(&response(id(&next), &stopped("end_turn"))), &mut moved_record, after(5.0));
+        assert_eq!("idle", moved_record.agent_status);
+    }
+
+    #[test]
+    fn only_an_agent_measured_to_read_its_skills_again_when_reattached_offers_a_reload() {
+        let (_, _, agy) = open("Agy");
+        assert!(catalog_reload(&agy));
+        assert!(AcpChat::rereads_commands("Agy"));
+        assert!(!AcpChat::rereads_commands("OpenCode"));
+
+        let (mut opencode, _, oc) = open("OpenCode");
+        assert!(!catalog_reload(&oc));
+        let refused = single(opencode.commands("c1", "viewer-a"));
+        assert_eq!(hd(ChatEffectKind::Reply, "viewer-a", "commands", "c1", false), head(&refused));
+        assert_eq!("OpenCode cannot reload its skills in a chat.", s(&of(&refused), "error"));
+
+        let mut bare = AcpChat::new("Agy", CWD, "", "", "", "");
+        let mut record = HostRecord::default();
+        let hello = single(sent(&bare.start()));
+        let create = single(sent(&bare.from_cli(&j(&response(id(&hello), BARE_INIT)), &mut record, t0())));
+        let opened = bare.from_cli(&j(&response(id(&create), &agy_new())), &mut record, t0());
+        assert!(!catalog_reload(&opened));
+        assert_eq!("Antigravity cannot reload its skills in a chat.", s(&of(&single(bare.commands("c2", "viewer-a"))), "error"));
+    }
+
+    #[test]
+    fn a_reload_reattaches_to_the_open_conversation_and_answers_when_the_agent_says_its_commands_again() {
+        let (mut chat, mut record, _) = open("Agy");
+        chat.from_cli(&j(&update(AGY_ID, THREE_COMMANDS)), &mut record, t0());
+        let settings = chat.settings_frame();
+
+        let asked_for = chat.commands("c1", "viewer-a");
+        let resume = single(asked_for);
+        assert_eq!(ChatEffectKind::ToCli, resume.kind);
+        let resumed = of(&resume);
+        assert_eq!(
+            ("session/resume", AGY_ID, CWD, 0usize),
+            (
+                method(&resumed).as_str(),
+                s(&params(&resumed), "sessionId").as_str(),
+                s(&params(&resumed), "cwd").as_str(),
+                params(&resumed)["mcpServers"].as_array().unwrap().len()
+            )
+        );
+
+        let other_settings = format!(
+            r#"{{"sessionId":"{AGY_ID}","configOptions":{}}}"#,
+            AGY_OPTIONS.replace(r#""currentValue":"gemini-4-carbon""#, r#""currentValue":"gemini-4-argon""#)
+        );
+        assert!(other_settings.contains("gemini-4-argon"));
+        assert!(chat.from_cli(&j(&response(id(&resumed), &other_settings)), &mut record, t0()).is_empty());
+        assert_eq!(settings, chat.settings_frame());
+
+        let told = chat.from_cli(&j(&update(AGY_ID, RELOADED_COMMANDS)), &mut record, t0());
+        assert_eq!(vec![ChatEffectKind::Frame, ChatEffectKind::Reply], told.iter().map(|e| e.kind).collect::<Vec<_>>());
+        assert_eq!(vec!["goal", "plan", "fresh-skill"], of(&told[0])["commands"].as_array().unwrap().iter().map(|c| s(c, "name")).collect::<Vec<_>>());
+        assert_eq!(hd(ChatEffectKind::Reply, "viewer-a", "commands", "c1", true), head(&told[1]));
+        let answer = of(&told[1]);
+        assert_eq!(3, answer["count"].as_i64().unwrap());
+        assert_eq!(vec!["fresh-skill"], names_in(&answer, "added"));
+        assert_eq!(vec!["old-skill"], names_in(&answer, "removed"));
+        assert_eq!(vec!["plan"], names_in(&answer, "changed"));
+
+        assert_eq!(vec![ChatEffectKind::Frame], chat.from_cli(&j(&update(AGY_ID, THREE_COMMANDS)), &mut record, t0()).iter().map(|e| e.kind).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn a_reload_that_finds_nothing_different_says_so() {
+        let (mut chat, mut record, _) = open("Agy");
+        chat.from_cli(&j(&update(AGY_ID, THREE_COMMANDS)), &mut record, t0());
+        let resume = single(sent(&chat.commands("c1", "viewer-a")));
+        chat.from_cli(&j(&response(id(&resume), &agy_new())), &mut record, t0());
+        let answer = of(&single_where(chat.from_cli(&j(&update(AGY_ID, THREE_COMMANDS)), &mut record, t0()), |e| e.kind == ChatEffectKind::Reply));
+        assert_eq!(
+            (3i64, 0usize, 0usize, 0usize),
+            (answer["count"].as_i64().unwrap(), names_in(&answer, "added").len(), names_in(&answer, "removed").len(), names_in(&answer, "changed").len())
+        );
+    }
+
+    #[test]
+    fn a_reload_waits_for_the_turn_to_end_and_what_is_typed_while_it_runs_waits_for_it() {
+        let mut early = AcpChat::new("Agy", CWD, "", "", "", "");
+        let hello = single(sent(&early.start()));
+        early.from_cli(&j(&response(id(&hello), AGY_INIT)), &mut HostRecord::default(), t0());
+        assert_eq!("The session is still opening.", s(&of(&single(early.commands("c0", "viewer-a"))), "error"));
+
+        let (mut chat, mut record, _) = open("Agy");
+        let turn = prompt(&mut chat, &mut record, "busy now");
+        let refused = single(chat.commands("c1", "viewer-a"));
+        assert_eq!(hd(ChatEffectKind::Reply, "viewer-a", "commands", "c1", false), head(&refused));
+        assert_eq!("Reload when the turn has finished.", s(&of(&refused), "error"));
+        chat.from_cli(&j(&response(id(&turn), &stopped("end_turn"))), &mut record, t0());
+
+        let resume = single(sent(&chat.commands("c2", "viewer-a")));
+        assert_eq!("session/resume", method(&resume));
+        assert_eq!("The skills are already being reloaded.", s(&of(&single(chat.commands("c3", "viewer-b"))), "error"));
+        assert_eq!("The session is already changing.", s(&of(&single(chat.resume("r1", "11111111-1111-4111-8111-111111111111", "viewer-a"))), "error"));
+        assert!(sent(&chat.from_viewer(&j(&user_says("typed meanwhile")), &mut record, t0())).is_empty());
+        let after_it = single(sent(&chat.from_cli(&j(&response(id(&resume), &agy_new())), &mut record, t0())));
+        assert_eq!(("session/prompt", "typed meanwhile"), (method(&after_it).as_str(), s(&params(&after_it)["prompt"][0], "text").as_str()));
+    }
+
+    #[test]
+    fn a_reload_the_agent_refuses_is_told_to_the_asker_and_another_can_be_asked() {
+        let (mut chat, mut record, _) = open("Agy");
+        chat.from_cli(&j(&update(AGY_ID, THREE_COMMANDS)), &mut record, t0());
+        let first = single(sent(&chat.commands("c1", "viewer-a")));
+        let failed = single(chat.from_cli(&j(&failure(id(&first), "not now")), &mut record, t0()));
+        assert_eq!(hd(ChatEffectKind::Reply, "viewer-a", "commands", "c1", false), head(&failed));
+        assert_eq!("Antigravity could not reload its skills: not now", s(&of(&failed), "error"));
+        assert!(!chat.from_cli(&j(&update(AGY_ID, THREE_COMMANDS)), &mut record, t0()).iter().any(|e| e.kind == ChatEffectKind::Reply));
+
+        let second = single(sent(&chat.commands("c2", "viewer-a")));
+        assert!(chat.from_cli(&j(&response(id(&second), &agy_new())), &mut record, t0()).is_empty());
+        let third = single(sent(&chat.commands("c3", "viewer-b")));
+        assert_eq!("session/resume", method(&third));
+        chat.from_cli(&j(&response(id(&third), &agy_new())), &mut record, t0());
+        let answer = single_where(chat.from_cli(&j(&update(AGY_ID, RELOADED_COMMANDS)), &mut record, t0()), |e| e.kind == ChatEffectKind::Reply);
+        assert_eq!(hd(ChatEffectKind::Reply, "viewer-b", "commands", "c3", true), head(&answer));
+    }
+
+    #[test]
+    fn moving_to_another_conversation_ends_a_reload_that_was_waiting_for_the_commands() {
+        let (mut chat, mut record, _) = open("Agy");
+        let resume = single(sent(&chat.commands("c1", "viewer-a")));
+        chat.from_cli(&j(&response(id(&resume), &agy_new())), &mut record, t0());
+        assert_eq!("session/load", method(&single(sent(&chat.resume("r1", "11111111-1111-4111-8111-111111111111", "viewer-a")))));
+        assert!(
+            !chat
+                .from_cli(&j(&update("11111111-1111-4111-8111-111111111111", RELOADED_COMMANDS)), &mut record, t0())
+                .iter()
+                .any(|e| e.kind == ChatEffectKind::Reply)
+        );
+    }
+
+    #[test]
+    fn a_move_is_refused_with_the_reason_when_it_cannot_be_made() {
+        let (mut chat, mut record, _) = open("OpenCode");
+        for (session, why) in [("../elsewhere", "That is not a conversation."), ("", "That is not a conversation."), (OC_ID, "That conversation is the one open here.")] {
+            let refused = single(chat.resume("r0", session, "viewer-a"));
+            let frame = of(&refused);
+            assert_eq!(
+                (ChatEffectKind::Reply, "viewer-a", "resumed", "r0", false, why),
+                (
+                    refused.kind,
+                    refused.tag.as_str(),
+                    ty(&frame).as_str(),
+                    s(&frame, "request").as_str(),
+                    frame["ok"].as_bool().unwrap(),
+                    s(&frame, "error").as_str()
+                ),
+                "row {session:?}"
+            );
+        }
+        let turn = prompt(&mut chat, &mut record, "busy now");
+        assert_eq!("Stop the current turn first.", s(&of(&single(chat.resume("r1", OC_OTHER, "viewer-a"))), "error"));
+        chat.from_cli(&j(&response(id(&turn), &stopped("end_turn"))), &mut record, t0());
+
+        assert_eq!("session/load", method(&single(sent(&chat.resume("r2", OC_OTHER, "viewer-a")))));
+        assert_eq!("The session is already changing.", s(&of(&single(chat.resume("r3", OC_THIRD, "viewer-b"))), "error"));
+
+        let mut early = AcpChat::new("OpenCode", CWD, "", "", "", "");
+        let hello = single(sent(&early.start()));
+        early.from_cli(&j(&response(id(&hello), OC_INIT)), &mut HostRecord::default(), t0());
+        assert_eq!("The session is already changing.", s(&of(&single(early.resume("r4", OC_OTHER, "viewer-a"))), "error"));
+    }
+
+    #[test]
+    fn a_move_replays_the_conversation_into_a_fresh_scrollback_named_as_the_list_named_it() {
+        let (mut chat, mut record, _) = open("OpenCode");
+        let list = single(sent(&chat.sessions("s1", "viewer-a")));
+        chat.from_cli(
+            &j(&response(
+                id(&list),
+                &page(
+                    None,
+                    &[
+                        listed(OC_ID, Some(r"C:\Temp\acplab\ws"), "Create and update note.txt", "2026-11-13T13:28:47.366Z"),
+                        listed(OC_OTHER, Some(r"C:\Temp\acplab\ws"), "Exact reply instruction", "2026-11-13T13:26:56.168Z"),
+                    ],
+                ),
+            )),
+            &mut record,
+            t0(),
+        );
+
+        let load = single(sent(&chat.resume("r1", OC_OTHER, "viewer-a")));
+        assert_eq!(("session/load", OC_OTHER, CWD), (method(&load).as_str(), s(&params(&load), "sessionId").as_str(), s(&params(&load), "cwd").as_str()));
+        assert!(chat.from_viewer(&j(&user_says("after the move")), &mut record, t0()).is_empty());
+        assert!(chat.from_cli(&j(&update(OC_OTHER, &chunk_of("user_message_chunk", "Reply with exactly: ok", "msg_1d516f5b9001user0000000001"))), &mut record, t0()).is_empty());
+        assert!(chat.from_cli(&j(&update(OC_OTHER, &chunk_of("agent_message_chunk", "ok", "msg_1d516f5c0001cknepk9K9XP7Km"))), &mut record, t0()).is_empty());
+        assert_eq!(OC_ID, record.session_id);
+
+        let loaded = chat.from_cli(&j(&response(id(&load), &oc_config())), &mut record, after(3.0));
+        let seed = seeded(&loaded);
+        assert_eq!((OC_OTHER, "Exact reply instruction", false), (seed.session.as_str(), seed.title.as_str(), seed.earlier));
+        let lines: Vec<Value> = seed.lines.iter().map(|x| l(x)).collect();
+        assert_eq!(
+            vec![("user".to_string(), "Reply with exactly: ok".to_string()), ("assistant".to_string(), "ok".to_string())],
+            lines.iter().map(|x| (ty(x), said(x))).collect::<Vec<_>>()
+        );
+        for x in &lines {
+            assert!(x["history"].as_bool().unwrap());
+        }
+        assert_eq!((OC_OTHER, "Exact reply instruction"), (record.session_id.as_str(), record.title.as_str()));
+        assert!(frames(&loaded).iter().any(|f| ty(f) == "catalog"));
+        assert!(sent(&loaded).is_empty());
+        let next = single(sent(&chat.tick(&mut record, after(5.0))));
+        assert_eq!(
+            ("session/prompt", OC_OTHER, "after the move"),
+            (method(&next).as_str(), s(&params(&next), "sessionId").as_str(), s(&params(&next)["prompt"][0], "text").as_str())
+        );
+
+        assert!(chat.from_cli(&j(&update(OC_ID, &chunk_of("agent_message_chunk", "from the old one", "msg_old"))), &mut record, t0()).is_empty());
+    }
+
+    #[test]
+    fn a_move_that_fails_tells_the_asker_and_the_session_stays() {
+        let (mut chat, mut record, _) = open("OpenCode");
+        let load = single(sent(&chat.resume("r1", OC_OTHER, "viewer-b")));
+        let told = single(chat.from_cli(&j(&failure(id(&load), "Session not found")), &mut record, t0()));
+        assert_eq!(
+            (ChatEffectKind::Reply, "viewer-b", false, "Could not resume that conversation: Session not found"),
+            (told.kind, told.tag.as_str(), of(&told)["ok"].as_bool().unwrap(), s(&of(&told), "error").as_str())
+        );
+        assert_eq!(OC_ID, record.session_id);
+        assert_eq!(OC_ID, s(&params(&prompt(&mut chat, &mut record, "still here")), "sessionId"));
+    }
+
+    #[test]
+    fn a_replay_larger_than_the_scrollback_keeps_the_newest_lines_and_is_named_by_what_was_first_said_in_them() {
+        let (mut chat, mut record, _) = open_with("OpenCode", "", "", "", 600);
+        let load = single(sent(&chat.resume("r1", OC_OTHER, "viewer-a")));
+        for replayed in [
+            chunk_of("user_message_chunk", &"a".repeat(300), "msg_u1"),
+            chunk_of("agent_message_chunk", &"b".repeat(300), "msg_a1"),
+            chunk_of("user_message_chunk", "short question", "msg_u2"),
+            chunk_of("agent_message_chunk", "tail", "msg_a2"),
+        ] {
+            chat.from_cli(&j(&update(OC_OTHER, &replayed)), &mut record, t0());
+        }
+        let seed = seeded(&chat.from_cli(&j(&response(id(&load), &oc_config())), &mut record, t0()));
+        assert_eq!(vec!["msg_u2", "msg_a2"], seed.lines.iter().map(|x| s(&l(x), "uuid")).collect::<Vec<_>>());
+        assert!(seed.lines.iter().map(|x| x.len() + 1).sum::<usize>() <= 600);
+        assert_eq!("short question", seed.title);
+    }
+
+    #[test]
+    fn there_is_never_an_earlier_page_to_give() {
+        let (mut chat, _, _) = open("OpenCode");
+        let pg = single(chat.history("h1", "msg_1d5188c07001fdiBvEW46G1J9u", "viewer-a"));
+        assert_eq!((ChatEffectKind::Reply, "viewer-a"), (pg.kind, pg.tag.as_str()));
+        let frame = of(&pg);
+        assert_eq!(("history", "h1", 0usize, true), (ty(&frame).as_str(), s(&frame, "request").as_str(), lines_of(&frame).len(), next_of(&frame).is_null()));
+    }
+
+    #[test]
+    fn the_agents_commands_go_into_the_catalog() {
+        let (mut chat, mut record, _) = open("OpenCode");
+        let told = chat.from_cli(
+            &j(&update(
+                OC_ID,
+                r#"{"sessionUpdate":"available_commands_update","availableCommands":[{"name":"init","description":"guided AGENTS.md setup"},{"name":"review","description":"review changes [commit|branch|pr], defaults to uncommitted"},{"name":"","description":"nameless"}]}"#,
+            )),
+            &mut record,
+            t0(),
+        );
+        let catalog_effect = single(told.iter().filter(|e| e.kind == ChatEffectKind::Frame).collect::<Vec<_>>());
+        let catalog = of(catalog_effect);
+        assert_eq!("catalog", ty(&catalog));
+        assert_eq!(
+            vec![
+                ("init".to_string(), "guided AGENTS.md setup".to_string(), String::new()),
+                ("review".to_string(), "review changes [commit|branch|pr], defaults to uncommitted".to_string(), String::new()),
+            ],
+            catalog["commands"].as_array().unwrap().iter().map(|c| (s(c, "name"), s(c, "description"), s(c, "hint"))).collect::<Vec<_>>()
+        );
+        assert_eq!(String::from_utf8(catalog_effect.data.clone()).unwrap(), chat.catalog_frame());
+        assert_eq!(3, catalog["models"].as_array().unwrap().len());
+    }
+
+    #[test]
+    fn what_is_not_this_sessions_or_not_an_object_is_let_go() {
+        let (mut chat, mut record, _) = open("OpenCode");
+        assert!(chat.from_cli(&j(&update(OC_OTHER, &chunk_of("agent_message_chunk", "not here", "msg_x"))), &mut record, t0()).is_empty());
+        for odd in [
+            "[]",
+            "7",
+            r#"{"jsonrpc":"2.0","method":"session/update"}"#,
+            r#"{"jsonrpc":"2.0","method":"session/update","params":[]}"#,
+            r#"{"jsonrpc":"2.0","id":999,"result":{}}"#,
+            r#"{"jsonrpc":"2.0","id":"x","result":{}}"#,
+        ] {
+            assert!(chat.from_cli(&j(odd), &mut record, t0()).is_empty(), "from the agent: {odd}");
+        }
+        for odd in [
+            r#"{"type":"user"}"#,
+            r#"{"type":"user","message":7}"#,
+            r#"{"type":"control_response","response":5}"#,
+            r#"{"type":"control_request","request":[]}"#,
+            "{}",
+        ] {
+            assert!(sent(&chat.from_viewer(&j(odd), &mut record, t0())).is_empty(), "from a viewer: {odd}");
+        }
+    }
+
+    #[test]
+    fn a_conversation_too_long_for_the_scrollback_says_there_is_more_and_hands_it_over_a_page_at_a_time() {
+        let (mut chat, _, seed) = reopened("OpenCode", 500, 6_000, None);
+        assert!(seed.earlier);
+        let shown: Vec<Value> = seed.lines.iter().map(|x| l(x)).collect();
+        assert!((20..=60).contains(&shown.len()), "{} shown", shown.len());
+        assert_eq!("answer 500", said(shown.last().unwrap()));
+
+        let pg = earlier(&mut chat, &s(&shown[0], "uuid"));
+        assert_eq!(("history", "h1"), (ty(&pg).as_str(), s(&pg, "request").as_str()));
+        let lines = lines_of(&pg);
+        assert_eq!(PAGE_LINES, lines.len());
+        assert!(next_of(&pg).is_number(), "next is {}", next_of(&pg));
+        let first = shown.len();
+        let nth = |from_end: usize| {
+            let line = 1000 - from_end;
+            format!("{}{}", if line % 2 == 0 { "question " } else { "answer " }, line / 2 + 1)
+        };
+        assert_eq!(nth(first + 1), said(&lines[lines.len() - 1]));
+        assert_eq!(nth(first + 2), said(&lines[lines.len() - 2]));
+        assert_eq!(nth(first + PAGE_LINES), said(&lines[0]));
+
+        let second = lines_of(&earlier(&mut chat, &s(&lines[0], "uuid")));
+        assert_eq!(PAGE_LINES, second.len());
+        assert_eq!(nth(first + PAGE_LINES + 1), said(&second[second.len() - 1]));
+        let last = earlier(&mut chat, &s(&second[0], "uuid"));
+        assert!(next_of(&last).is_null(), "next is {}", next_of(&last));
+        let start = lines_of(&last);
+        assert_eq!(("question 1".to_string(), 1000 - first - 2 * PAGE_LINES), (said(&start[0]), start.len()));
+
+        for none in [s(&start[0], "uuid"), "no-such-message".to_string(), String::new()] {
+            let empty = earlier(&mut chat, &none);
+            assert_eq!((0usize, true), (lines_of(&empty).len(), next_of(&empty).is_null()), "before {none:?}");
+        }
+        let asked_for = single(chat.history("h7", &s(&shown[0], "uuid"), "viewer-b"));
+        assert_eq!((ChatEffectKind::Reply, "viewer-b", "h7"), (asked_for.kind, asked_for.tag.as_str(), s(&of(&asked_for), "request").as_str()));
+    }
+
+    #[test]
+    fn a_page_is_as_many_lines_as_fit_and_never_none_while_there_are_some() {
+        let mut chat = AcpChat::new("OpenCode", CWD, "", "", "", "").with_budget(2_000);
+        let mut record = HostRecord::default();
+        let hello = single(sent(&chat.start()));
+        let create = single(sent(&chat.from_cli(&j(&response(id(&hello), OC_INIT)), &mut record, t0())));
+        chat.from_cli(&j(&response(id(&create), &oc_new())), &mut record, t0());
+        let load = single(sent(&chat.resume("r1", OC_OTHER, "viewer-a")));
+        let big = "x".repeat((PAGE_BYTES * 3 / 5) as usize);
+        for answer in ["start", big.as_str(), big.as_str(), big.as_str(), "end"] {
+            chat.from_cli(&j(&update(OC_OTHER, &chunk("user_message_chunk", "q"))), &mut record, t0());
+            chat.from_cli(&j(&update(OC_OTHER, &chunk("agent_message_chunk", answer))), &mut record, t0());
+        }
+        let shown: Vec<Value> = seeded(&chat.from_cli(&j(&response(id(&load), &oc_config())), &mut record, t0())).lines.iter().map(|x| l(x)).collect();
+        assert_eq!("end", said(shown.last().unwrap()));
+        assert_eq!("q", said(&shown[0]));
+
+        let pg = lines_of(&earlier(&mut chat, &s(&shown[0], "uuid")));
+        assert_eq!(vec![1, big.len()], pg.iter().map(|x| said(x).len()).collect::<Vec<_>>());
+
+        let mut huge = AcpChat::new("OpenCode", CWD, "", "", "", "").with_budget(2_000);
+        let huge_hello = single(sent(&huge.start()));
+        let create = single(sent(&huge.from_cli(&j(&response(id(&huge_hello), OC_INIT)), &mut record, t0())));
+        huge.from_cli(&j(&response(id(&create), &oc_new())), &mut record, t0());
+        let load = single(sent(&huge.resume("r1", OC_OTHER, "viewer-a")));
+        huge.from_cli(&j(&update(OC_OTHER, &chunk("agent_message_chunk", &"y".repeat((PAGE_BYTES * 2) as usize)))), &mut record, t0());
+        huge.from_cli(&j(&update(OC_OTHER, &chunk("user_message_chunk", "after it"))), &mut record, t0());
+        huge.from_cli(&j(&update(OC_OTHER, &chunk("agent_message_chunk", &"z".repeat(3_000)))), &mut record, t0());
+        let shown: Vec<Value> = seeded(&huge.from_cli(&j(&response(id(&load), &oc_config())), &mut record, t0())).lines.iter().map(|x| l(x)).collect();
+        assert_eq!(1, shown.len());
+        let two = lines_of(&earlier(&mut huge, &s(&shown[0], "uuid")));
+        assert_eq!("after it", said(&single(two.clone())));
+        assert_eq!((PAGE_BYTES * 2) as usize, said(&single(lines_of(&earlier(&mut huge, &s(&two[0], "uuid"))))).len());
+    }
+
+    #[test]
+    fn what_is_said_after_a_conversation_is_opened_is_remembered_with_its_time_for_the_pages_to_come() {
+        let (mut chat, mut record, seed) = reopened("OpenCode", 2, 1_000_000, None);
+        assert!(!seed.earlier);
+        let turn = single_where(sent(&chat.from_viewer(&j(&user_says("and now?")), &mut record, after(60.0))), |m| method(m) == "session/prompt");
+        chat.from_cli(&j(&update(OC_OTHER, &chunk("agent_message_chunk", "Now this."))), &mut record, after(62.0));
+        chat.from_cli(&j(&update(OC_OTHER, AGY_RUN)), &mut record, after(63.0));
+        chat.from_cli(&j(&update(OC_OTHER, AGY_RUN_DONE)), &mut record, after(64.0));
+        chat.from_cli(&j(&update(OC_OTHER, &chunk("agent_message_chunk", "All done."))), &mut record, after(65.0));
+        let ended = kept(&chat.from_cli(&j(&response(id(&turn), &stopped("end_turn"))), &mut record, after(66.0)));
+        assert_eq!("All done.", said(&ended[0]));
+
+        let pg = lines_of(&earlier(&mut chat, &s(&ended[0], "uuid")));
+        assert_eq!(vec!["question 1", "answer 1", "question 2", "answer 2", "and now?", "Now this."], pg.iter().take(6).map(said).collect::<Vec<_>>());
+        assert_eq!(vec!["assistant", "user"], pg.iter().skip(6).map(ty).collect::<Vec<_>>());
+        assert_eq!(
+            vec![
+                None,
+                None,
+                None,
+                None,
+                some("2026-11-13T13:01:00.000Z"),
+                some("2026-11-13T13:01:03.000Z"),
+                some("2026-11-13T13:01:03.000Z"),
+                some("2026-11-13T13:01:04.000Z"),
+            ],
+            pg.iter().map(when).collect::<Vec<_>>()
+        );
+        assert_eq!(format!("{}:r", s(&pg[6], "uuid")), s(&pg[7], "uuid"));
+        assert_eq!(some("2026-11-13T13:01:06.000Z"), when(&ended[0]));
+    }
+
+    #[test]
+    fn moving_to_another_conversation_or_starting_one_leaves_nothing_of_the_last_ones_past() {
+        let (mut chat, mut record, seed) = reopened("OpenCode", 30, 1_500, None);
+        assert!(seed.earlier);
+        let oldest = s(&l(&seed.lines[0]), "uuid");
+        assert_ne!(0, lines_of(&earlier(&mut chat, &oldest)).len());
+
+        let load = single(sent(&chat.resume("r2", OC_THIRD, "viewer-a")));
+        chat.from_cli(&j(&update(OC_THIRD, &chunk("user_message_chunk", "another one"))), &mut record, t0());
+        assert_ne!(0, lines_of(&earlier(&mut chat, &oldest)).len());
+        let next = seeded(&chat.from_cli(&j(&response(id(&load), &oc_config())), &mut record, t0()));
+        assert!(!next.earlier);
+        assert_eq!(0, lines_of(&earlier(&mut chat, &oldest)).len());
+        assert_eq!(0, lines_of(&earlier(&mut chat, &s(&l(&next.lines[0]), "uuid"))).len());
+    }
+
+    #[test]
+    fn the_past_is_kept_up_to_a_size_and_the_oldest_of_it_goes_first() {
+        let (mut chat, mut record, _) = reopened("OpenCode", 0, 1_000_000, None);
+        chat.log_most = 1_200;
+        let mut last = String::new();
+        for i in 1..=20 {
+            let turn = single_where(sent(&chat.from_viewer(&j(&user_says(&format!("question {i}"))), &mut record, after(i as f64))), |m| method(m) == "session/prompt");
+            chat.from_cli(&j(&update(OC_OTHER, &chunk("agent_message_chunk", &format!("answer {i}")))), &mut record, after(i as f64));
+            last = s(&kept(&chat.from_cli(&j(&response(id(&turn), &stopped("end_turn"))), &mut record, after(i as f64)))[0], "uuid");
+        }
+        let pg = earlier(&mut chat, &last);
+        let lines: Vec<Value> = lines_of(&pg).into_iter().filter(|x| ty(x) != "result").collect();
+        assert!(next_of(&pg).is_null(), "next is {}", next_of(&pg));
+        assert_eq!("question 20", said(lines.last().unwrap()));
+        assert!((2..=12).contains(&lines.len()), "{} lines", lines.len());
+        assert!(!lines.iter().any(|x| matches!(said(x).as_str(), "question 1" | "answer 1" | "question 10")));
+    }
+
+    #[test]
+    fn a_replayed_antigravity_conversation_gets_the_times_its_transcript_on_disk_has() {
+        let disk = FakeDisk::default();
+        disk.keep(
+            AGY_OTHER,
+            steps_of(&[
+                asked(0, "2026-03-04T10:00:05Z", "question 1"),
+                planned(1, "2026-03-04T10:00:07Z", "answer 1", "", &[]),
+                asked(2, "2026-03-04T18:30:00Z", "question 2"),
+                planned(3, "2026-03-04T18:30:09Z", "answer 2", "", &[]),
+            ]),
+        );
+
+        let (mut chat, _, seed) = reopened("Agy", 3, 1_000_000, Some(disk.clone()));
+        let lines: Vec<Value> = seed.lines.iter().map(|x| l(x)).collect();
+        assert_eq!(
+            vec![some("2026-03-04T10:00:05.000Z"), some("2026-03-04T10:00:07.000Z"), some("2026-03-04T18:30:00.000Z"), some("2026-03-04T18:30:09.000Z"), None, None],
+            lines.iter().map(when).collect::<Vec<_>>()
+        );
+        for x in &lines {
+            assert!(x["history"].as_bool().unwrap());
+        }
+        assert_eq!(some("2026-03-04T10:00:05.000Z"), when(&lines_of(&earlier(&mut chat, &s(&lines[1], "uuid")))[0]));
+
+        let elsewhere = FakeDisk::default();
+        elsewhere.keep(OC_OTHER, disk.0.lock().unwrap().kept[AGY_OTHER].clone());
+        for x in reopened("OpenCode", 2, 1_000_000, Some(elsewhere)).2.lines.iter().map(|x| l(x)) {
+            assert_eq!(None, when(&x));
+        }
+        for x in reopened("Agy", 2, 1_000_000, Some(FakeDisk::default())).2.lines.iter().map(|x| l(x)) {
+            assert_eq!(None, when(&x));
+        }
+    }
+
+    #[test]
+    fn the_call_that_starts_a_subagent_reads_as_an_agent_with_its_role_and_what_it_was_asked() {
+        let (mut chat, mut record, _) = open("Agy");
+        prompt(&mut chat, &mut record, "have a subagent list the files");
+        let shown = single(kept(&chat.from_cli(&j(&update(AGY_ID, &spawning("call_sp1", "in_progress", "File Lister", false))), &mut record, after(4.0))));
+        let call = block(&shown);
+        assert_eq!(("tool_use", "call_sp1", "Agent"), (s(&call, "type").as_str(), s(&call, "id").as_str(), s(&call, "name").as_str()));
+        let input = &call["input"];
+        assert_eq!(
+            ("File Lister", "List the files.", "self"),
+            (s(input, "description").as_str(), s(input, "prompt").as_str(), s(input, "subagent_type").as_str())
+        );
+        let bare = single(kept(&chat.from_cli(&j(&update(AGY_ID, &spawning("call_sp2", "in_progress", "", false))), &mut record, after(5.0))));
+        assert_eq!("Subagent", s(&block(&bare)["input"], "description"));
+    }
+
+    #[test]
+    fn how_far_along_a_subagent_is_reads_by_what_its_command_is_for() {
+        let (mut chat, mut record, _) = delegated("File Lister", false);
+        chat.outside(news(AGY_ID, vec![(SUB1, "File Lister", ALIVE, steps_of(&[notice(0, "2026-03-04T10:00:00Z", "your task")]))]), &mut record, after(6.0));
+        let ran = kept(&chat.outside(
+            news(
+                AGY_ID,
+                vec![(
+                    SUB1,
+                    "File Lister",
+                    ALIVE,
+                    steps_of(&[calling(1, "2026-03-04T10:00:02Z", "run_command", &[("CommandLine", "\"dir /b\""), ("toolSummary", "\"List the files\"")])]),
+                )],
+            ),
+            &mut record,
+            after(10.0),
+        ));
+        assert_eq!(("dir /b", "List the files"), (s(&block(&ran[0])["input"], "command").as_str(), s(&block(&ran[0])["input"], "summary").as_str()));
+        assert_eq!("Shell List the files", s(&ran[1], "description"));
+    }
+
+    #[test]
+    fn what_a_subagent_does_is_shown_under_its_call_as_it_writes_it_and_the_session_waits_on_it() {
+        let (mut chat, mut record, turn) = delegated("File Lister", false);
+        let seen = kept(&chat.outside(news(AGY_ID, vec![(SUB1, "File Lister", ALIVE, steps_of(&[notice(0, "2026-03-04T10:00:00Z", "your task")]))]), &mut record, after(6.0)));
+        let started = single(seen);
+        assert_eq!(
+            ("system", "task_started", "call_sp1", SUB1, "File Lister", true),
+            (
+                ty(&started).as_str(),
+                s(&started, "subtype").as_str(),
+                s(&started, "tool_use_id").as_str(),
+                s(&started, "task_id").as_str(),
+                s(&started, "description").as_str(),
+                started["is_backgrounded"].as_bool().unwrap()
+            )
+        );
+        assert_eq!("busy", record.agent_status);
+
+        chat.from_cli(&j(&response(turn, &stopped("end_turn"))), &mut record, after(9.0));
+        assert_eq!(("scheduled", "Stop"), (record.agent_status.as_str(), record.last_event.as_str()));
+
+        let ran = kept(&chat.outside(
+            news(AGY_ID, vec![(SUB1, "File Lister", ALIVE, steps_of(&[planned(1, "2026-03-04T10:00:02Z", "", "I will list them.", &[("run_command", "CommandLine", "\"dir /b\"")])]))]),
+            &mut record,
+            after(10.0),
+        ));
+        assert_eq!(vec!["assistant", "system"], ran.iter().map(ty).collect::<Vec<_>>());
+        assert_eq!(
+            (some("call_sp1"), "tool_use".to_string(), "Shell".to_string(), "dir /b".to_string()),
+            (parent(&ran[0]), s(&block(&ran[0]), "type"), s(&block(&ran[0]), "name"), s(&block(&ran[0])["input"], "command"))
+        );
+        assert_eq!(
+            ("task_progress", "call_sp1", "Shell dir /b", 1i64),
+            (s(&ran[1], "subtype").as_str(), s(&ran[1], "tool_use_id").as_str(), s(&ran[1], "description").as_str(), ran[1]["usage"]["tool_uses"].as_i64().unwrap())
+        );
+        assert_eq!(some("2026-11-13T13:00:10.000Z"), when(&ran[0]));
+
+        let back = kept(&chat.outside(
+            news(
+                AGY_ID,
+                vec![(
+                    SUB1,
+                    "File Lister",
+                    ALIVE,
+                    steps_of(&[outcome(2, "2026-03-04T10:00:09Z", "Created At: then\nCompleted At: later\nCreated At: then\nCompleted At: later\na.txt\nb.txt", "DONE")]),
+                )],
+            ),
+            &mut record,
+            after(17.0),
+        ));
+        assert_eq!(
+            ("user".to_string(), some("call_sp1"), "tool_result".to_string(), s(&block(&ran[0]), "id"), "a.txt\nb.txt".to_string()),
+            (ty(&back[0]), parent(&back[0]), s(&block(&back[0]), "type"), s(&block(&back[0]), "tool_use_id"), s(&block(&back[0]), "content"))
+        );
+        assert_eq!("scheduled", record.agent_status);
+
+        let reported = chat.outside(
+            news(AGY_ID, vec![(SUB1, "File Lister", ALIVE, steps_of(&[planned(3, "2026-03-04T10:00:12Z", "Two files: a.txt and b.txt.", "", &[])]))]),
+            &mut record,
+            after(20.0),
+        );
+        let done = kept(&reported);
+        assert_eq!((some("call_sp1"), "Two files: a.txt and b.txt.".to_string()), (parent(&done[0]), said(&done[0])));
+        let last = done.last().unwrap();
+        assert_eq!(("task_notification", "call_sp1", "completed"), (s(last, "subtype").as_str(), s(last, "tool_use_id").as_str(), s(last, "status").as_str()));
+        assert_ne!(s(&ran[0], "uuid"), s(&done[0], "uuid"));
+        assert_eq!("busy", record.agent_status);
+        assert!(passed(&reported).iter().any(|x| ty(x) == "system" && s(x, "subtype") == "init"));
+        chat.from_cli(&j(&update(AGY_ID, &chunk("agent_message_chunk", "The subagent found two files."))), &mut record, after(22.0));
+        assert_eq!("The subagent found two files.", said(&single(kept(&chat.tick(&mut record, after(24.0))))));
+        assert_eq!("result", ty(&single(kept(&chat.tick(&mut record, after(52.0))))));
+        assert_eq!("idle", record.agent_status);
+        assert!(chat.outside(news(AGY_ID, vec![(SUB1, "File Lister", ALIVE, Vec::new())]), &mut record, after(60.0)).is_empty());
+        assert_eq!("idle", record.agent_status);
+
+        let again = kept(&chat.outside(news(AGY_ID, vec![(SUB1, "File Lister", ALIVE, steps_of(&[notice(4, "2026-03-04T10:05:00Z", "one more thing")]))]), &mut record, after(300.0)));
+        assert_eq!("task_started", s(&single(again), "subtype"));
+        assert_eq!("scheduled", record.agent_status);
+    }
+
+    #[test]
+    fn a_subagent_that_ends_with_nothing_said_by_anyone_stops_being_waited_on() {
+        let (mut chat, mut record, _) = delegated("File Lister", true);
+        assert_eq!("idle", record.agent_status);
+        chat.outside(
+            news(AGY_ID, vec![(SUB1, "File Lister", ALIVE, steps_of(&[planned(1, "2026-03-04T10:00:02Z", "", "", &[("run_command", "CommandLine", "\"build\"")])]))]),
+            &mut record,
+            after(10.0),
+        );
+        assert_eq!("scheduled", record.agent_status);
+
+        let stopped_effects = chat.outside(news(AGY_ID, vec![(SUB1, "File Lister", "SUBAGENT_STATE_KILLED", Vec::new())]), &mut record, after(40.0));
+        let killed = single(kept(&stopped_effects));
+        assert_eq!(("task_notification", "stopped"), (s(&killed, "subtype").as_str(), s(&killed, "status").as_str()));
+        assert!(passed(&stopped_effects).is_empty());
+        assert_eq!("idle", record.agent_status);
+
+        let (mut quiet, mut waiting, _) = delegated("File Lister", true);
+        quiet.outside(
+            news(AGY_ID, vec![(SUB1, "File Lister", ALIVE, steps_of(&[planned(1, "2026-03-04T10:00:02Z", "", "", &[("run_command", "CommandLine", "\"build\"")])]))]),
+            &mut waiting,
+            after(10.0),
+        );
+        quiet.tick(&mut waiting, after((10 + 29 * 60) as f64));
+        assert_eq!("scheduled", waiting.agent_status);
+        quiet.tick(&mut waiting, after((10 + 30 * 60) as f64));
+        assert_eq!("idle", waiting.agent_status);
+    }
+
+    #[test]
+    fn each_subagent_goes_under_the_call_that_started_it_by_order_and_by_role() {
+        let (mut chat, mut record, _) = open("Agy");
+        prompt(&mut chat, &mut record, "two helpers");
+        chat.from_cli(&j(&update(AGY_ID, &spawning("call_a", "in_progress", "Reader", false))), &mut record, after(1.0));
+        chat.from_cli(&j(&update(AGY_ID, &spawning("call_a", "completed", "Reader", true))), &mut record, after(1.0));
+        chat.from_cli(&j(&update(AGY_ID, &spawning("call_b", "in_progress", "Writer", false))), &mut record, after(2.0));
+        chat.from_cli(&j(&update(AGY_ID, &spawning("call_c", "in_progress", "Reader", false))), &mut record, after(3.0));
+        let first = single(kept(&chat.outside(news(AGY_ID, vec![(SUB2, "Writer", ALIVE, Vec::new())]), &mut record, after(4.0))));
+        assert_eq!(("call_b", SUB2), (s(&first, "tool_use_id").as_str(), s(&first, "task_id").as_str()));
+        const SUB3: &str = "cccccccc-dddd-4eee-8fff-000000000000";
+        let readers = kept(&chat.outside(news(AGY_ID, vec![(SUB1, "Reader", ALIVE, Vec::new()), (SUB3, "Reader", ALIVE, Vec::new())]), &mut record, after(5.0)));
+        assert_eq!(
+            vec![("call_a".to_string(), SUB1.to_string()), ("call_c".to_string(), SUB3.to_string())],
+            readers.iter().map(|x| (s(x, "tool_use_id"), s(x, "task_id"))).collect::<Vec<_>>()
+        );
+        assert!(kept(&chat.outside(news(AGY_ID, vec![(SUB1, "Reader", ALIVE, Vec::new())]), &mut record, after(6.0))).is_empty());
+        assert_eq!("Agent", s(&block(&single(kept(&chat.from_cli(&j(&update(AGY_ID, &spawning("call_d", "in_progress", "Writer", false))), &mut record, after(7.0))))), "name"));
+    }
+
+    #[test]
+    fn a_subagents_turn_ends_only_with_words_and_no_call() {
+        let (mut chat, mut record, turn) = delegated("File Lister", false);
+        let lines = kept(&chat.outside(
+            news(
+                AGY_ID,
+                vec![(
+                    SUB1,
+                    "File Lister",
+                    ALIVE,
+                    steps_of(&[planned(1, "2026-03-04T10:00:02Z", "First I will write the note.", "", &[("write_file", "Path", "\"C:\\\\x\\\\note.txt\"")])]),
+                )],
+            ),
+            &mut record,
+            after(6.0),
+        ));
+        assert_eq!(vec![some("task_started"), None, None, some("task_progress")], lines.iter().map(sub).collect::<Vec<_>>());
+        let next = kept(&chat.outside(
+            news(
+                AGY_ID,
+                vec![(
+                    SUB1,
+                    "File Lister",
+                    ALIVE,
+                    steps_of(&[
+                        outcome(2, "2026-03-04T10:00:03Z", "Created At: then\nCommand: whatever\nCommand output:\nwritten", "DONE"),
+                        planned(3, "2026-03-04T10:00:04Z", "", "What next?", &[]),
+                    ]),
+                )],
+            ),
+            &mut record,
+            after(6.0),
+        ));
+        assert_eq!(vec![None, some("task_progress")], next.iter().map(sub).collect::<Vec<_>>());
+        assert_eq!(
+            ("First I will write the note.", "Edit", r"C:\x\note.txt", "written"),
+            (
+                said(&lines[1]).as_str(),
+                s(&block(&lines[2]), "name").as_str(),
+                s(&block(&lines[2])["input"], "file_path").as_str(),
+                s(&block(&next[0]), "content").as_str()
+            )
+        );
+        let message = kept(&chat.outside(
+            news(AGY_ID, vec![(SUB1, "File Lister", ALIVE, steps_of(&[planned(4, "2026-03-04T10:00:05Z", "", "", &[("send_message", "Message", "\"All written.\"")])]))]),
+            &mut record,
+            after(7.0),
+        ));
+        assert_eq!(("Send message", "All written."), (s(&block(&message[0]), "name").as_str(), s(&block(&message[0])["input"], "description").as_str()));
+
+        let over = chat.outside(
+            news(
+                AGY_ID,
+                vec![(SUB1, "File Lister", ALIVE, steps_of(&[outcome(5, "2026-03-04T10:00:06Z", "sent", "DONE"), planned(6, "2026-03-04T10:00:07Z", "Done.", "", &[])]))],
+            ),
+            &mut record,
+            after(8.0),
+        );
+        assert_eq!("task_notification", s(kept(&over).last().unwrap(), "subtype"));
+        assert!(passed(&over).is_empty());
+        assert_eq!("busy", record.agent_status);
+        chat.from_cli(&j(&response(turn, &stopped("end_turn"))), &mut record, after(9.0));
+        assert_eq!("idle", record.agent_status);
+        assert!(chat.tick(&mut record, after(60.0)).is_empty());
+        assert_eq!("idle", record.agent_status);
+    }
+
+    #[test]
+    fn a_subagent_waits_for_its_call_to_be_shown_with_all_it_has_done_meanwhile() {
+        let (mut chat, mut record, _) = open("Agy");
+        prompt(&mut chat, &mut record, "a helper");
+        assert!(kept(&chat.from_cli(&j(&update(AGY_ID, &spawning("call_a", "pending", "Reader", false))), &mut record, after(1.0))).is_empty());
+        assert!(
+            kept(&chat.outside(
+                news(AGY_ID, vec![(SUB1, "Reader", ALIVE, steps_of(&[planned(1, "2026-03-04T10:00:02Z", "On it.", "", &[("run_command", "CommandLine", "\"dir\"")])]))]),
+                &mut record,
+                after(2.0),
+            ))
+            .is_empty()
+        );
+        assert!(kept(&chat.outside(news(AGY_ID, vec![(SUB1, "Reader", ALIVE, steps_of(&[outcome(2, "2026-03-04T10:00:03Z", "a.txt", "DONE")]))]), &mut record, after(3.0))).is_empty());
+        let shown = kept(&chat.from_cli(&j(&update(AGY_ID, &spawning("call_a", "in_progress", "Reader", true))), &mut record, after(4.0)));
+        assert_eq!(vec!["assistant", "system", "assistant", "assistant", "user", "system"], shown.iter().map(ty).collect::<Vec<_>>());
+        assert_eq!(
+            ("Agent", "task_started", "On it.", "Shell", "a.txt", "task_progress"),
+            (
+                s(&block(&shown[0]), "name").as_str(),
+                s(&shown[1], "subtype").as_str(),
+                said(&shown[2]).as_str(),
+                s(&block(&shown[3]), "name").as_str(),
+                s(&block(&shown[4]), "content").as_str(),
+                s(&shown[5], "subtype").as_str()
+            )
+        );
+    }
+
+    #[test]
+    fn a_subagent_no_call_of_this_conversation_started_is_never_put_under_one() {
+        let (mut chat, mut record, _) = open("Agy");
+        prompt(&mut chat, &mut record, "a helper");
+        assert!(kept(&chat.outside(news(AGY_ID, vec![(SUB1, "Reader", ALIVE, steps_of(&[planned(1, "2026-03-04T10:00:02Z", "On it.", "", &[])]))]), &mut record, after(1.0))).is_empty());
+        let late = kept(&chat.from_cli(&j(&update(AGY_ID, &spawning("call_a", "in_progress", "Reader", false))), &mut record, after(2.0)));
+        assert_eq!(vec!["assistant", "system", "assistant", "system"], late.iter().map(ty).collect::<Vec<_>>());
+        assert_eq!(
+            ("tool_use".to_string(), "task_started".to_string(), some("call_a"), "task_notification".to_string()),
+            (s(&block(&late[0]), "type"), s(&late[1], "subtype"), parent(&late[2]), s(&late[3], "subtype"))
+        );
+
+        let (mut other, mut other_record, _) = delegated("File Lister", true);
+        assert!(
+            kept(&other.outside(
+                news(AGY_ID, vec![(SUB1, "Somebody Else", ALIVE, steps_of(&[planned(1, "2026-03-04T10:00:02Z", "Hello.", "", &[])]))]),
+                &mut other_record,
+                after(10.0),
+            ))
+            .is_empty()
+        );
+        assert_eq!("idle", other_record.agent_status);
+        assert!(other.outside(news(AGY_OTHER, vec![(SUB1, "File Lister", ALIVE, Vec::new())]), &mut other_record, after(11.0)).is_empty());
+        let (mut moved, mut moved_record, _) = open("Agy");
+        let load = single(sent(&moved.resume("r1", AGY_OTHER, "viewer-a")));
+        moved.from_cli(&j(&update(AGY_OTHER, &spawning("call_old", "completed", "File Lister", false))), &mut moved_record, after(1.0));
+        moved.from_cli(&j(&response(id(&load), &agy_loaded())), &mut moved_record, after(2.0));
+        assert!(kept(&moved.outside(news(AGY_OTHER, vec![(SUB1, "File Lister", ALIVE, Vec::new())]), &mut moved_record, after(3.0))).is_empty());
+        assert_eq!("idle", moved_record.agent_status);
+    }
+
+    #[test]
+    fn moving_to_another_conversation_leaves_the_last_ones_subagents_behind() {
+        let (mut chat, mut record, _) = delegated("File Lister", true);
+        chat.outside(news(AGY_ID, vec![(SUB1, "File Lister", ALIVE, Vec::new())]), &mut record, after(10.0));
+        assert_eq!("scheduled", record.agent_status);
+        let load = single(sent(&chat.resume("r1", AGY_OTHER, "viewer-a")));
+        chat.from_cli(&j(&response(id(&load), &agy_loaded())), &mut record, after(12.0));
+        assert_eq!("idle", record.agent_status);
+        assert!(chat.outside(news(AGY_OTHER, vec![(SUB1, "File Lister", ALIVE, steps_of(&[planned(1, "2026-03-04T10:00:02Z", "Still here.", "", &[])]))]), &mut record, after(13.0)).is_empty());
+        chat.tick(&mut record, after(14.0));
+        assert_eq!("idle", record.agent_status);
+    }
+
+    fn reopen_with_subagents(from: &FakeDisk, role: &str, calls: usize) -> Vec<Value> {
+        let mut chat = AcpChat::new("Agy", CWD, "", "", "", "").with_disk(Box::new(from.clone()));
+        let mut record = HostRecord::default();
+        let hello = single(sent(&chat.start()));
+        let create = single(sent(&chat.from_cli(&j(&response(id(&hello), AGY_INIT)), &mut record, t0())));
+        chat.from_cli(&j(&response(id(&create), &agy_new())), &mut record, t0());
+        let load = single(sent(&chat.resume("r1", AGY_OTHER, "viewer-a")));
+        chat.from_cli(&j(&update(AGY_OTHER, &chunk("user_message_chunk", "have a subagent list the files"))), &mut record, t0());
+        for i in 1..=calls {
+            chat.from_cli(&j(&update(AGY_OTHER, &spawning(&format!("call_old{i}"), "completed", role, false))), &mut record, t0());
+        }
+        chat.from_cli(&j(&update(AGY_OTHER, &chunk("agent_message_chunk", "It found one file."))), &mut record, t0());
+        let lines: Vec<Value> = seeded(&chat.from_cli(&j(&response(id(&load), &agy_loaded())), &mut record, t0())).lines.iter().map(|x| l(x)).collect();
+        assert_eq!("idle", record.agent_status);
+        lines
+    }
+
+    #[test]
+    fn a_reopened_conversation_shows_what_its_subagents_did_and_none_of_them_as_at_work() {
+        let disk = FakeDisk::default();
+        disk.helpers(AGY_OTHER, vec![AgySubagent { id: SUB1.into(), role: "File Lister".into(), type_name: "self".into(), state: ALIVE.into(), spawn_step: 2 }]);
+        disk.keep(
+            SUB1,
+            steps_of(&[
+                notice(0, "2026-03-04T10:00:00Z", "your task"),
+                planned(1, "2026-03-04T10:00:02Z", "", "", &[("run_command", "CommandLine", "\"dir /b\"")]),
+                outcome(2, "2026-03-04T10:00:09Z", "a.txt", "DONE"),
+                planned(3, "2026-03-04T10:00:12Z", "One file.", "", &[]),
+            ]),
+        );
+
+        let lines = reopen_with_subagents(&disk, "File Lister", 1);
+        assert_eq!(
+            vec!["user", "assistant", "user", "system", "assistant", "user", "assistant", "system", "system", "assistant"],
+            lines.iter().map(ty).collect::<Vec<_>>()
+        );
+        for x in &lines {
+            assert!(x["history"].as_bool().unwrap());
+        }
+        assert_eq!(
+            ("task_started", "call_old1", "File Lister"),
+            (s(&lines[3], "subtype").as_str(), s(&lines[3], "tool_use_id").as_str(), s(&lines[3], "description").as_str())
+        );
+        assert_eq!(
+            (some("call_old1"), "Shell".to_string(), some("2026-03-04T10:00:02.000Z")),
+            (parent(&lines[4]), s(&block(&lines[4]), "name"), when(&lines[4]))
+        );
+        assert_eq!((some("call_old1"), "a.txt".to_string()), (parent(&lines[5]), s(&block(&lines[5]), "content")));
+        assert_eq!((some("call_old1"), "One file.".to_string()), (parent(&lines[6]), said(&lines[6])));
+        assert_eq!(("task_progress", 1i64), (s(&lines[7], "subtype").as_str(), lines[7]["usage"]["tool_uses"].as_i64().unwrap()));
+        assert_eq!(("task_notification", "completed"), (s(&lines[8], "subtype").as_str(), s(&lines[8], "status").as_str()));
+        assert_eq!("It found one file.", said(&lines[9]));
+
+        let first_two: Vec<AgyStep> = disk.0.lock().unwrap().kept[SUB1].iter().take(2).cloned().collect();
+        disk.keep(SUB1, first_two);
+        let cut = reopen_with_subagents(&disk, "File Lister", 1);
+        let before_last = &cut[cut.len() - 2];
+        assert_eq!(("task_notification", "stopped"), (s(before_last, "subtype").as_str(), s(before_last, "status").as_str()));
+
+        assert_eq!(vec!["user", "assistant", "user", "assistant", "user", "assistant"], reopen_with_subagents(&disk, "File Lister", 2).iter().map(ty).collect::<Vec<_>>());
+        assert_eq!(vec!["user", "assistant", "user", "assistant"], reopen_with_subagents(&disk, "Somebody Else", 1).iter().map(ty).collect::<Vec<_>>());
+        assert_eq!(vec!["user", "assistant", "user", "assistant"], reopen_with_subagents(&FakeDisk::default(), "File Lister", 1).iter().map(ty).collect::<Vec<_>>());
+        let plain = FakeDisk::default();
+        plain.helpers(AGY_OTHER, vec![AgySubagent { id: SUB1.into(), role: String::new(), type_name: "self".into(), state: ALIVE.into(), spawn_step: 2 }]);
+        plain.keep(SUB1, disk.0.lock().unwrap().kept[SUB1].clone());
+        assert!(reopen_with_subagents(&plain, "File Lister", 1).iter().any(|x| ty(x) == "system" && s(x, "subtype") == "task_started"));
+        disk.0.lock().unwrap().helpers.get_mut(AGY_OTHER).unwrap().push(AgySubagent { id: SUB2.into(), role: "File Lister".into(), type_name: "self".into(), state: ALIVE.into(), spawn_step: 5 });
+        assert_eq!(vec!["user", "assistant", "user", "assistant"], reopen_with_subagents(&disk, "File Lister", 1).iter().map(ty).collect::<Vec<_>>());
+    }
+}
