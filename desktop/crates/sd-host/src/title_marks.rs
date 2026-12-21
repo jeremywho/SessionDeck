@@ -3,12 +3,23 @@
 //! Claude leads its terminal title with a mark that doubles as a spinner while it works
 //! (✳ ◐ ◑ ◒ …), Codex with ◆. The mark is not part of the name: the name is what is left after it.
 
+use std::sync::LazyLock;
+
+use regex::Regex;
+
+fn letter_or_digit(c: char) -> bool {
+    static LETTER_OR_DIGIT: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^[\p{L}\p{Nd}]$").expect("valid class"));
+    let mut buf = [0u8; 4];
+    LETTER_OR_DIGIT.is_match(c.encode_utf8(&mut buf))
+}
+
 /// The title without a leading mark and the space after it; a bare exe path becomes its file name.
 pub fn strip(title: &str) -> String {
     let t = title.trim();
     if let Some(first) = t.chars().next() {
         let rest = &t[first.len_utf8()..];
-        if !first.is_alphanumeric() && rest.starts_with(' ') {
+        if !letter_or_digit(first) && rest.starts_with(' ') {
             return rest[1..].trim_start().to_string();
         }
     }
@@ -47,6 +58,11 @@ mod tests {
             ("R16 build", "R16 build"),
             ("  ✳   padded  ", "padded"),
             (r"C:\Windows\System32\CMD.EXE", "CMD"),
+            ("① build", "build"),
+            ("Ⓐ task", "task"),
+            ("Ⅻ note", "note"),
+            ("é clair", "é clair"),
+            ("٣ items", "٣ items"),
             ("✳", "✳"),
             ("", ""),
         ] {
