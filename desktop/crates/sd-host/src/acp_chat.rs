@@ -3235,3 +3235,477 @@ impl ChatAgent for AcpChat {
         vec![self.call("session/fork", Value::Object(params), Pending { what: "fork", request: request.to_string(), tag: tag.to_string(), session, ..Pending::default() })]
     }
 }
+
+/// The fixtures and helpers every port of `Tests/AcpChatTests.cs` shares; the tests themselves live in `tests_*` modules below.
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use crate::agy_disk::AgySubagent;
+    use crate::agy_swarm::AgySwarmNews;
+    use crate::agy_watch::AgySubagentNews;
+    use chrono::TimeZone;
+    use std::sync::{Arc, Mutex};
+
+    pub(crate) const CWD: &str = r"C:\Temp\acplab\ws";
+    pub(crate) const AGY_ID: &str = "2b0cd842-17f7-4199-9be1-89dfd0161b95";
+    pub(crate) const OC_ID: &str = "ses_e2ae77411ffe3oE5bZaI08qWmI";
+    pub(crate) const OC_OTHER: &str = "ses_e2ae90a72ffeXZVQSrnBMnRXK3";
+    pub(crate) const OC_THIRD: &str = "ses_e2ad56e49ffedOuDrd140fy5xs";
+    pub(crate) const AGY_OTHER: &str = "7c1d2e3f-4a5b-4c6d-8e7f-0a1b2c3d4e5f";
+    pub(crate) const SUB1: &str = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+    pub(crate) const SUB2: &str = "bbbbbbbb-cccc-4ddd-8eee-ffffffffffff";
+    pub(crate) const ALIVE: &str = "SUBAGENT_STATE_ALIVE";
+
+    pub(crate) const AGY_INIT: &str = r#"{"protocolVersion":1,"agentCapabilities":{"loadSession":true,"load_session":true,"promptCapabilities":{"image":true,"audio":false,"embeddedContext":true},"sessionCapabilities":{"resume":{},"close":{},"load":{},"list":{},"additionalDirectories":{}}},"agentInfo":{"name":"Antigravity ACP Server","version":"1.5.8"}}"#;
+    pub(crate) const OC_INIT: &str = r#"{"protocolVersion":1,"agentCapabilities":{"loadSession":true,"mcpCapabilities":{"http":true,"sse":false},"promptCapabilities":{"embeddedContext":true,"image":true},"sessionCapabilities":{"additionalDirectories":{},"close":{},"delete":{},"fork":{},"list":{},"resume":{}}},"agentInfo":{"name":"OpenCode","version":"2.2.6"}}"#;
+    pub(crate) const BARE_INIT: &str = r#"{"protocolVersion":1,"agentCapabilities":{"promptCapabilities":{"embeddedContext":true,"image":true},"sessionCapabilities":{"additionalDirectories":{},"close":{}}},"agentInfo":{"name":"OpenCode","version":"2.2.6"}}"#;
+    pub(crate) const AGY_OPTIONS: &str = r#"[{"id":"model","name":"Model","category":"model","type":"select","currentValue":"gemini-4-carbon","options":[{"value":"gemini-4-carbon","name":"Gemini 4 Carbon"},{"value":"gemini-4-argon","name":"Gemini 4 Argon"}]},{"id":"thought_level","name":"Thinking Level","category":"thought_level","type":"select","currentValue":"medium","options":[{"value":"low","name":"Low"},{"value":"medium","name":"Medium"},{"value":"high","name":"High"}]},{"id":"mode","name":"Mode","category":"mode","type":"select","currentValue":"default","options":[{"value":"default","name":"Default","description":"Ask before edits and commands, per your permission settings."},{"value":"accept-edits","name":"Accept edits","description":"Approve file edits in the workspace without asking."},{"value":"plan","name":"Plan","description":"Plan carefully before executing a task."}]}]"#;
+
+    pub(crate) fn agy_new() -> String {
+        format!(r#"{{"sessionId":"{AGY_ID}","configOptions":{AGY_OPTIONS}}}"#)
+    }
+
+    pub(crate) fn agy_loaded() -> String {
+        format!(r#"{{"configOptions":{AGY_OPTIONS}}}"#)
+    }
+
+    pub(crate) fn oc_options(model: &str, effort: &str, mode: &str) -> String {
+        r#"[{"id":"model","name":"Model","category":"model","type":"select","currentValue":"@MODEL@","options":[{"value":"opencode/big-pickle","name":"opencode/Big Pickle"},{"value":"opencode/deepseek-v4.1-flash-free","name":"opencode/DeepSeek V4.1 Flash Free"},{"value":"opencode/gemini-4-hydrogen","name":"opencode/Gemini 4 Hydrogen"}]},{"id":"effort","name":"Effort","description":"Available effort levels for this model","category":"thought_level","type":"select","currentValue":"@EFFORT@","options":[{"value":"low","name":"Low"},{"value":"high","name":"High"},{"value":"max","name":"Max"},{"value":"default","name":"Default"}]},{"id":"mode","name":"Session Mode","category":"mode","type":"select","currentValue":"@MODE@","options":[{"value":"build","name":"Build","description":"The default agent. Executes tools based on configured permissions."},{"value":"plan","name":"Plan","description":"Read-only agent for exploring the codebase and planning work before implementation."}]}]"#
+            .replace("@MODEL@", model)
+            .replace("@EFFORT@", effort)
+            .replace("@MODE@", mode)
+    }
+
+    pub(crate) fn oc_new() -> String {
+        format!(r#"{{"sessionId":"{OC_ID}","configOptions":{}}}"#, oc_options("opencode/gemini-4-hydrogen", "default", "build"))
+    }
+
+    /// `OcConfig()` with its defaults; `oc_config_with` names each value.
+    pub(crate) fn oc_config() -> String {
+        oc_config_with("opencode/gemini-4-hydrogen", "default", "build")
+    }
+
+    pub(crate) fn oc_config_with(model: &str, effort: &str, mode: &str) -> String {
+        format!(r#"{{"configOptions":{}}}"#, oc_options(model, effort, mode))
+    }
+
+    pub(crate) fn t0() -> DateTime<Utc> {
+        Utc.with_ymd_and_hms(2026, 11, 13, 13, 0, 0).unwrap()
+    }
+
+    /// `T0.AddSeconds(seconds)`.
+    pub(crate) fn after(seconds: f64) -> DateTime<Utc> {
+        t0() + TimeDelta::microseconds((seconds * 1_000_000.0).round() as i64)
+    }
+
+    pub(crate) fn j(json: &str) -> Value {
+        serde_json::from_str(json).unwrap_or_else(|e| panic!("not JSON ({e}): {json}"))
+    }
+
+    pub(crate) fn l(line: &[u8]) -> Value {
+        serde_json::from_slice(line).unwrap_or_else(|e| panic!("not JSON ({e}): {}", String::from_utf8_lossy(line)))
+    }
+
+    pub(crate) fn of(e: &ChatEffect) -> Value {
+        l(&e.data)
+    }
+
+    pub(crate) fn ty(e: &Value) -> String {
+        e.get("type").and_then(Value::as_str).unwrap_or("").to_string()
+    }
+
+    fn of_kind(effects: &[ChatEffect], kind: ChatEffectKind) -> Vec<Value> {
+        effects.iter().filter(|e| e.kind == kind).map(of).collect()
+    }
+
+    pub(crate) fn sent(effects: &[ChatEffect]) -> Vec<Value> {
+        of_kind(effects, ChatEffectKind::ToCli)
+    }
+
+    pub(crate) fn kept(effects: &[ChatEffect]) -> Vec<Value> {
+        of_kind(effects, ChatEffectKind::Durable)
+    }
+
+    pub(crate) fn passed(effects: &[ChatEffect]) -> Vec<Value> {
+        of_kind(effects, ChatEffectKind::Live)
+    }
+
+    pub(crate) fn frames(effects: &[ChatEffect]) -> Vec<Value> {
+        of_kind(effects, ChatEffectKind::Frame)
+    }
+
+    /// The one element of a list, as `Enumerable.Single` insists.
+    pub(crate) fn single<T: std::fmt::Debug>(mut items: Vec<T>) -> T {
+        assert_eq!(items.len(), 1, "expected exactly one, got {items:?}");
+        items.remove(0)
+    }
+
+    pub(crate) fn single_where<T: std::fmt::Debug>(items: Vec<T>, keep: impl Fn(&T) -> bool) -> T {
+        single(items.into_iter().filter(|i| keep(i)).collect())
+    }
+
+    pub(crate) fn method(m: &Value) -> String {
+        m.get("method").and_then(Value::as_str).unwrap_or("").to_string()
+    }
+
+    pub(crate) fn id(m: &Value) -> i64 {
+        m["id"].as_i64().unwrap_or_else(|| panic!("no numeric id: {m}"))
+    }
+
+    pub(crate) fn params(m: &Value) -> Value {
+        m.get("params").cloned().unwrap_or_else(|| panic!("no params: {m}"))
+    }
+
+    /// `GetProperty(name).GetString() ?? ""`: the property must be there; null reads as empty.
+    pub(crate) fn s(e: &Value, name: &str) -> String {
+        let v = e.get(name).unwrap_or_else(|| panic!("no {name} in {e}"));
+        v.as_str().unwrap_or("").to_string()
+    }
+
+    pub(crate) fn block(line: &Value) -> Value {
+        line["message"]["content"][0].clone()
+    }
+
+    pub(crate) fn said(line: &Value) -> String {
+        match &line["message"]["content"] {
+            Value::String(t) => t.clone(),
+            _ => s(&block(line), "text"),
+        }
+    }
+
+    pub(crate) fn response(id: i64, result: &str) -> String {
+        format!(r#"{{"jsonrpc":"2.0","id":{id},"result":{result}}}"#)
+    }
+
+    pub(crate) fn failure(id: i64, message: &str) -> String {
+        format!(r#"{{"jsonrpc":"2.0","id":{id},"error":{{"code":-32603,"message":"{message}"}}}}"#)
+    }
+
+    pub(crate) fn update(session: &str, update: &str) -> String {
+        format!(r#"{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"{session}","update":{update}}}}}"#)
+    }
+
+    /// `ChatStream.UserLine`: one person's message, as the CLI reads it from its input.
+    pub(crate) fn user_says(said: &str) -> String {
+        json!({ "type": "user", "message": { "role": "user", "content": said }, "parent_tool_use_id": null, "session_id": "" }).to_string()
+    }
+
+    /// The C# `Answer(key, body)`: a viewer's answer to a request it was shown.
+    pub(crate) fn reply_to(key: &str, body: &str) -> String {
+        format!(r#"{{"type":"control_response","response":{{"subtype":"success","request_id":"{key}","response":{body}}}}}"#)
+    }
+
+    /// The C# `Set(id, body)`: a viewer's control request.
+    pub(crate) fn set(id: &str, body: &str) -> String {
+        format!(r#"{{"type":"control_request","request_id":"{id}","request":{body}}}"#)
+    }
+
+    pub(crate) fn interrupt(id: &str) -> String {
+        set(id, r#"{"subtype":"interrupt"}"#)
+    }
+
+    pub(crate) fn stopped(reason: &str) -> String {
+        format!(r#"{{"stopReason":"{reason}","usage":{{"inputTokens":8175,"outputTokens":25,"totalTokens":8200}}}}"#)
+    }
+
+    /// The C# `Text(kind, text, messageId)`: a chunk of words of one kind.
+    pub(crate) fn chunk_of(kind: &str, said: &str, message_id: &str) -> String {
+        let id = if message_id.is_empty() { String::new() } else { format!(r#","messageId":"{message_id}""#) };
+        format!(r#"{{"sessionUpdate":"{kind}"{id},"content":{{"type":"text","text":{}}}}}"#, json!(said))
+    }
+
+    pub(crate) fn session_of(provider: &str) -> &'static str {
+        if provider == "Agy" { AGY_ID } else { OC_ID }
+    }
+
+    pub(crate) fn init_of(provider: &str) -> &'static str {
+        if provider == "Agy" { AGY_INIT } else { OC_INIT }
+    }
+
+    pub(crate) fn new_of(provider: &str) -> String {
+        if provider == "Agy" { agy_new() } else { oc_new() }
+    }
+
+    /// `OpenWith`: a chat whose agent has answered `initialize` and `session/new`.
+    pub(crate) fn open_with(provider: &str, model: &str, effort: &str, mode: &str, budget: usize) -> (AcpChat, HostRecord, Vec<ChatEffect>) {
+        open_chat(AcpChat::new(provider, CWD, "", model, effort, mode).with_budget(budget))
+    }
+
+    pub(crate) fn open(provider: &str) -> (AcpChat, HostRecord, Vec<ChatEffect>) {
+        open_with(provider, "", "", "", 2 * 1024 * 1024)
+    }
+
+    /// Takes a chat built any way through `initialize` and `session/new`.
+    pub(crate) fn open_chat(mut chat: AcpChat) -> (AcpChat, HostRecord, Vec<ChatEffect>) {
+        let provider = chat.provider.clone();
+        let mut record = HostRecord::default();
+        let hello = single(sent(&chat.start()));
+        let create = single(sent(&chat.from_cli(&j(&response(id(&hello), init_of(&provider))), &mut record, t0())));
+        assert_eq!("session/new", method(&create));
+        let opened = chat.from_cli(&j(&response(id(&create), &new_of(&provider))), &mut record, t0());
+        (chat, record, opened)
+    }
+
+    /// `Prompt`: what a viewer types, as the `session/prompt` it sends.
+    pub(crate) fn prompt(chat: &mut AcpChat, record: &mut HostRecord, said: &str) -> Value {
+        single_where(sent(&chat.from_viewer(&j(&user_says(said)), record, t0())), |m| method(m) == "session/prompt")
+    }
+
+    pub(crate) fn listed(id: &str, cwd: Option<&str>, title: &str, at: &str) -> String {
+        let mut entry = Map::new();
+        entry.insert("sessionId".into(), json!(id));
+        if let Some(cwd) = cwd {
+            entry.insert("cwd".into(), json!(cwd));
+        }
+        entry.insert("title".into(), json!(title));
+        entry.insert("updatedAt".into(), json!(at));
+        Value::Object(entry).to_string()
+    }
+
+    pub(crate) fn page(cursor: Option<&str>, entries: &[String]) -> String {
+        let more = cursor.map_or(String::new(), |c| format!(r#","nextCursor":"{c}""#));
+        format!(r#"{{"sessions":[{}]{more}}}"#, entries.join(","))
+    }
+
+    pub(crate) fn ms(at: &str) -> i64 {
+        DateTime::parse_from_rfc3339(at).unwrap().timestamp_millis()
+    }
+
+    /// `AfterATurn`: a chat whose first turn has ended.
+    pub(crate) fn after_a_turn(provider: &str) -> (AcpChat, HostRecord) {
+        let (mut chat, mut record, _) = open(provider);
+        let turn = prompt(&mut chat, &mut record, "make the diagrams");
+        chat.from_cli(&j(&response(id(&turn), &stopped("end_turn"))), &mut record, t0());
+        assert_eq!("idle", record.agent_status);
+        (chat, record)
+    }
+
+    pub(crate) fn schedule(id: &str, status: &str, update: bool) -> String {
+        format!(
+            r#"{{"sessionUpdate":"{}","toolCallId":"{id}","name":"schedule","args":{{"DurationSeconds":60,"Prompt":"say it","TimerCondition":"any"}},"status":"{status}","kind":"other","title":"Run schedule","rawInput":{{"DurationSeconds":60,"Prompt":"say it"}}}}"#,
+            if update { "tool_call_update" } else { "tool_call" }
+        )
+    }
+
+    pub(crate) fn running(id: &str, status: &str, update: bool) -> String {
+        format!(
+            r#"{{"sessionUpdate":"{}","toolCallId":"{id}","name":"run_command","status":"{status}","kind":"execute","title":"a long job","rawInput":{{"CommandLine":"a long job"}}{}}}"#,
+            if update { "tool_call_update" } else { "tool_call" },
+            if status == "completed" { r#","rawOutput":{"output":"done","exit_code":0}"# } else { "" }
+        )
+    }
+
+    pub(crate) fn still_running(result: &Value) -> Vec<String> {
+        result.get("running").and_then(Value::as_array).map_or_else(Vec::new, |ids| ids.iter().map(|i| i.as_str().unwrap().to_string()).collect())
+    }
+
+    /// `Head`: kind, tag, type, request and ok of a reply.
+    pub(crate) fn head(e: &ChatEffect) -> (ChatEffectKind, String, String, String, bool) {
+        let v = of(e);
+        (e.kind, e.tag.clone(), ty(&v), s(&v, "request"), v["ok"].as_bool().unwrap())
+    }
+
+    pub(crate) fn names_in(frame: &Value, list: &str) -> Vec<String> {
+        frame[list].as_array().unwrap().iter().map(|n| n.as_str().unwrap_or("").to_string()).collect()
+    }
+
+    pub(crate) fn seeded(effects: &[ChatEffect]) -> ChatSeed {
+        single(effects.iter().filter(|e| e.kind == ChatEffectKind::Reset).collect::<Vec<_>>()).seed.clone().unwrap()
+    }
+
+    pub(crate) fn earlier(chat: &mut AcpChat, before: &str) -> Value {
+        of(&single(chat.history("h1", before, "viewer-a")))
+    }
+
+    pub(crate) fn when(line: &Value) -> Option<String> {
+        line.get("timestamp").and_then(Value::as_str).map(String::from)
+    }
+
+    pub(crate) fn under(line: &Value) -> Option<String> {
+        line.get("parent_tool_use_id").and_then(Value::as_str).map(String::from)
+    }
+
+    pub(crate) fn parent(line: &Value) -> Option<String> {
+        assert!(line.get("parent_tool_use_id").is_some(), "no parent_tool_use_id in {line}");
+        under(line)
+    }
+
+    pub(crate) fn top(line: &Value) -> bool {
+        let kind = ty(line);
+        (kind == "user" || kind == "assistant") && under(line).is_none()
+    }
+
+    pub(crate) fn sub(line: &Value) -> Option<String> {
+        if ty(line) == "system" { Some(s(line, "subtype")) } else { None }
+    }
+
+    pub(crate) fn seq(line: &Value) -> i64 {
+        line["seq"].as_i64().unwrap()
+    }
+
+    /// A store of names a test can read after handing it to a chat.
+    #[derive(Clone, Default)]
+    pub(crate) struct SharedNames(pub Arc<Mutex<MemoryChatNames>>);
+
+    impl ChatNameStore for SharedNames {
+        fn of(&self, session: &str) -> String {
+            self.0.lock().unwrap().of(session)
+        }
+
+        fn set(&mut self, session: &str, name: &str) -> bool {
+            self.0.lock().unwrap().set(session, name)
+        }
+    }
+
+    pub(crate) struct NoRoomForNames;
+
+    impl ChatNameStore for NoRoomForNames {
+        fn of(&self, _session: &str) -> String {
+            String::new()
+        }
+
+        fn set(&mut self, _session: &str, _name: &str) -> bool {
+            false
+        }
+    }
+
+    #[derive(Default)]
+    pub(crate) struct DiskState {
+        pub kept: HashMap<String, Vec<AgyStep>>,
+        pub helpers: HashMap<String, Vec<AgySubagent>>,
+        pub swarms: HashMap<String, AgySwarmNews>,
+    }
+
+    /// The C# test `Disk`: what the agent keeps on disk, made up, and changeable after the chat has it.
+    #[derive(Clone, Default)]
+    pub(crate) struct FakeDisk(pub Arc<Mutex<DiskState>>);
+
+    impl FakeDisk {
+        pub(crate) fn keep(&self, conversation: &str, steps: Vec<AgyStep>) {
+            self.0.lock().unwrap().kept.insert(conversation.to_string(), steps);
+        }
+
+        pub(crate) fn helpers(&self, conversation: &str, subagents: Vec<AgySubagent>) {
+            self.0.lock().unwrap().helpers.insert(conversation.to_string(), subagents);
+        }
+
+        pub(crate) fn swarm(&self, conversation: &str, swarm: AgySwarmNews) {
+            self.0.lock().unwrap().swarms.insert(conversation.to_string(), swarm);
+        }
+    }
+
+    impl AgentDisk for FakeDisk {
+        fn steps(&self, conversation: &str) -> Vec<AgyStep> {
+            self.0.lock().unwrap().kept.get(conversation).cloned().unwrap_or_default()
+        }
+
+        fn subagents(&self, conversation: &str) -> Vec<AgySubagent> {
+            self.0.lock().unwrap().helpers.get(conversation).cloned().unwrap_or_default()
+        }
+
+        fn swarm(&self, conversation: &str) -> Option<AgySwarmNews> {
+            self.0.lock().unwrap().swarms.get(conversation).cloned()
+        }
+    }
+
+    /// `Reopened`: a conversation of `turns` short exchanges, replayed into a chat that then serves it.
+    pub(crate) fn reopened(provider: &str, turns: usize, budget: usize, disk: Option<FakeDisk>) -> (AcpChat, HostRecord, ChatSeed) {
+        let mut chat = AcpChat::new(provider, CWD, "", "", "", "").with_budget(budget);
+        if let Some(disk) = disk {
+            chat = chat.with_disk(Box::new(disk));
+        }
+        let (mut chat, mut record, _) = open_chat(chat);
+        let other = if provider == "Agy" { AGY_OTHER } else { OC_OTHER };
+        let load = single(sent(&chat.resume("r1", other, "viewer-a")));
+        for i in 1..=turns {
+            chat.from_cli(&j(&update(other, &chunk_of("user_message_chunk", &format!("question {i}"), ""))), &mut record, t0());
+            chat.from_cli(&j(&update(other, &chunk_of("agent_message_chunk", &format!("answer {i}"), ""))), &mut record, t0());
+        }
+        let loaded = chat.from_cli(&j(&response(id(&load), &if provider == "Agy" { agy_loaded() } else { oc_config() })), &mut record, t0());
+        let seed = seeded(&loaded);
+        (chat, record, seed)
+    }
+
+    pub(crate) fn spawning(id: &str, status: &str, role: &str, update: bool) -> String {
+        format!(
+            r#"{{"sessionUpdate":"{}","toolCallId":"{id}","name":"invoke_subagent","args":{{"Prompt":"List the files.","Role":"{role}","TypeName":"self"}},"status":"{status}","kind":"other","title":"Run invoke_subagent","rawInput":{{"Prompt":"List the files.","Role":"{role}","TypeName":"self"}}}}"#,
+            if update { "tool_call_update" } else { "tool_call" }
+        )
+    }
+
+    /// `StepsOf`: transcript lines as the steps the disk reader makes of them.
+    pub(crate) fn steps_of(lines: &[String]) -> Vec<AgyStep> {
+        lines.iter().map(|l| AgyStep::parse(l.as_bytes()).unwrap_or_else(|| panic!("not a step: {l}"))).collect()
+    }
+
+    /// `News`: what a look at disk found, each subagent numbered by when it was started.
+    pub(crate) fn news(conversation: &str, subagents: Vec<(&str, &str, &str, Vec<AgyStep>)>) -> AgyNews {
+        AgyNews {
+            conversation: conversation.to_string(),
+            subagents: subagents
+                .into_iter()
+                .enumerate()
+                .map(|(i, (id, role, state, steps))| AgySubagentNews {
+                    subagent: AgySubagent { id: id.into(), role: role.into(), type_name: "self".into(), state: state.into(), spawn_step: i as i32 + 2 },
+                    steps,
+                })
+                .collect(),
+            swarm: None,
+        }
+    }
+
+    /// `Delegated`: a turn in which the agent starts one subagent and then ends its turn; the call is over at once.
+    pub(crate) fn delegated(role: &str, ended: bool) -> (AcpChat, HostRecord, i64) {
+        let (mut chat, mut record, _) = open("Agy");
+        let turn = prompt(&mut chat, &mut record, "have a subagent list the files");
+        chat.from_cli(&j(&update(AGY_ID, &spawning("call_sp1", "in_progress", role, false))), &mut record, after(4.0));
+        chat.from_cli(&j(&update(AGY_ID, &spawning("call_sp1", "completed", role, true))), &mut record, after(5.0));
+        if ended {
+            chat.from_cli(&j(&response(id(&turn), &stopped("end_turn"))), &mut record, after(9.0));
+        }
+        (chat, record, id(&turn))
+    }
+
+    pub(crate) fn worker(name: &str, state: &str, activity: &str, steps: i32, heard: Option<DateTime<Utc>>, role: &str) -> AgyMember {
+        AgyMember { name: name.into(), role: role.into(), state: state.into(), activity: activity.into(), steps, failed: false, heard_at: heard }
+    }
+
+    pub(crate) fn posted(seq: i64, agent: &str, said: &str, at: Option<DateTime<Utc>>) -> AgyPost {
+        AgyPost { seq, agent: agent.into(), text: said.into(), at, channel: String::new(), kind: String::new(), is_control: false }
+    }
+
+    /// The C# `Swarmed(conversation, members, posts)` news.
+    pub(crate) fn swarm_news(conversation: &str, members: Option<Vec<AgyMember>>, posts: Vec<AgyPost>) -> AgyNews {
+        AgyNews {
+            conversation: conversation.to_string(),
+            subagents: Vec::new(),
+            swarm: Some(AgySwarmNews { title: "Made-up swarm".into(), members, posts }),
+        }
+    }
+
+    /// `Rested`: an Antigravity chat whose turn has ended, idle.
+    pub(crate) fn rested() -> (AcpChat, HostRecord) {
+        let (mut chat, mut record, _) = open("Agy");
+        let turn = prompt(&mut chat, &mut record, "start a swarm");
+        chat.from_cli(&j(&response(id(&turn), &stopped("end_turn"))), &mut record, after(5.0));
+        assert_eq!("idle", record.agent_status);
+        (chat, record)
+    }
+
+    pub(crate) fn swarm_call(id: &str) -> String {
+        format!(
+            r#"{{"sessionUpdate":"tool_call","toolCallId":"{id}","name":"swarm","status":"completed","kind":"other","title":"Run swarm","rawInput":{{"action":"add","name":"parser"}},"content":[{{"type":"content","content":{{"type":"text","text":"added parser"}}}}]}}"#
+        )
+    }
+
+    #[test]
+    fn the_harness_opens_both_agents() {
+        for provider in ["Agy", "OpenCode"] {
+            let (chat, record, opened) = open(provider);
+            assert_eq!(session_of(provider), record.session_id);
+            assert!(sent(&opened).is_empty());
+            assert_eq!(vec!["catalog", "settings"], frames(&opened).iter().map(ty).collect::<Vec<_>>());
+            assert_eq!(chat.catalog_frame().into_bytes(), opened.iter().find(|e| e.kind == ChatEffectKind::Frame).unwrap().data);
+        }
+    }
+}
