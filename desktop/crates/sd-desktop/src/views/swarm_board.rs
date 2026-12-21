@@ -446,6 +446,7 @@ pub struct SwarmBoardView {
     on_close: Option<CloseCallback>,
     on_poll_board: Option<BoardPoll>,
     on_poll_member: Option<MemberPoll>,
+    link_slop: crate::views::ClickSlop,
     _flash_task: Option<Task<()>>,
     _poll: Task<()>,
     _subscriptions: Vec<Subscription>,
@@ -514,6 +515,7 @@ impl SwarmBoardView {
             on_close: None,
             on_poll_board: None,
             on_poll_member: None,
+            link_slop: crate::views::ClickSlop::default(),
             _flash_task: None,
             _poll,
             _subscriptions: vec![typed, observe, keep],
@@ -907,17 +909,21 @@ impl SwarmBoardView {
         }
     }
 
-    fn markdown(&self, id: impl Into<SharedString>, text: String, cx: &mut Context<Self>) -> TextView {
+    fn markdown(&self, id: impl Into<SharedString>, text: String, cx: &mut Context<Self>) -> crate::views::SelectClickSlop<TextView> {
         let weak = cx.entity().downgrade();
         let sink = self.sink.clone();
-        TextView::markdown(gpui_kit::ElementId::Name(id.into()), text).selectable(true).on_link_click(move |url, _, _, cx| {
+        let view = TextView::markdown(gpui_kit::ElementId::Name(id.into()), text).selectable(true).on_link_click(move |url, event, _, cx| {
+            if event.is_right_click() {
+                return;
+            }
             match cited_seq(url) {
                 Some(seq) => {
                     let _ = weak.update(cx, |this, cx| this.jump_to(seq, cx));
                 }
                 None => sink(AppCommand::OpenLink(url.to_string())),
             }
-        })
+        });
+        self.link_slop.wrap(view)
     }
 
     fn header(&self, ended: bool, p: &DeckPalette, cx: &mut Context<Self>) -> Div {

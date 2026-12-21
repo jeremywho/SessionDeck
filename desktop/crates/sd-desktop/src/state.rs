@@ -247,6 +247,7 @@ pub enum PlatformEffect {
     ApplyTheme { dark: bool },
     CopyText(String),
     AllowDaemonForeground,
+    AllowOpenLinkForeground,
     CheckUpdates,
     ApplyUpdate,
     Quit,
@@ -1233,7 +1234,7 @@ impl AppState {
                 daemon(D::RevokeDevice(id))
             }
             C::AllowFirewall(port) => daemon(D::AllowFirewall(port)),
-            C::OpenLink(uri) => daemon(D::OpenLink(uri)),
+            C::OpenLink(uri) => vec![Effect::Platform(PlatformEffect::AllowOpenLinkForeground), Effect::Daemon(D::OpenLink(uri))],
             C::CopyText(text) => vec![Effect::Platform(PlatformEffect::CopyText(text))],
             C::ToggleAlwaysOnTop => {
                 let next = !self.settings.always_on_top;
@@ -1748,6 +1749,19 @@ mod tests {
             ]
         );
         assert!(state.handle(AppCommand::FocusSessionById("nobody".into())).is_empty());
+    }
+
+    #[test]
+    fn opening_a_link_grants_foreground_handoff_before_asking_the_daemon() {
+        let mut state = AppState::default();
+        let effects = state.handle(AppCommand::OpenLink("https://example.com".into()));
+        assert_eq!(
+            effects,
+            vec![
+                Effect::Platform(PlatformEffect::AllowOpenLinkForeground),
+                Effect::Daemon(DaemonRequest::OpenLink("https://example.com".into())),
+            ]
+        );
     }
 
     #[test]

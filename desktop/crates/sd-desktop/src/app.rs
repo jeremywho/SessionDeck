@@ -771,6 +771,9 @@ impl SessionDeckApp {
                     platform::allow_daemon_foreground(pid);
                 }
             }
+            PlatformEffect::AllowOpenLinkForeground => {
+                platform::allow_any_foreground();
+            }
             PlatformEffect::CheckUpdates => self.check_for_update(true, cx),
             PlatformEffect::ApplyUpdate => self.apply_update(cx),
             PlatformEffect::Quit => self.quit(cx),

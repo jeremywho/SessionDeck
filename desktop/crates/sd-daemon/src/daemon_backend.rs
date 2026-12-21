@@ -254,7 +254,7 @@ pub fn production_action_hooks(forget_session: Arc<dyn Fn(&str) + Send + Sync>) 
 /// windowless child, whose arguments are passed exactly as written.
 pub fn launch(spec: &LaunchSpec) -> Result<(), String> {
     if spec.use_shell_execute {
-        return shell_execute(&spec.file_name, &spec.arguments, &spec.verb);
+        return outside_link::shell_execute(&spec.file_name, &spec.arguments, &spec.verb);
     }
     let mut command = std::process::Command::new(&spec.file_name);
     #[cfg(windows)]
@@ -268,26 +268,6 @@ pub fn launch(spec: &LaunchSpec) -> Result<(), String> {
     #[cfg(not(windows))]
     command.args(spec.arguments.split_whitespace());
     command.spawn().map(drop).map_err(|e| format!("could not start {}: {e}", spec.file_name))
-}
-
-#[cfg(windows)]
-fn shell_execute(file: &str, arguments: &str, verb: &str) -> Result<(), String> {
-    use windows::Win32::UI::Shell::ShellExecuteW;
-    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
-    use windows::core::{HSTRING, PCWSTR};
-    let file_w = HSTRING::from(file);
-    let verb_w = HSTRING::from(verb);
-    let args_w = HSTRING::from(arguments);
-    let verb_p = if verb.is_empty() { PCWSTR::null() } else { PCWSTR(verb_w.as_ptr()) };
-    let args_p = if arguments.is_empty() { PCWSTR::null() } else { PCWSTR(args_w.as_ptr()) };
-    // SAFETY: every string is NUL-terminated UTF-16 that outlives the call.
-    let result = unsafe { ShellExecuteW(None, verb_p, &file_w, args_p, PCWSTR::null(), SW_SHOWNORMAL) };
-    if result.0 as isize > 32 { Ok(()) } else { Err(format!("could not open {file} (shell error {})", result.0 as isize)) }
-}
-
-#[cfg(not(windows))]
-fn shell_execute(file: &str, _arguments: &str, _verb: &str) -> Result<(), String> {
-    Err(format!("could not open {file}: no shell on this platform"))
 }
 
 /// `CodexScanner.PlanMeters` as the footer shows them, tooltips and all.

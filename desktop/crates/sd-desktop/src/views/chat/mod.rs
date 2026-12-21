@@ -180,6 +180,7 @@ pub struct ChatView {
 
     find: FindState,
     grip: Option<GripDrag>,
+    link_slop: crate::views::ClickSlop,
     asks: AskState,
     composer: Composer,
 
@@ -266,6 +267,7 @@ impl ChatView {
             next_preview: 1,
             find,
             grip: None,
+            link_slop: crate::views::ClickSlop::default(),
             asks: AskState::default(),
             composer,
             _subscriptions: subscriptions,
@@ -2455,5 +2457,89 @@ mod tests {
         assert_eq!(inner["message"]["content"].as_str(), Some("first\nsecond"));
         let after = chat.read_with(cx, |c, cx| c.composer.input.read(cx).value().to_string());
         assert!(after.is_empty(), "composer clears after submit");
+    }
+
+    #[test]
+    fn clicking_a_chat_link_opens_it_even_with_pointer_jitter_while_a_real_drag_still_selects() {
+        let mut app = TestAppContext::single();
+        app.update(gpui_kit::init);
+        let (sink, sent) = recording_sink();
+        let (root, cx) = app.add_window_view(|window, cx| {
+            let saved = sd_protocol::Settings { chat_zoom: 1.1, chat_column_width: Some(1728.0), ..Default::default() };
+            let state = cx.new(|_| AppState::new(saved));
+            let chat = cx.new(|cx| ChatView::new(state, sink, window, cx));
+            gpui_kit::base::Root::new(chat, window, cx)
+        });
+        cx.simulate_window_resize(cx.window_handle(), size(px(1920.), px(1080.)));
+        let chat = root.read_with(cx, |r, _| r.view().clone().downcast::<ChatView>().unwrap());
+        chat.update(cx, |chat, cx| {
+            ingest_assistant_text(chat, "a-link-1", "[Example link](https://example.com/md)");
+            ingest_assistant_text(chat, "a-link-2", "https://example.com/bare");
+            ingest_assistant_text(chat, "a-link-3", "- [`foo.rs`](file:///C:/foo.rs) and [#123](https://github.com/jeremywho/SessionDeck/pull/1)");
+            chat.after_model_change(cx);
+        });
+        settle_chat_window(cx);
+        cx.update(|window, cx| chat.update(cx, |chat, cx| chat.focus_composer(window, cx)));
+        frame(cx);
+
+        let mods = gpui_kit::Modifiers::default();
+        for (ix, row_sel, expected_url) in [
+            (0, "chat-row-0", "https://example.com/md"),
+            (1, "chat-row-1", "https://example.com/bare"),
+            (2, "chat-row-2", "file:///C:/foo.rs"),
+        ] {
+            let bounds = cx.debug_bounds(row_sel).unwrap_or_else(|| panic!("row {ix} drawn"));
+            let click_pt = (20..220)
+                .step_by(8)
+                .find_map(|dx| {
+                    let pt = point(bounds.left() + px(dx as f32), bounds.center().y);
+                    sent.lock().unwrap().clear();
+                    cx.simulate_mouse_down(pt, MouseButton::Left, mods);
+                    cx.simulate_mouse_up(pt, MouseButton::Left, mods);
+                    (!sent.lock().unwrap().is_empty()).then_some(pt)
+                })
+                .unwrap_or_else(|| panic!("row {ix} link hit not found"));
+
+            // Hover + pointer jitter within 4px slop (with frames painted mid-click) must still open the link.
+            for (dx, dy) in [(0.5_f32, 0.0_f32), (1.0, 0.0), (2.0, 1.5), (3.0, 2.0)] {
+                sent.lock().unwrap().clear();
+                cx.simulate_mouse_move(click_pt, None, mods);
+                frame(cx);
+                cx.simulate_mouse_down(click_pt, MouseButton::Left, mods);
+                frame(cx);
+                let jitter = point(click_pt.x + px(dx), click_pt.y + px(dy));
+                cx.simulate_mouse_move(jitter, Some(MouseButton::Left), mods);
+                frame(cx);
+                cx.simulate_mouse_up(jitter, MouseButton::Left, mods);
+                assert_eq!(
+                    *sent.lock().unwrap(),
+                    vec![AppCommand::OpenLink(expected_url.to_string())],
+                    "row {ix} click with ({dx}, {dy}) px jitter must open {expected_url}"
+                );
+            }
+
+            // Right-clicking a link must not open it.
+            sent.lock().unwrap().clear();
+            cx.simulate_mouse_down(click_pt, MouseButton::Right, mods);
+            cx.simulate_mouse_up(click_pt, MouseButton::Right, mods);
+            assert!(sent.lock().unwrap().is_empty(), "right-clicking a link must not open it");
+        }
+
+        // A genuine drag past the 4px slop selects text and must NOT open the link.
+        let bounds = cx.debug_bounds("chat-row-0").unwrap();
+        let start = point(bounds.left() + px(34.), bounds.center().y);
+        let end = point(start.x + px(60.), start.y);
+        sent.lock().unwrap().clear();
+        cx.simulate_mouse_down(start, MouseButton::Left, mods);
+        frame(cx);
+        cx.simulate_mouse_move(point(start.x + px(2.), start.y), Some(MouseButton::Left), mods);
+        frame(cx);
+        cx.simulate_mouse_move(end, Some(MouseButton::Left), mods);
+        frame(cx);
+        cx.simulate_mouse_up(end, MouseButton::Left, mods);
+        frame(cx);
+        assert!(sent.lock().unwrap().is_empty(), "dragging to select across a link must not open it");
+        let selected = cx.update(gpui_kit::base::TextSelection::selected_text);
+        assert!(!selected.trim().is_empty(), "dragging past click slop must still select link text");
     }
 }

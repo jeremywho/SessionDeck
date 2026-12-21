@@ -825,6 +825,20 @@ pub fn allow_daemon_foreground(daemon_pid: u32) -> bool {
     }
 }
 
+/// Opening an external link hops from this foreground window -> daemon -> browser broker -> existing browser
+/// process, so Windows needs `ASFW_ANY` while handling the click to let the browser take focus.
+pub fn allow_any_foreground() -> bool {
+    #[cfg(windows)]
+    {
+        use windows::Win32::UI::WindowsAndMessaging::{ASFW_ANY, AllowSetForegroundWindow};
+        unsafe { AllowSetForegroundWindow(ASFW_ANY) }.is_ok()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -185,21 +185,87 @@ fn explorer(_raw_args: &str) -> bool {
 
 #[cfg(windows)]
 fn shell_open(target: &str) -> bool {
-    use windows::Win32::UI::Shell::ShellExecuteW;
-    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
-    use windows::core::{HSTRING, PCWSTR, w};
-    let file = HSTRING::from(target);
-    let result = unsafe { ShellExecuteW(None, w!("open"), &file, PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL) };
-    let ok = result.0 as isize > 32;
-    if !ok {
-        crate::paths::log_error(&format!("open-link shell open failed ({}) for {target}", result.0 as isize));
+    match shell_execute(target, "", "") {
+        Ok(()) => true,
+        Err(e) => {
+            crate::paths::log_error(&format!("open-link {e}"));
+            false
+        }
     }
-    ok
 }
 
 #[cfg(not(windows))]
 fn shell_open(_target: &str) -> bool {
     false
+}
+
+/// Runs `ShellExecuteExW` on a dedicated STA thread with `SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI`,
+/// matching `.NET`'s `Process.Start(UseShellExecute = true)` so protocol handlers and shell
+/// extensions (such as `FirefoxURL` / DDE / COM verbs) finish synchronously in an STA apartment.
+#[cfg(windows)]
+pub(crate) fn shell_execute(file: &str, arguments: &str, verb: &str) -> Result<(), String> {
+    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+    shell_execute_with_show(file, arguments, verb, SW_SHOWNORMAL.0)
+}
+
+#[cfg(windows)]
+fn shell_execute_with_show(file: &str, arguments: &str, verb: &str, n_show: i32) -> Result<(), String> {
+    let file = file.to_string();
+    let arguments = arguments.to_string();
+    let verb = verb.to_string();
+    let handle = std::thread::Builder::new()
+        .name("sd-shell-exec".into())
+        .spawn(move || shell_execute_on_sta_thread(&file, &arguments, &verb, n_show))
+        .map_err(|e| format!("could not start shell thread: {e}"))?;
+    handle.join().unwrap_or_else(|_| Err("shell launch thread panicked".into()))
+}
+
+#[cfg(windows)]
+fn shell_execute_on_sta_thread(file: &str, arguments: &str, verb: &str, n_show: i32) -> Result<(), String> {
+    use windows::Win32::Foundation::GetLastError;
+    use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize};
+    use windows::Win32::UI::Shell::{SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW, ShellExecuteExW};
+    use windows::core::{HSTRING, PCWSTR};
+
+    let coinit = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) };
+    let need_uninit = coinit.is_ok();
+
+    let file_w = HSTRING::from(file);
+    let verb_w = HSTRING::from(verb);
+    let args_w = HSTRING::from(arguments);
+    let verb_p = if verb.is_empty() { PCWSTR::null() } else { PCWSTR(verb_w.as_ptr()) };
+    let args_p = if arguments.is_empty() { PCWSTR::null() } else { PCWSTR(args_w.as_ptr()) };
+
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI,
+        lpVerb: verb_p,
+        lpFile: PCWSTR(file_w.as_ptr()),
+        lpParameters: args_p,
+        nShow: n_show,
+        ..Default::default()
+    };
+
+    // SAFETY: `info` and every UTF-16 string it points to remain valid across the synchronous call.
+    let result = unsafe { ShellExecuteExW(&mut info) };
+    let outcome = match result {
+        Ok(()) => Ok(()),
+        Err(err) => {
+            let win32 = unsafe { GetLastError().0 };
+            let inst = info.hInstApp.0 as isize;
+            Err(format!("could not open {file} (win32 {win32}, hinst {inst}: {err})"))
+        }
+    };
+
+    if need_uninit {
+        unsafe { CoUninitialize() };
+    }
+    outcome
+}
+
+#[cfg(not(windows))]
+pub(crate) fn shell_execute(file: &str, _arguments: &str, _verb: &str) -> Result<(), String> {
+    Err(format!("could not open {file}: no shell on this platform"))
 }
 
 #[cfg(test)]
@@ -376,5 +442,17 @@ mod tests {
     #[test]
     fn the_action_names_match_the_wire() {
         assert_eq!(["none", "web", "open", "show", "folder"], [Kind::None, Kind::Web, Kind::Open, Kind::Show, Kind::Folder].map(Kind::action));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn shell_execute_runs_on_sta_thread_and_reports_win32_errors_without_ui() {
+        use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
+        let windir = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+        let cmd = format!(r"{windir}\System32\cmd.exe");
+        assert_eq!(shell_execute_with_show(&cmd, "/c exit 0", "", SW_HIDE.0), Ok(()));
+        let err = shell_execute_with_show(r"C:\nonexistent_sd_shell_exec_probe_9a7494e\missing.exe", "", "", SW_HIDE.0)
+            .expect_err("missing target must fail cleanly without error UI");
+        assert!(err.contains("could not open") && err.contains("win32 "), "{err}");
     }
 }

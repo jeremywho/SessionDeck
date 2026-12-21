@@ -334,15 +334,12 @@ impl DesktopDaemonContext {
                 Some(series) => DesktopResponse::of(200, &json!({ "board": b.prs_toggle_series(&series) })),
                 None => DesktopResponse::bad_json(),
             }),
-            ("POST", "/desktop/open-link") => later(move || match text_of(body, "uri") {
-                Some(uri) => DesktopResponse::of(200, &b.open_link(&uri)),
-                None => DesktopResponse::bad_json(),
-            }),
+            ("POST", "/desktop/open-link") => Box::pin(self.open_link(body)),
             ("POST", "/desktop/focus-external") => Box::pin(self.focus_external(body)),
             ("GET", "/desktop/profiles") => later(move || DesktopResponse::of(200, &b.list_profiles())),
             ("POST", "/desktop/pair-code") => later(move || self.pair_code()),
             ("GET", "/desktop/devices") => later(move || DesktopResponse::of(200, &json!({ "devices": DesktopFrames::device_list(&b.devices()) }))),
-            ("POST", "/desktop/firewall") => later(move || self.firewall(body)),
+            ("POST", "/desktop/firewall") => Box::pin(self.firewall(body)),
             _ => return None,
         })
     }
@@ -467,6 +464,15 @@ impl DesktopDaemonContext {
         }
     }
 
+    async fn open_link(&self, body: &[u8]) -> DesktopResponse {
+        let Some(uri) = text_of(body, "uri") else { return DesktopResponse::bad_json() };
+        let backend = self.backend.clone();
+        let result = tokio::task::spawn_blocking(move || backend.open_link(&uri))
+            .await
+            .unwrap_or_else(|_| OpenLinkResult { action: "none".into(), target: String::new(), opened: false });
+        DesktopResponse::of(200, &result)
+    }
+
     async fn focus_external(&self, body: &[u8]) -> DesktopResponse {
         let Some(doc) = parse(body) else { return DesktopResponse::bad_json() };
         // Never a deck-hosted session: its window is the deck's own, and reading it through UI Automation slows the deck for good.
@@ -542,7 +548,7 @@ impl DesktopDaemonContext {
         )
     }
 
-    fn firewall(&self, body: &[u8]) -> DesktopResponse {
+    async fn firewall(&self, body: &[u8]) -> DesktopResponse {
         let mut port = i32::from(self.backend.settings_snapshot().gateway.port);
         if !body.is_empty() {
             let Some(doc) = parse(body) else { return DesktopResponse::bad_json() };
@@ -550,7 +556,11 @@ impl DesktopDaemonContext {
                 port = asked;
             }
         }
-        DesktopResponse::of(200, &self.backend.allow_firewall(port))
+        let backend = self.backend.clone();
+        let result = tokio::task::spawn_blocking(move || backend.allow_firewall(port))
+            .await
+            .unwrap_or_else(|e| FirewallResult { ok: false, error: format!("Firewall task failed: {e}") });
+        DesktopResponse::of(200, &result)
     }
 
     /// The deck's hosts as upkeep judges them. A host is restartable unattended only when its live conversation is

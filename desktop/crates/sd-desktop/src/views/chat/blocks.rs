@@ -431,25 +431,26 @@ impl ChatView {
         }
     }
 
-    pub(super) fn markdown_view(&self, key: Option<ItemKey>, id: String, text: &str, p: &DeckPalette) -> TextView {
+    pub(super) fn markdown_view(&self, key: Option<ItemKey>, id: String, text: &str, p: &DeckPalette) -> crate::views::SelectClickSlop<TextView> {
         self.markdown_view_on(key, id, text, p, false)
     }
 
-    pub(super) fn markdown_view_on(&self, key: Option<ItemKey>, id: String, text: &str, p: &DeckPalette, on_raised: bool) -> TextView {
+    pub(super) fn markdown_view_on(&self, key: Option<ItemKey>, id: String, text: &str, p: &DeckPalette, on_raised: bool) -> crate::views::SelectClickSlop<TextView> {
         let sink = self.sink.clone();
         let palette = *p;
         let view = match key.and_then(|k| self.markdown.get(&k)).and_then(|list| list.iter().find(|e| e.id == id)) {
             Some(entry) => TextView::new(&entry.state),
             None => TextView::markdown(SharedString::from(id), SharedString::from(prepare_markdown(text))),
         };
-        view.style(chat_markdown_style(p, on_raised))
+        let view = view
+            .style(chat_markdown_style(p, on_raised))
             .selectable(true)
             .markdown_extensions(NO_RAW_HTML.clone())
             .image_source(|_| ImageSource::from(Arc::new(Image::empty())))
             .link(|link, _| safe_link(&link.url).then(|| link.clone()))
             .link_tooltip(|url, window, cx| Tooltip::new(url.clone()).build(window, cx))
-            .on_link_click(move |url, _, _, _| {
-                if safe_link(url) {
+            .on_link_click(move |url, event, _, _| {
+                if !event.is_right_click() && safe_link(url) {
                     sink(AppCommand::OpenLink(url.to_string()));
                 }
             })
@@ -463,7 +464,8 @@ impl ChatView {
                     .gap_2()
                     .when_some(lang, |d, lang| d.child(div().text_xs().text_color(palette.chat_fg3).child(lang)))
                     .child(code_copy_button(SharedString::from(format!("{key}-btn")), key, code, &palette))
-            })
+            });
+        self.link_slop.wrap(view)
     }
 
     pub(super) fn render_block(&self, row: usize, block: &DisplayBlock<'_>, p: &DeckPalette, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
