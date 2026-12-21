@@ -382,7 +382,7 @@ impl Composer {
         let input = cx.new(|cx| TextareaState::new(window, cx).auto_grow(1, 12).submit_on_enter(true).placeholder("Message"));
         let sub = cx.subscribe_in(&input, window, |this: &mut ChatView, _, event: &InputEvent, window, cx| match event {
             InputEvent::Change => this.composer_changed(cx),
-            InputEvent::PressEnter { .. } => this.submit(window, cx),
+            InputEvent::PressEnter { shift: false, .. } => this.submit(window, cx),
             _ => {}
         });
         let composer = Self {

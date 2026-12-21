@@ -2427,4 +2427,33 @@ mod tests {
         });
         assert!(chat.read_with(cx, |c, _| c.markdown.is_empty()), "starting over drops cached markdown states");
     }
+
+    #[test]
+    fn shift_enter_adds_newline_in_composer_and_plain_enter_submits() {
+        let mut app = TestAppContext::single();
+        let (chat, cx) = chat_window(&mut app);
+        let sent = host_lines(&chat, cx);
+        cx.update(|window, cx| chat.update(cx, |chat, cx| chat.focus_composer(window, cx)));
+        frame(cx);
+
+        cx.simulate_input("first");
+        cx.simulate_keystrokes("shift-enter");
+        cx.simulate_input("second");
+        frame(cx);
+
+        assert!(sent.lock().unwrap().is_empty(), "Shift+Enter must add a newline rather than submit");
+        let text = chat.read_with(cx, |c, cx| c.composer.input.read(cx).value().to_string());
+        assert_eq!(text, "first\nsecond");
+
+        cx.simulate_keystrokes("enter");
+        frame(cx);
+
+        let lines = sent.lock().unwrap().clone();
+        assert_eq!(lines.len(), 1, "plain Enter submits the multi-line message");
+        let outer: serde_json::Value = serde_json::from_str(&lines[0]).expect("valid outer JSON");
+        let inner: serde_json::Value = serde_json::from_str(outer["data"].as_str().unwrap()).expect("valid inner JSON");
+        assert_eq!(inner["message"]["content"].as_str(), Some("first\nsecond"));
+        let after = chat.read_with(cx, |c, cx| c.composer.input.read(cx).value().to_string());
+        assert!(after.is_empty(), "composer clears after submit");
+    }
 }
