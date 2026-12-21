@@ -8,6 +8,8 @@ members = [
     "crates/sd-terminal",
     "crates/sd-desktop",
     "crates/sd-host",
+    "crates/sd-daemon",
+    "crates/sd-backend",
 ]
 
 [workspace.package]

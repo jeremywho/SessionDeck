@@ -6611,6 +6611,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "sd-backend"
+version = "0.6.0"
+dependencies = [
+ "chrono",
+ "embed-resource",
+ "futures-util",
+ "reqwest",
+ "sd-daemon",
+ "sd-host",
+ "sd-protocol",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tokio-tungstenite",
+ "url",
+ "windows 0.62.2",
+]
+
+[[package]]
 name = "sd-chat-core"
 version = "0.1.0"
 dependencies = [
@@ -6636,6 +6656,33 @@ dependencies = [
  "tokio",
  "tokio-tungstenite",
  "url",
+]
+
+[[package]]
+name = "sd-daemon"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "bytes",
+ "chrono",
+ "flate2",
+ "futures-util",
+ "hmac",
+ "notify",
+ "regex",
+ "reqwest",
+ "sd-host",
+ "sd-protocol",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-tungstenite",
+ "url",
+ "uuid",
+ "windows 0.62.2",
 ]
 
 [[package]]
