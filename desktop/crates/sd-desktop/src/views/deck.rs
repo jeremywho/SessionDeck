@@ -1,7 +1,6 @@
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Duration;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::Icon;
@@ -10,7 +9,7 @@ use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, App, Bounds, Context, DragMoveEvent, Entity, FontWeight, Hsla, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollHandle, SharedString, Stateful, Subscription, Task, Window,
+    MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollHandle, SharedString, Stateful, Subscription, Window,
     canvas, div, px, relative,
 };
 use sd_deck::{DividerDrag, DropColumn, DropSide, drop_target, tab_strip_widths};
@@ -27,7 +26,6 @@ pub const EDGE_WIDTH: f32 = 28.0;
 pub const DIVIDER_WIDTH: f32 = 7.0;
 pub const STRIP_HEIGHT: f32 = 36.0;
 pub const FLY_HEAD_HEIGHT: f32 = STRIP_HEIGHT;
-pub const FLYOUT_GRACE: Duration = Duration::from_millis(450);
 pub const FLYOUT_MIN_SHARE: f64 = 0.25;
 pub const FLYOUT_MAX_SHARE: f64 = 0.8;
 pub const FLYOUT_DEFAULT_SHARE: f64 = 0.4;
@@ -254,68 +252,25 @@ pub fn column_drop_hint(pinned: usize, offset: f32, width: f32) -> DropHint {
     DropHint { column_drag: true, ..drop_hint(pinned, true, offset, width) }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum HideTimer {
-    Start(usize),
-    Cancel,
-}
-
-/// Hover and stickiness of the edge flyout, after `deck.html`'s `showFly` and `scheduleHide`. Each
-/// `open` argument is the flyout as the app state has it, which trails this view's own commands by a
-/// dispatch, so nothing here takes a closed reading as proof that a requested flyout was closed.
+/// Click-only edge flyout state: edge tabs highlight on hover and only open, switch, or toggle
+/// closed on click. `edge` tracks whether the pointer is over the rail so `on_mouse_down_out` on
+/// an open flyout does not race with clicking a rail tab.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FlyoutHover {
-    by_hover: Option<usize>,
     edge: bool,
-    panel: bool,
-    drawn: Option<usize>,
 }
 
 impl FlyoutHover {
-    pub fn is_sticky(&self, open: Option<usize>) -> bool {
-        open.is_some() && self.by_hover != open
-    }
-
-    pub fn enter_tab(&mut self, gi: usize, open: Option<usize>) -> Option<AppCommand> {
-        if open == Some(gi) || (open.is_none() && self.by_hover == Some(gi)) {
-            return None;
-        }
-        self.by_hover = if self.is_sticky(open) { None } else { Some(gi) };
-        Some(AppCommand::OpenFlyout(Some(gi)))
-    }
-
     pub fn click_tab(&mut self, gi: usize, open: Option<usize>) -> Option<AppCommand> {
-        self.by_hover = None;
-        (open != Some(gi)).then_some(AppCommand::OpenFlyout(Some(gi)))
+        if open == Some(gi) {
+            Some(AppCommand::OpenFlyout(None))
+        } else {
+            Some(AppCommand::OpenFlyout(Some(gi)))
+        }
     }
 
-    pub fn set_edge(&mut self, hovered: bool) -> HideTimer {
+    pub fn set_edge(&mut self, hovered: bool) {
         self.edge = hovered;
-        self.timer()
-    }
-
-    pub fn set_panel(&mut self, hovered: bool) -> HideTimer {
-        self.panel = hovered;
-        self.timer()
-    }
-
-    fn timer(&self) -> HideTimer {
-        match self.by_hover {
-            Some(gi) if !self.edge && !self.panel => HideTimer::Start(gi),
-            _ => HideTimer::Cancel,
-        }
-    }
-
-    pub fn grace_over(&mut self, target: usize, open: Option<usize>) -> Option<AppCommand> {
-        if self.edge || self.panel || self.by_hover != Some(target) {
-            return None;
-        }
-        self.by_hover = None;
-        (open.is_none() || open == Some(target)).then_some(AppCommand::OpenFlyout(None))
-    }
-
-    pub fn press_inside(&mut self) {
-        self.by_hover = None;
     }
 
     pub fn press_outside(&mut self, open: Option<usize>) -> Option<AppCommand> {
@@ -323,21 +278,13 @@ impl FlyoutHover {
     }
 
     pub fn close(&mut self, open: Option<usize>) -> Option<AppCommand> {
-        let requested = self.by_hover.take();
-        (open.is_some() || requested.is_some()).then_some(AppCommand::OpenFlyout(None))
+        open.is_some().then_some(AppCommand::OpenFlyout(None))
     }
 
-    /// What a frame drew. Hover state is dropped only when a drawn flyout goes away: a flyout
-    /// requested but not yet in the app state is drawn as none and must stay hover-opened.
-    pub fn drawn(&mut self, shown: Option<usize>, has_edge: bool) {
-        if self.drawn.is_some() && shown.is_none() {
-            self.by_hover = None;
-            self.panel = false;
-        }
+    pub fn drawn(&mut self, has_edge: bool) {
         if !has_edge {
             self.edge = false;
         }
-        self.drawn = shown;
     }
 }
 
@@ -719,7 +666,6 @@ pub struct DeckView {
     drop: Option<DropHint>,
     tab_target: Option<(String, bool)>,
     flyout: FlyoutHover,
-    hide_task: Option<Task<()>>,
     strips: HashMap<usize, StripScroll>,
     _state_changed: Subscription,
 }
@@ -738,7 +684,6 @@ impl DeckView {
             drop: None,
             tab_target: None,
             flyout: FlyoutHover::default(),
-            hide_task: None,
             strips: HashMap::new(),
             _state_changed,
         }
@@ -868,65 +813,29 @@ impl DeckView {
         cx.notify();
     }
 
-    fn apply_timer(&mut self, timer: HideTimer, cx: &mut Context<Self>) {
-        self.hide_task = match timer {
-            HideTimer::Cancel => None,
-            HideTimer::Start(target) => Some(cx.spawn(async move |this, cx| {
-                cx.background_executor().timer(FLYOUT_GRACE).await;
-                this.update(cx, |this, cx| {
-                    this.hide_task = None;
-                    let open = this.open_flyout(cx);
-                    let command = this.flyout.grace_over(target, open);
-                    this.send_flyout(command, cx);
-                })
-                .ok();
-            })),
-        };
-    }
-
-    fn hover_edge_tab(&mut self, gi: usize, cx: &mut Context<Self>) {
-        self.hide_task = None;
-        let open = self.open_flyout(cx);
-        let command = self.flyout.enter_tab(gi, open);
-        self.send_flyout(command, cx);
-    }
-
     fn click_edge_tab(&mut self, gi: usize, cx: &mut Context<Self>) {
-        self.hide_task = None;
         let open = self.open_flyout(cx);
         let command = self.flyout.click_tab(gi, open);
+        let opening = matches!(command, Some(AppCommand::OpenFlyout(Some(_))));
         self.send_flyout(command, cx);
-        if let Some(front) = self.state.read(cx).deck.group(gi).and_then(|g| g.active_id()).map(str::to_string) {
+        if opening
+            && let Some(front) = self.state.read(cx).deck.group(gi).and_then(|g| g.active_id()).map(str::to_string)
+        {
             (self.sink)(AppCommand::ActivateTab(front));
         }
     }
 
-    fn set_edge_hover(&mut self, hovered: bool, cx: &mut Context<Self>) {
-        let timer = self.flyout.set_edge(hovered);
-        self.apply_timer(timer, cx);
-    }
-
-    fn set_flyout_hover(&mut self, hovered: bool, cx: &mut Context<Self>) {
-        let timer = self.flyout.set_panel(hovered);
-        self.apply_timer(timer, cx);
-    }
-
-    fn make_flyout_sticky(&mut self) {
-        self.flyout.press_inside();
-        self.hide_task = None;
+    fn set_edge_hover(&mut self, hovered: bool) {
+        self.flyout.set_edge(hovered);
     }
 
     fn click_outside_flyout(&mut self, cx: &mut Context<Self>) {
         let open = self.open_flyout(cx);
         let command = self.flyout.press_outside(open);
-        if command.is_some() {
-            self.hide_task = None;
-        }
         self.send_flyout(command, cx);
     }
 
     fn close_flyout(&mut self, cx: &mut Context<Self>) {
-        self.hide_task = None;
         let open = self.open_flyout(cx);
         let command = self.flyout.close(open);
         self.send_flyout(command, cx);
@@ -1397,6 +1306,7 @@ impl DeckView {
                 let hint = edge_tooltip(col.kind == ColumnKind::Pr, &col.tabs);
                 div()
                     .id(SharedString::from(format!("sd-edge-{gi}")))
+                    .debug_selector(move || format!("sd-edge-{gi}"))
                     .w_full()
                     .py(px(10.))
                     .max_h(px(240.))
@@ -1411,11 +1321,6 @@ impl DeckView {
                     .hover(|s| s.text_color(p.fg).bg(p.row_hover))
                     .cursor_pointer()
                     .tooltip(tip(hint))
-                    .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
-                        if *hovered {
-                            this.hover_edge_tab(gi, cx);
-                        }
-                    }))
                     .on_click(cx.listener(move |this, _, _, cx| this.click_edge_tab(gi, cx)))
                     .children(clipped_chars(&label, EDGE_LABEL_CHARS).into_iter().map(|c| div().child(c)))
                     .into_any_element()
@@ -1444,7 +1349,7 @@ impl DeckView {
                     .bg(p.sidebar_bg)
                     .border_l_1()
                     .border_color(p.border)
-                    .on_hover(cx.listener(|this, hovered: &bool, _, cx| this.set_edge_hover(*hovered, cx)))
+                    .on_hover(cx.listener(|this, hovered: &bool, _, _| this.set_edge_hover(*hovered)))
                     .children(tabs),
             )
             .into_any_element()
@@ -1486,7 +1391,6 @@ impl DeckView {
                         .text_color(if active { p.fg } else { p.fg2 })
                         .hover(|s| s.text_color(p.fg))
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            this.make_flyout_sticky();
                             (this.sink)(AppCommand::ActivateTab(host_id.clone()));
                             cx.notify();
                         }))
@@ -1528,6 +1432,7 @@ impl DeckView {
         let pane = self.render_pane(col, &p, window, cx);
         div()
             .id("sd-flyout")
+            .debug_selector(|| "sd-flyout".into())
             .absolute()
             .top_0()
             .bottom_0()
@@ -1540,8 +1445,6 @@ impl DeckView {
             .border_color(p.border)
             .shadow_lg()
             .occlude()
-            .on_hover(cx.listener(|this, hovered: &bool, _, cx| this.set_flyout_hover(*hovered, cx)))
-            .capture_any_mouse_down(cx.listener(|this, _: &MouseDownEvent, _, _| this.make_flyout_sticky()))
             .on_mouse_down_out(cx.listener(|this, _: &MouseDownEvent, _, cx| this.click_outside_flyout(cx)))
             .child(head)
             .child(div().relative().flex_1().min_h_0().overflow_hidden().child(pane))
@@ -1601,7 +1504,7 @@ impl Render for DeckView {
         }
         self.follow_active_tabs(&snap, window);
         let flyout = snap.flyout.and_then(|gi| snap.unpinned.iter().find(|c| c.gi == gi));
-        self.flyout.drawn(flyout.map(|c| c.gi), !snap.unpinned.is_empty());
+        self.flyout.drawn(!snap.unpinned.is_empty());
 
         let base: Vec<f64> = snap.pinned.iter().map(|c| c.fraction).collect();
         let held = self.divider.as_ref().map(|d| d.fractions.as_slice());
@@ -2012,98 +1915,26 @@ mod tests {
     const CLOSE: Option<AppCommand> = Some(AppCommand::OpenFlyout(None));
 
     #[test]
-    fn a_hovered_flyout_closes_after_the_pointer_leaves_both_dock_and_flyout() {
+    fn clicking_a_dock_tab_opens_switches_and_toggles_closed() {
         let mut f = FlyoutHover::default();
-        assert_eq!(f.set_edge(true), HideTimer::Cancel);
-        assert_eq!(f.enter_tab(3, None), open(3));
-        f.drawn(Some(3), true);
-        assert!(!f.is_sticky(Some(3)));
-        assert_eq!(f.set_edge(false), HideTimer::Start(3));
-        assert_eq!(f.set_panel(true), HideTimer::Cancel, "moving onto the flyout keeps it");
-        assert_eq!(f.grace_over(3, Some(3)), None, "a timer that fires while hovered does nothing");
-        assert_eq!(f.set_panel(false), HideTimer::Start(3));
-        assert_eq!(f.grace_over(3, Some(3)), CLOSE);
-        assert_eq!(f.grace_over(3, None), None, "only once");
-    }
-
-    #[test]
-    fn a_frame_drawn_before_the_open_lands_does_not_make_the_flyout_sticky() {
-        let mut f = FlyoutHover::default();
-        f.set_edge(true);
-        assert_eq!(f.enter_tab(1, None), open(1));
-        f.drawn(None, true);
-        assert_eq!(f.enter_tab(1, None), None, "no second request while the first is in flight");
-        f.drawn(Some(1), true);
-        assert!(!f.is_sticky(Some(1)));
-        assert_eq!(f.set_edge(false), HideTimer::Start(1));
-    }
-
-    #[test]
-    fn a_fast_sweep_across_the_dock_still_closes_the_flyout_it_opened() {
-        let mut f = FlyoutHover::default();
-        f.set_edge(true);
-        assert_eq!(f.enter_tab(2, None), open(2));
-        assert_eq!(f.set_edge(false), HideTimer::Start(2), "scheduled before the app state has it open");
-        assert_eq!(f.grace_over(2, Some(2)), CLOSE);
-        let mut g = FlyoutHover::default();
-        g.enter_tab(2, None);
-        g.set_edge(false);
-        assert_eq!(g.grace_over(2, None), CLOSE, "closes even if the open has not landed");
-    }
-
-    #[test]
-    fn clicking_a_dock_tab_or_inside_the_flyout_makes_it_stay() {
-        let mut f = FlyoutHover::default();
-        f.set_edge(true);
-        f.enter_tab(1, None);
-        assert_eq!(f.click_tab(1, Some(1)), None, "already open");
-        assert!(f.is_sticky(Some(1)));
-        assert_eq!(f.set_edge(false), HideTimer::Cancel);
-        assert_eq!(f.grace_over(1, Some(1)), None);
-
-        let mut g = FlyoutHover::default();
-        g.enter_tab(4, None);
-        g.drawn(Some(4), true);
-        g.press_inside();
-        assert!(g.is_sticky(Some(4)));
-        assert_eq!(g.set_panel(false), HideTimer::Cancel);
-    }
-
-    #[test]
-    fn a_sticky_flyout_stays_sticky_when_another_dock_tab_is_hovered() {
-        let mut f = FlyoutHover::default();
-        assert_eq!(f.click_tab(1, None), open(1));
-        f.drawn(Some(1), true);
-        f.set_edge(true);
-        assert_eq!(f.enter_tab(2, Some(1)), open(2));
-        assert!(f.is_sticky(Some(2)));
-        assert_eq!(f.set_edge(false), HideTimer::Cancel);
+        assert_eq!(f.click_tab(1, None), open(1), "click opens a closed flyout");
+        assert_eq!(f.click_tab(2, Some(1)), open(2), "clicking another tab switches to it");
+        assert_eq!(f.click_tab(2, Some(2)), CLOSE, "clicking the open tab toggles it closed");
     }
 
     #[test]
     fn a_click_outside_closes_unless_it_is_on_the_dock() {
         let mut f = FlyoutHover::default();
-        f.click_tab(1, None);
-        f.drawn(Some(1), true);
+        assert_eq!(f.click_tab(1, None), open(1));
+        f.drawn(true);
         f.set_edge(true);
         assert_eq!(f.press_outside(Some(1)), None, "a dock tab click is not outside");
         f.set_edge(false);
         assert_eq!(f.press_outside(Some(1)), CLOSE);
         assert_eq!(f.close(None), None, "nothing to close");
-    }
-
-    #[test]
-    fn a_flyout_closed_by_the_app_forgets_its_hover() {
-        let mut f = FlyoutHover::default();
         f.set_edge(true);
-        f.enter_tab(5, None);
-        f.drawn(Some(5), true);
-        f.set_panel(true);
-        f.drawn(None, true);
-        assert_eq!(f.set_edge(false), HideTimer::Cancel, "no timer for a flyout that is gone");
-        assert_eq!(f.enter_tab(5, None), open(5), "hovering again opens it again");
-        f.drawn(None, false);
-        assert_eq!(f.set_panel(false), HideTimer::Start(5), "the dock left with the last unpinned column");
+        f.drawn(false);
+        assert_eq!(f.press_outside(Some(1)), CLOSE, "losing the dock clears its hover");
     }
 
     #[test]
@@ -2275,6 +2106,50 @@ mod tests {
             cx.simulate_event(ScrollEvent { position: at, delta: ScrollDelta::Lines(point(0., -3.)), ..Default::default() });
             draw(&deck, cx);
             assert!(strip_offset(&deck, cx) < px(0.), "the wheel turned down moves the tabs left, showing those to the right");
+        }
+
+        #[test]
+        fn hovering_the_pr_edge_tab_never_opens_the_flyout_and_clicking_toggles_it() {
+            let mut app = TestAppContext::single();
+            app.update(gpui_kit::init);
+            let sent = std::sync::Arc::new(std::sync::Mutex::new(Vec::<AppCommand>::new()));
+            let into = sent.clone();
+            let (deck, cx) = app.add_window_view(|window, cx| {
+                let mut s = AppState::default();
+                s.handle(AppCommand::AddPrPane { at: 0 });
+                s.handle(AppCommand::UnpinGroup(0));
+                let state = cx.new(|_| s);
+                let sink: AppActionSink = Arc::new(move |cmd| into.lock().unwrap().push(cmd));
+                DeckView::new(state, sink, window, cx)
+            });
+            cx.simulate_window_resize(cx.window_handle(), size(px(640.), px(400.)));
+            cx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+            let edge_tab = cx.debug_bounds("sd-edge-0").expect("unpinned PR edge tab is drawn");
+            let mods = gpui_kit::Modifiers::default();
+
+            cx.simulate_mouse_move(edge_tab.center(), None, mods);
+            cx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+            assert!(sent.lock().unwrap().is_empty(), "hovering the PR rail must not open the flyout");
+            assert!(cx.debug_bounds("sd-flyout").is_none());
+
+            cx.simulate_click(edge_tab.center(), mods);
+            assert_eq!(*sent.lock().unwrap(), vec![AppCommand::OpenFlyout(Some(0))]);
+
+            let state = deck.read_with(cx, |d, _| d.state.clone());
+            command(&state, AppCommand::OpenFlyout(Some(0)), cx);
+            cx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+            assert!(cx.debug_bounds("sd-flyout").is_some(), "flyout draws once opened by click");
+
+            sent.lock().unwrap().clear();
+            cx.simulate_mouse_move(edge_tab.center(), None, mods);
+            cx.simulate_click(edge_tab.center(), mods);
+            assert_eq!(*sent.lock().unwrap(), vec![AppCommand::OpenFlyout(None)], "clicking the open PR rail tab toggles it closed");
         }
     }
 }
