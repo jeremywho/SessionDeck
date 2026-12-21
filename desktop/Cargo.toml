@@ -7,6 +7,7 @@ members = [
     "crates/sd-client",
     "crates/sd-terminal",
     "crates/sd-desktop",
+    "crates/sd-host",
 ]
 
 [workspace.package]
