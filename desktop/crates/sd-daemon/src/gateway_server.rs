@@ -89,6 +89,7 @@ pub type StartSessionFn = Arc<dyn Fn(StartRequest) -> Option<String> + Send + Sy
 pub type IdFn = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 pub type FoldersFn = Arc<dyn Fn() -> Vec<String> + Send + Sync>;
 pub type MachineFn = Arc<dyn Fn() -> Option<MachineLoad> + Send + Sync>;
+pub type PageFn = Arc<dyn Fn() -> Option<Arc<dyn PhonePageSource>> + Send + Sync>;
 pub type PagesFn = Arc<dyn Fn() -> Vec<Arc<dyn PhonePageSource>> + Send + Sync>;
 pub type LanAddressFn = Arc<dyn Fn() -> String + Send + Sync>;
 pub type McpProbeFn = Arc<dyn Fn(String) -> ProbeFuture + Send + Sync>;
@@ -107,6 +108,8 @@ pub struct GatewayHooks {
     pub end_session: Option<IdFn>,
     pub folders: Option<FoldersFn>,
     pub machine: Option<MachineFn>,
+    /// The one page of this machine a phone may read, when `pages` is unset.
+    pub page: Option<PageFn>,
     /// All dashboards a phone may open; the first non-direct one is also the legacy `/page`.
     pub pages: Option<PagesFn>,
     /// This machine's LAN address, for `/meta`'s `lan`; empty or unset when none is known.
@@ -453,7 +456,11 @@ impl GatewayServer {
     }
 
     fn configured_pages(&self) -> Vec<Arc<dyn PhonePageSource>> {
-        self.hook().pages.map(|p| p()).unwrap_or_default()
+        let hooks = self.hook();
+        match hooks.pages {
+            Some(pages) => pages(),
+            None => hooks.page.and_then(|p| p()).into_iter().collect(),
+        }
     }
 
     fn is_admin(&self, r: &Request) -> bool {
@@ -1093,7 +1100,7 @@ pub fn is_desktop_path(path: &str) -> bool {
 
 fn bearer_token(r: &Request) -> Option<String> {
     let auth = r.header("Authorization");
-    if auth.len() >= 7 && auth[..7].eq_ignore_ascii_case("Bearer ") {
+    if auth.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("Bearer ")) {
         return Some(auth[7..].trim().to_string());
     }
     r.query_value("token").map(str::to_string)
@@ -1141,8 +1148,7 @@ pub fn accepts_gzip(header: &str) -> bool {
         }
         let Some(params) = params else { return true };
         for param in params.split(';').map(str::trim).filter(|p| !p.is_empty()) {
-            if param.len() >= 2
-                && param[..2].eq_ignore_ascii_case("q=")
+            if param.get(..2).is_some_and(|p| p.eq_ignore_ascii_case("q="))
                 && param[2..].trim().parse::<f64>().is_ok_and(|q| q <= 0.0)
             {
                 return false;
@@ -1933,6 +1939,21 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_single_page_serves_when_no_list_of_pages_is_set() {
+        let rig = Rig::new("").await;
+        let token = rig.pair().await;
+        let t = Some(token.as_str());
+        rig.server.hooks().page = Some(Arc::new(|| Some(Arc::new(FixedPage { id: "solo", direct: false }) as Arc<dyn PhonePageSource>)));
+        assert_eq!(rig.get("/page", t).send().await.unwrap().text().await.unwrap(), "solo:/page");
+        let meta = json_of(rig.get("/meta", t)).await;
+        assert_eq!(meta["page"], json!({ "name": "solo page" }));
+        assert_eq!(meta["pages"][0]["id"], "solo");
+        rig.server.hooks().pages = Some(Arc::new(Vec::new));
+        assert_eq!(status(rig.get("/page", t)).await, StatusCode::NOT_FOUND);
+        assert_eq!(json_of(rig.get("/meta", t)).await["pages"], Value::Null);
+    }
+
+    #[tokio::test]
     async fn read_marks_need_a_session_id_of_at_most_128_characters() {
         let rig = Rig::new("").await;
         let token = rig.pair().await;
@@ -2044,6 +2065,16 @@ mod tests {
         let key = [0xaau8; 131];
         let mac = hmac_sha256(&key, b"Test Using Larger Than Block-Size Key - Hash Key First");
         assert_eq!(hex_lower(&mac), "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54");
+    }
+
+    #[test]
+    fn header_text_with_multibyte_characters_is_read_without_panicking() {
+        assert!(accepts_gzip("gzip;a\u{e9}"));
+        assert!(!accepts_gzip("\u{e9}gzip"));
+        let r = mini_http::parse("GET /x HTTP/1.1\r\nAuthorization: Beare\u{e9}x\r\n\r\n", Vec::new()).unwrap();
+        assert_eq!(bearer_token(&r), None);
+        let r = mini_http::parse("GET /x HTTP/1.1\r\nAuthorization: bearer t\u{e9}k\r\n\r\n", Vec::new()).unwrap();
+        assert_eq!(bearer_token(&r).as_deref(), Some("t\u{e9}k"));
     }
 
     #[test]

@@ -6,7 +6,7 @@
 use std::io::Write;
 use std::time::Duration;
 
-use futures_util::SinkExt;
+use futures_util::{SinkExt, StreamExt};
 use serde_json::json;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::protocol::CloseFrame;
@@ -109,7 +109,7 @@ pub fn run_send_with(
         .enable_all()
         .build()
         .map_err(|e| e.to_string())
-        .and_then(|rt| rt.block_on(send_to_host(&host, &request.message, request.press_enter, enter_delay)));
+        .and_then(|rt| rt.block_on(send_to_host_async(&host, &request.message, request.press_enter, enter_delay)));
     if let Err(e) = sent {
         return write_error(err, &format!("failed to send to host {}: {e}", host.id));
     }
@@ -278,7 +278,7 @@ pub fn attach_url(host: &HostRecord) -> String {
 }
 
 /// Sends the message within fifteen seconds; `enter_delay` separates each frame after the first.
-pub async fn send_to_host(host: &HostRecord, message: &str, press_enter: bool, enter_delay: Duration) -> Result<(), String> {
+pub async fn send_to_host_async(host: &HostRecord, message: &str, press_enter: bool, enter_delay: Duration) -> Result<(), String> {
     match tokio::time::timeout(SEND_TIMEOUT, send_frames(host, message, press_enter, enter_delay)).await {
         Ok(r) => r,
         Err(_) => Err("The operation was canceled.".into()),
@@ -297,6 +297,12 @@ async fn send_frames(host: &HostRecord, message: &str, press_enter: bool, enter_
         ws.send(Message::text(payload)).await.map_err(|e| e.to_string())?;
     }
     let _ = ws.close(Some(CloseFrame { code: CloseCode::Normal, reason: "sent".into() })).await;
+    // Windows resets a socket closed with unread data, and the host loses what it had not read yet: wait for its close.
+    while let Some(Ok(message)) = ws.next().await {
+        if message.is_close() {
+            break;
+        }
+    }
     Ok(())
 }
 
@@ -305,7 +311,6 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use chrono::Utc;
-    use futures_util::StreamExt;
     use serde_json::Value;
     use tokio::net::TcpListener;
     use tokio_tungstenite::WebSocketStream;
@@ -455,6 +460,8 @@ mod tests {
             assert_eq!(r.query_value("after"), Some("9223372036854775807"));
             sd_daemon::mini_http::write_upgrade(&mut tcp, r.websocket_key()).await.unwrap();
             let mut ws = WebSocketStream::from_partially_read(tcp, r.leftover, Role::Server, None).await;
+            ws.send(Message::text(r#"{"type":"snapshot","data":"drawn before the viewer typed"}"#)).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(200)).await;
             let mut list = Vec::new();
             while let Some(Ok(m)) = ws.next().await {
                 match m {
@@ -474,7 +481,7 @@ mod tests {
         let mut chat = host("h-chat", "Chat", "Agy", "", "", false, true);
         chat.port = port;
         chat.token = "tok+chat/=".into();
-        send_to_host(&chat, "follow up\nline 2", true, Duration::ZERO).await.unwrap();
+        send_to_host_async(&chat, "follow up\nline 2", true, Duration::ZERO).await.unwrap();
         let frames = received.await.unwrap();
         assert_eq!(frames.len(), 1);
         let frame: Value = serde_json::from_str(&frames[0]).unwrap();
@@ -489,13 +496,13 @@ mod tests {
         let mut pty = host("h-pty", "Term", "Agy", "", "", false, false);
         pty.port = port;
         pty.token = "tok-pty".into();
-        send_to_host(&pty, "line1\r\nline2", true, Duration::ZERO).await.unwrap();
+        send_to_host_async(&pty, "line1\r\nline2", true, Duration::ZERO).await.unwrap();
         let frames = received.await.unwrap();
         assert_eq!(frames.len(), 2);
         assert_eq!(serde_json::from_str::<Value>(&frames[0]).unwrap()["data"], "line1 line2");
         assert_eq!(serde_json::from_str::<Value>(&frames[1]).unwrap()["data"], "\r");
 
-        assert_eq!(send_to_host(&host("x", "", "", "", "", false, true), "m", true, Duration::ZERO).await.unwrap_err(), "host record has no reachable port or token");
+        assert_eq!(send_to_host_async(&host("x", "", "", "", "", false, true), "m", true, Duration::ZERO).await.unwrap_err(), "host record has no reachable port or token");
     }
 
     #[test]
