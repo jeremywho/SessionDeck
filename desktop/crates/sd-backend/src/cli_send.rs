@@ -1,1 +1,534 @@
-// Scaffold placeholder — owned by Phase 3B worker.
+#![allow(dead_code)]
+//! `SessionDeck --sessions` lists the deck's hosts and `SessionDeck --send` types a message into one
+//! (`SessionSendCli.cs`). The message goes over the host's own attach socket as a passive viewer, so nothing it has
+//! drawn is replayed.
+
+use std::io::Write;
+use std::time::Duration;
+
+use futures_util::{SinkExt, StreamExt};
+use serde_json::json;
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::protocol::CloseFrame;
+use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+
+use sd_daemon::mini_http::{escape, utc_text};
+use sd_host::HostRecord;
+use sd_host::chat_stream;
+
+use crate::cli_start::{Sources, attach_parent_console, write_error};
+
+pub const LIST_USAGE: &str = "Usage: SessionDeck --sessions [--provider <name>] [--cwd <substring>] [--title <substring>] [--all]";
+pub const SEND_USAGE: &str =
+    "Usage: SessionDeck --send (--host <id> | --session <uuid> | --title <text>) (--message <text> | --message-file <path> | --message-stdin) [--no-enter]";
+
+const SEND_TIMEOUT: Duration = Duration::from_secs(15);
+const ENTER_DELAY: Duration = Duration::from_millis(350);
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ListQuery {
+    pub provider: String,
+    pub cwd: String,
+    pub title: String,
+    pub include_exited: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SendRequest {
+    pub host_id: String,
+    pub session_id: String,
+    pub title: String,
+    pub message: String,
+    pub press_enter: bool,
+}
+
+/// Runs `--sessions` over the hosts the deck has recorded, exited ones included.
+pub fn run_list(args: &[String], hosts: &dyn Fn() -> Vec<HostRecord>) -> i32 {
+    attach_parent_console();
+    run_list_with(args, hosts, &mut std::io::stdout(), &mut std::io::stderr())
+}
+
+pub fn run_list_with(args: &[String], hosts: &dyn Fn() -> Vec<HostRecord>, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+    if args.iter().any(|a| a == "-h" || a == "--help") {
+        let _ = writeln!(out, "{LIST_USAGE}");
+        return 0;
+    }
+    let query = match parse_list(args) {
+        Ok(q) => q,
+        Err(e) => return write_error(err, &e),
+    };
+    let items: Vec<_> = filter_hosts(hosts(), &query)
+        .iter()
+        .map(|h| {
+            json!({
+                "hostId": h.id,
+                "sessionId": h.session_id,
+                "provider": h.provider,
+                "title": h.title,
+                "cwd": h.cwd,
+                "kind": kind_of(h),
+                "status": if h.has_exited() { "exited" } else { h.agent_status.as_str() },
+                "model": h.model,
+                "effort": h.effort,
+                "chatRevision": h.chat_revision,
+                "startedAt": utc_text(h.started_at),
+            })
+        })
+        .collect();
+    let _ = writeln!(out, "{}", serde_json::Value::Array(items));
+    0
+}
+
+/// Runs `--send` over the hosts the deck has recorded.
+pub fn run_send(args: &[String], hosts: &dyn Fn() -> Vec<HostRecord>) -> i32 {
+    attach_parent_console();
+    run_send_with(args, &Sources::default(), hosts, ENTER_DELAY, &mut std::io::stdout(), &mut std::io::stderr())
+}
+
+pub fn run_send_with(
+    args: &[String],
+    sources: &Sources,
+    hosts: &dyn Fn() -> Vec<HostRecord>,
+    enter_delay: Duration,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> i32 {
+    if args.iter().any(|a| a == "-h" || a == "--help") {
+        let _ = writeln!(out, "{SEND_USAGE}");
+        return 0;
+    }
+    let request = match parse_send(args, sources) {
+        Ok(r) => r,
+        Err(e) => return write_error(err, &e),
+    };
+    let host = match resolve_target(&hosts(), &request) {
+        Ok(h) => h,
+        Err(e) => return write_error(err, &e),
+    };
+    let sent = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| e.to_string())
+        .and_then(|rt| rt.block_on(send_to_host_async(&host, &request.message, request.press_enter, enter_delay)));
+    if let Err(e) = sent {
+        return write_error(err, &format!("failed to send to host {}: {e}", host.id));
+    }
+    let line = json!({ "sent": true, "hostId": host.id, "sessionId": host.session_id, "provider": host.provider, "title": host.title, "kind": kind_of(&host) });
+    let _ = writeln!(out, "{line}");
+    0
+}
+
+fn kind_of(h: &HostRecord) -> &str {
+    if h.is_chat() { chat_stream::KIND } else { "terminal" }
+}
+
+pub fn parse_list(args: &[String]) -> Result<ListQuery, String> {
+    let mut q = ListQuery::default();
+    let mut i = 0;
+    while i < args.len() {
+        let flag = args[i].as_str();
+        let mut next = || -> Result<String, String> {
+            i += 1;
+            args.get(i).cloned().ok_or_else(|| format!("missing value for {flag}"))
+        };
+        match flag {
+            "--provider" | "-p" => q.provider = next()?,
+            "--cwd" | "-d" => q.cwd = next()?,
+            "--title" | "--name" | "-t" => q.title = next()?,
+            "--all" => q.include_exited = true,
+            "--json" => {}
+            other => return Err(format!("unknown option: {other}")),
+        }
+        i += 1;
+    }
+    Ok(ListQuery { provider: q.provider.trim().into(), cwd: q.cwd.trim().into(), title: q.title.trim().into(), include_exited: q.include_exited })
+}
+
+pub fn parse_send(args: &[String], sources: &Sources) -> Result<SendRequest, String> {
+    let (mut host_id, mut session_id, mut title, mut message) = (String::new(), String::new(), String::new(), String::new());
+    let mut press_enter = true;
+    let (mut targets, mut message_sources) = (0, 0);
+    let mut i = 0;
+    while i < args.len() {
+        let flag = args[i].as_str();
+        let mut next = || -> Result<String, String> {
+            i += 1;
+            args.get(i).cloned().ok_or_else(|| format!("missing value for {flag}"))
+        };
+        match flag {
+            "--host" | "--id" => {
+                host_id = next()?;
+                targets += 1;
+            }
+            "--session" => {
+                session_id = next()?;
+                targets += 1;
+            }
+            "--title" | "--name" | "-t" => {
+                title = next()?;
+                targets += 1;
+            }
+            "--message" | "--prompt" | "-m" => {
+                message = next()?;
+                message_sources += 1;
+            }
+            "--message-file" | "--prompt-file" => {
+                let path = next()?;
+                message = (sources.read_file)(&path).map_err(|e| e.to_string())?;
+                message_sources += 1;
+            }
+            "--message-stdin" | "--prompt-stdin" => {
+                message = (sources.read_stdin)().map_err(|e| e.to_string())?;
+                message_sources += 1;
+            }
+            "--no-enter" => press_enter = false,
+            "--json" => {}
+            other => return Err(format!("unknown option: {other}")),
+        }
+        i += 1;
+    }
+    if targets == 0 {
+        return Err("specify one of --host, --session, or --title".into());
+    }
+    if targets > 1 {
+        return Err("specify only one of --host, --session, or --title".into());
+    }
+    if message_sources == 0 {
+        return Err("specify one of --message, --message-file, or --message-stdin".into());
+    }
+    if message_sources > 1 {
+        return Err("specify only one of --message, --message-file, or --message-stdin".into());
+    }
+    let message = message.trim();
+    if message.is_empty() {
+        return Err("message cannot be empty".into());
+    }
+    Ok(SendRequest { host_id: host_id.trim().into(), session_id: session_id.trim().into(), title: title.trim().into(), message: message.into(), press_enter })
+}
+
+fn contains_ci(haystack: &str, needle: &str) -> bool {
+    haystack.to_lowercase().contains(&needle.to_lowercase())
+}
+
+/// Newest first.
+pub fn filter_hosts(hosts: Vec<HostRecord>, query: &ListQuery) -> Vec<HostRecord> {
+    let mut list: Vec<HostRecord> = hosts
+        .into_iter()
+        .filter(|h| query.include_exited || !h.has_exited())
+        .filter(|h| query.provider.is_empty() || h.provider.eq_ignore_ascii_case(&query.provider))
+        .filter(|h| query.cwd.is_empty() || contains_ci(&h.cwd, &query.cwd))
+        .filter(|h| query.title.is_empty() || contains_ci(&h.title, &query.title))
+        .collect();
+    list.sort_by_key(|h| std::cmp::Reverse(h.started_at));
+    list
+}
+
+/// One live host by id, session id, exact title, or a title only it contains; anything ambiguous is refused with the
+/// candidates named.
+pub fn resolve_target(hosts: &[HostRecord], request: &SendRequest) -> Result<HostRecord, String> {
+    let live: Vec<&HostRecord> = hosts.iter().filter(|h| !h.has_exited()).collect();
+    if !request.host_id.is_empty() {
+        return live
+            .iter()
+            .find(|h| h.id.eq_ignore_ascii_case(&request.host_id))
+            .map(|h| (*h).clone())
+            .ok_or_else(|| format!("no live session with hostId '{}'", request.host_id));
+    }
+    if !request.session_id.is_empty() {
+        let hits: Vec<&HostRecord> = live.iter().copied().filter(|h| h.session_id.eq_ignore_ascii_case(&request.session_id)).collect();
+        return match hits.len() {
+            1 => Ok(hits[0].clone()),
+            0 => Err(format!("no live session with sessionId '{}'", request.session_id)),
+            _ => Err(format!("multiple live hosts match sessionId '{}': {}", request.session_id, describe(&hits))),
+        };
+    }
+    let exact: Vec<&HostRecord> = live.iter().copied().filter(|h| h.title.to_lowercase() == request.title.to_lowercase()).collect();
+    match exact.len() {
+        1 => return Ok(exact[0].clone()),
+        n if n > 1 => return Err(format!("multiple live sessions have title '{}': {}", request.title, describe(&exact))),
+        _ => {}
+    }
+    let partial: Vec<&HostRecord> = live.iter().copied().filter(|h| contains_ci(&h.title, &request.title)).collect();
+    match partial.len() {
+        1 => Ok(partial[0].clone()),
+        0 => Err(format!("no live session matching title '{}'", request.title)),
+        n => Err(format!("ambiguous title '{}' matches {n} sessions: {}", request.title, describe(&partial))),
+    }
+}
+
+fn describe(hosts: &[&HostRecord]) -> String {
+    hosts.iter().map(|h| format!("{} ({}: {})", h.id, h.provider, h.title)).collect::<Vec<_>>().join(", ")
+}
+
+/// A chat takes the message as one user line; a terminal takes it typed on one line, then Enter on its own.
+pub fn build_payloads(is_chat: bool, message: &str, press_enter: bool) -> Vec<String> {
+    if is_chat {
+        return vec![json!({ "type": "input", "data": format!("{}\n", chat_stream::user_line(message)) }).to_string()];
+    }
+    let flattened = message.replace("\r\n", "\n").replace('\n', " ");
+    let mut frames = vec![json!({ "type": "input", "data": flattened }).to_string()];
+    if press_enter {
+        frames.push(json!({ "type": "input", "data": "\r" }).to_string());
+    }
+    frames
+}
+
+pub fn attach_url(host: &HostRecord) -> String {
+    format!("ws://127.0.0.1:{}/attach?token={}&after={}&passive=1", host.port, escape(&host.token), i64::MAX)
+}
+
+/// Sends the message within fifteen seconds; `enter_delay` separates each frame after the first.
+pub async fn send_to_host_async(host: &HostRecord, message: &str, press_enter: bool, enter_delay: Duration) -> Result<(), String> {
+    match tokio::time::timeout(SEND_TIMEOUT, send_frames(host, message, press_enter, enter_delay)).await {
+        Ok(r) => r,
+        Err(_) => Err("The operation was canceled.".into()),
+    }
+}
+
+async fn send_frames(host: &HostRecord, message: &str, press_enter: bool, enter_delay: Duration) -> Result<(), String> {
+    if host.port == 0 || host.token.is_empty() {
+        return Err("host record has no reachable port or token".into());
+    }
+    let (mut ws, _) = tokio_tungstenite::connect_async(attach_url(host)).await.map_err(|e| e.to_string())?;
+    for (i, payload) in build_payloads(host.is_chat(), message, press_enter).into_iter().enumerate() {
+        if i > 0 && !enter_delay.is_zero() {
+            tokio::time::sleep(enter_delay).await;
+        }
+        ws.send(Message::text(payload)).await.map_err(|e| e.to_string())?;
+    }
+    let _ = ws.close(Some(CloseFrame { code: CloseCode::Normal, reason: "sent".into() })).await;
+    // Windows resets a socket closed with unread data, and the host loses what it had not read yet: wait for its close.
+    while let Some(Ok(message)) = ws.next().await {
+        if message.is_close() {
+            break;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use chrono::Utc;
+    use serde_json::Value;
+    use tokio::net::TcpListener;
+    use tokio_tungstenite::WebSocketStream;
+    use tokio_tungstenite::tungstenite::protocol::Role;
+
+    use super::*;
+
+    fn host(id: &str, title: &str, provider: &str, session_id: &str, cwd: &str, exited: bool, chat: bool) -> HostRecord {
+        HostRecord {
+            id: id.into(),
+            title: title.into(),
+            provider: provider.into(),
+            session_id: session_id.into(),
+            cwd: cwd.into(),
+            kind: if chat { chat_stream::KIND.into() } else { String::new() },
+            started_at: Utc::now(),
+            exit_code: exited.then_some(0),
+            exited_at: exited.then(Utc::now),
+            ..Default::default()
+        }
+    }
+
+    fn args(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| s.to_string()).collect()
+    }
+
+    fn no_io() -> std::io::Result<String> {
+        Err(std::io::Error::other("not read"))
+    }
+
+    fn plain() -> Sources<'static> {
+        Sources { read_stdin: &no_io, read_file: &|_| no_io(), current_dir: &String::new }
+    }
+
+    #[test]
+    fn parse_send_supports_target_and_message_sources_and_rejects_invalid_combinations() {
+        let r1 = parse_send(&args(&["--host", "abc123", "--message", "check status"]), &plain()).unwrap();
+        assert_eq!((r1.host_id.as_str(), r1.session_id.as_str(), r1.title.as_str(), r1.message.as_str(), r1.press_enter), ("abc123", "", "", "check status", true));
+
+        let file = |p: &str| if p == "msg.txt" { Ok("line1\nline2\n".to_string()) } else { Err(std::io::Error::other("missing")) };
+        let s2 = Sources { read_stdin: &no_io, read_file: &file, current_dir: &String::new };
+        let r2 = parse_send(&args(&["--title", "space sandbox", "--prompt-file", "msg.txt", "--no-enter"]), &s2).unwrap();
+        assert_eq!((r2.host_id.as_str(), r2.session_id.as_str(), r2.title.as_str(), r2.message.as_str(), r2.press_enter), ("", "", "space sandbox", "line1\nline2", false));
+
+        let stdin = || Ok("  keep going  ".to_string());
+        let s3 = Sources { read_stdin: &stdin, read_file: &|_| no_io(), current_dir: &String::new };
+        let r3 = parse_send(&args(&["--session", "5991d3a7-7c0b-42e5-8aca-d44424d92e6e", "--message-stdin"]), &s3).unwrap();
+        assert_eq!((r3.session_id.as_str(), r3.message.as_str()), ("5991d3a7-7c0b-42e5-8aca-d44424d92e6e", "keep going"));
+
+        let y = || Ok("y".to_string());
+        let sy = Sources { read_stdin: &y, read_file: &|_| no_io(), current_dir: &String::new };
+        assert!(parse_send(&args(&["--message", "hi"]), &plain()).unwrap_err().contains("specify one of --host"));
+        assert!(parse_send(&args(&["--host", "a", "--title", "b", "--message", "hi"]), &plain()).unwrap_err().contains("only one of --host"));
+        assert!(parse_send(&args(&["--host", "a"]), &plain()).unwrap_err().contains("specify one of --message"));
+        assert!(parse_send(&args(&["--host", "a", "--message", "x", "--message-stdin"]), &sy).unwrap_err().contains("only one of --message"));
+        assert!(parse_send(&args(&["--host", "a", "--message", "   "]), &plain()).unwrap_err().contains("cannot be empty"));
+        assert!(parse_send(&args(&["--host", "a", "--bogus"]), &plain()).unwrap_err().contains("unknown option"));
+        assert!(parse_send(&args(&["--host"]), &plain()).unwrap_err().contains("missing value for --host"));
+    }
+
+    #[test]
+    fn resolve_target_matches_host_session_and_unambiguous_title_and_refuses_ambiguity() {
+        let home = r"C:\Users\Jeremy";
+        let hosts = vec![
+            host("h1", "Space Sandbox", "Agy", "sid-1", home, false, true),
+            host("h2", "Space Sandbox Docs", "Claude", "sid-2", home, false, true),
+            host("h3", "Auth Refactor", "Codex", "sid-3", home, false, true),
+            host("h4", "Space Sandbox", "Agy", "sid-4", home, true, true),
+        ];
+        let req = |h: &str, s: &str, t: &str| SendRequest { host_id: h.into(), session_id: s.into(), title: t.into(), message: "hi".into(), press_enter: true };
+
+        assert_eq!(resolve_target(&hosts, &req("H2", "", "")).unwrap().id, "h2");
+        assert_eq!(resolve_target(&hosts, &req("", "SID-3", "")).unwrap().id, "h3");
+        assert_eq!(resolve_target(&hosts, &req("", "", "space sandbox")).unwrap().id, "h1");
+        assert_eq!(resolve_target(&hosts, &req("", "", "refactor")).unwrap().id, "h3");
+
+        let ambiguous = resolve_target(&hosts, &req("", "", "space")).unwrap_err();
+        assert!(ambiguous.contains("ambiguous") && ambiguous.contains("h1") && ambiguous.contains("h2"), "{ambiguous}");
+        assert_eq!(ambiguous, "ambiguous title 'space' matches 2 sessions: h1 (Agy: Space Sandbox), h2 (Claude: Space Sandbox Docs)");
+
+        assert!(resolve_target(&hosts, &req("h4", "", "")).unwrap_err().contains("no live session"));
+        assert_eq!(resolve_target(&hosts, &req("", "sid-4", "")).unwrap_err(), "no live session with sessionId 'sid-4'");
+        assert_eq!(resolve_target(&hosts, &req("", "", "nothing")).unwrap_err(), "no live session matching title 'nothing'");
+
+        let twins = vec![host("a", "Same", "Agy", "sid", home, false, true), host("b", "same", "Agy", "SID", home, false, true)];
+        assert!(resolve_target(&twins, &req("", "sid", "")).unwrap_err().starts_with("multiple live hosts match sessionId 'sid': a (Agy: Same), b"));
+        assert!(resolve_target(&twins, &req("", "", "SAME")).unwrap_err().starts_with("multiple live sessions have title 'SAME'"));
+    }
+
+    #[test]
+    fn filter_hosts_applies_provider_cwd_title_and_exited_filters() {
+        let hosts = vec![
+            host("h1", "Alpha", "Agy", "", r"C:\Repos\App", false, true),
+            host("h2", "Beta", "Claude", "", r"C:\Repos\App", false, true),
+            host("h3", "Alpha", "Agy", "", r"C:\Users\Jeremy", true, true),
+        ];
+        let q = ListQuery { provider: "agy".into(), cwd: r"C:\repos".into(), title: "alp".into(), include_exited: false };
+        assert_eq!(filter_hosts(hosts.clone(), &q).iter().map(|h| h.id.as_str()).collect::<Vec<_>>(), ["h1"]);
+        let all = ListQuery { provider: "agy".into(), include_exited: true, ..Default::default() };
+        assert_eq!(filter_hosts(hosts, &all).len(), 2);
+    }
+
+    #[test]
+    fn hosts_are_listed_newest_first_with_their_kind_and_status() {
+        let mut old = host("old", "Old", "Claude", "s-old", "C:/a", false, false);
+        old.started_at = chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap();
+        old.agent_status = "busy".into();
+        let new = host("new", "New", "Agy", "s-new", "C:/b", true, true);
+        let hosts = vec![old, new];
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        assert_eq!(run_list_with(&args(&["--all"]), &|| hosts.clone(), &mut out, &mut err), 0);
+        let list: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(list[0]["hostId"], "new");
+        assert_eq!((list[0]["kind"].as_str(), list[0]["status"].as_str()), (Some("chat"), Some("exited")));
+        assert_eq!(
+            list[1],
+            json!({ "hostId": "old", "sessionId": "s-old", "provider": "Claude", "title": "Old", "cwd": "C:/a", "kind": "terminal", "status": "busy", "model": "", "effort": "", "chatRevision": 0, "startedAt": "2023-11-14T22:13:20Z" })
+        );
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        assert_eq!(run_list_with(&[], &|| hosts.clone(), &mut out, &mut err), 0);
+        assert_eq!(serde_json::from_slice::<Value>(&out).unwrap().as_array().unwrap().len(), 1);
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        assert_eq!(run_list_with(&args(&["--nope"]), &|| hosts.clone(), &mut out, &mut err), 1);
+        assert_eq!(String::from_utf8(err).unwrap().trim(), r#"{"error":"unknown option: --nope"}"#);
+    }
+
+    #[test]
+    fn payloads_are_one_user_line_for_a_chat_and_typed_text_then_enter_for_a_terminal() {
+        let chat = build_payloads(true, "a\nb", true);
+        assert_eq!(chat.len(), 1);
+        let frame: Value = serde_json::from_str(&chat[0]).unwrap();
+        assert_eq!(frame["data"], format!("{}\n", chat_stream::user_line("a\nb")));
+        assert_eq!(build_payloads(false, "x\r\ny\nz", true), [r#"{"type":"input","data":"x y z"}"#, r#"{"type":"input","data":"\r"}"#]);
+        assert_eq!(build_payloads(false, "x", false), [r#"{"type":"input","data":"x"}"#]);
+    }
+
+    /// A stand-in host that takes one passive viewer, checks its query, and keeps what it sends until it closes.
+    async fn ws_echo_host(expected_token: &'static str) -> (u16, tokio::task::JoinHandle<Vec<String>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let task = tokio::spawn(async move {
+            let (mut tcp, _) = listener.accept().await.unwrap();
+            let r = sd_daemon::mini_http::read_request(&mut tcp).await.unwrap();
+            assert_eq!(r.path, "/attach");
+            assert_eq!(r.query_value("token"), Some(expected_token));
+            assert_eq!(r.query_value("passive"), Some("1"));
+            assert_eq!(r.query_value("after"), Some("9223372036854775807"));
+            sd_daemon::mini_http::write_upgrade(&mut tcp, r.websocket_key()).await.unwrap();
+            let mut ws = WebSocketStream::from_partially_read(tcp, r.leftover, Role::Server, None).await;
+            ws.send(Message::text(r#"{"type":"snapshot","data":"drawn before the viewer typed"}"#)).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let mut list = Vec::new();
+            while let Some(Ok(m)) = ws.next().await {
+                match m {
+                    Message::Text(t) => list.push(t.to_string()),
+                    Message::Close(_) => break,
+                    _ => {}
+                }
+            }
+            list
+        });
+        (port, task)
+    }
+
+    #[tokio::test]
+    async fn send_to_host_delivers_a_chat_user_line_and_terminal_input_over_the_socket() {
+        let (port, received) = ws_echo_host("tok+chat/=").await;
+        let mut chat = host("h-chat", "Chat", "Agy", "", "", false, true);
+        chat.port = port;
+        chat.token = "tok+chat/=".into();
+        send_to_host_async(&chat, "follow up\nline 2", true, Duration::ZERO).await.unwrap();
+        let frames = received.await.unwrap();
+        assert_eq!(frames.len(), 1);
+        let frame: Value = serde_json::from_str(&frames[0]).unwrap();
+        assert_eq!(frame["type"], "input");
+        let data = frame["data"].as_str().unwrap();
+        assert!(data.ends_with('\n'));
+        let line: Value = serde_json::from_str(data.trim_end_matches('\n')).unwrap();
+        assert_eq!(line["type"], "user");
+        assert_eq!(line["message"]["content"], "follow up\nline 2");
+
+        let (port, received) = ws_echo_host("tok-pty").await;
+        let mut pty = host("h-pty", "Term", "Agy", "", "", false, false);
+        pty.port = port;
+        pty.token = "tok-pty".into();
+        send_to_host_async(&pty, "line1\r\nline2", true, Duration::ZERO).await.unwrap();
+        let frames = received.await.unwrap();
+        assert_eq!(frames.len(), 2);
+        assert_eq!(serde_json::from_str::<Value>(&frames[0]).unwrap()["data"], "line1 line2");
+        assert_eq!(serde_json::from_str::<Value>(&frames[1]).unwrap()["data"], "\r");
+
+        assert_eq!(send_to_host_async(&host("x", "", "", "", "", false, true), "m", true, Duration::ZERO).await.unwrap_err(), "host record has no reachable port or token");
+    }
+
+    #[test]
+    fn run_send_reports_the_host_it_reached_or_why_it_could_not() {
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
+        let (port, received) = rt.block_on(ws_echo_host("t1"));
+        let mut target = host("hx", "Target", "Claude", "sx", "", false, false);
+        target.port = port;
+        target.token = "t1".into();
+        let hosts = Arc::new(Mutex::new(vec![target]));
+        let h = hosts.clone();
+        let list = move || h.lock().unwrap().clone();
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        assert_eq!(run_send_with(&args(&["--title", "targ", "-m", "go"]), &plain(), &list, Duration::ZERO, &mut out, &mut err), 0, "{}", String::from_utf8_lossy(&err));
+        assert_eq!(
+            serde_json::from_slice::<Value>(&out).unwrap(),
+            json!({ "sent": true, "hostId": "hx", "sessionId": "sx", "provider": "Claude", "title": "Target", "kind": "terminal" })
+        );
+        assert_eq!(rt.block_on(received).unwrap().len(), 2);
+
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        assert_eq!(run_send_with(&args(&["--host", "hx", "-m", "go"]), &plain(), &list, Duration::ZERO, &mut out, &mut err), 1);
+        assert!(String::from_utf8(err).unwrap().starts_with(r#"{"error":"failed to send to host hx: "#));
+
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        assert_eq!(run_send_with(&args(&["--host", "zz", "-m", "go"]), &plain(), &list, Duration::ZERO, &mut out, &mut err), 1);
+        assert_eq!(String::from_utf8(err).unwrap().trim(), r#"{"error":"no live session with hostId 'zz'"}"#);
+    }
+}
