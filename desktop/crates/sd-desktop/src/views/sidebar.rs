@@ -592,7 +592,8 @@ pub struct SidebarView {
     sizes: Rc<Vec<Size<Pixels>>>,
     columns: Rc<Vec<(OptionalColumn, f32)>>,
     front: Option<String>,
-    focus_request: u64,
+    sidebar_reveal: u64,
+    pending_reveal: Option<String>,
     zoom: f32,
     scroll: VirtualListScrollHandle,
     focus: FocusHandle,
@@ -615,7 +616,8 @@ impl SidebarView {
             sizes: Rc::default(),
             columns: Rc::default(),
             front: None,
-            focus_request: 0,
+            sidebar_reveal: 0,
+            pending_reveal: None,
             zoom: 1.0,
             scroll: VirtualListScrollHandle::new(),
             focus: cx.focus_handle(),
@@ -689,11 +691,20 @@ impl SidebarView {
         self.sizes = Rc::new(item_sizes(&items, s.zoom));
         self.columns = Rc::new(visible_columns(&s.settings));
         let front = s.active_host_id().map(str::to_string);
-        let moved = front != self.front || s.focus_request != self.focus_request;
+        let explicit_reveal = s.sidebar_reveal != self.sidebar_reveal;
+        let ready_pending = !explicit_reveal
+            && self.pending_reveal.is_some()
+            && self.pending_reveal == front
+            && front.as_deref().is_some_and(|id| s.session(id).is_some());
         self.front = front;
-        self.focus_request = s.focus_request;
+        self.sidebar_reveal = s.sidebar_reveal;
+        if explicit_reveal {
+            self.pending_reveal = self.front.as_deref().filter(|id| s.session(id).is_none()).map(str::to_string);
+        } else if ready_pending || self.pending_reveal != self.front {
+            self.pending_reveal = None;
+        }
         self.items = Rc::new(items);
-        if moved {
+        if explicit_reveal || ready_pending {
             self.reveal_front();
         }
     }
@@ -1766,5 +1777,65 @@ mod tests {
             assert!(cx.debug_bounds("sd-row-h05").is_none(), "its row stays hidden");
             assert_eq!(offset(cx), start, "and the list does not move");
         }
+    }
+
+    #[test]
+    fn ending_a_session_or_closing_a_tab_never_scrolls_the_sidebar_to_the_fallback_tab() {
+        let mut app = TestAppContext::single();
+        app.update(gpui_kit::init);
+        let cx = app.add_empty_window();
+        let rows: Vec<DesktopSessionEntry> =
+            (0..40).map(|i| entry(&format!("h{i:02}"), &format!("s{i:02}"), &format!("session {i:02}"))).collect();
+        let (state, sidebar) = cx.update(|window, cx| {
+            let mut s = state_with(rows, vec![]);
+            s.handle(AppCommand::CloseOtherTabs("h39".into()));
+            s.handle(AppCommand::OpenSession("h05".into()));
+            let state = cx.new(|_| s);
+            let sink: AppActionSink = Arc::new(|_| {});
+            let sidebar = cx.new(|cx| SidebarView::new(state.clone(), sink, window, cx));
+            (state, sidebar)
+        });
+        let area = size(px(360.), px(400.));
+        let draw = |cx: &mut gpui_test::VisualTestContext| {
+            cx.draw(point(px(0.), px(0.)), area, |_, _| sidebar.clone().into_any_element());
+        };
+        let in_view = |id: &str, cx: &mut gpui_test::VisualTestContext| {
+            cx.debug_bounds(Box::leak(format!("sd-row-{id}").into_boxed_str()))
+                .is_some_and(|row| row.top() >= px(0.) && row.bottom() <= area.height)
+        };
+        let offset = |cx: &mut gpui_test::VisualTestContext| sidebar.read_with(cx, |s, _| s.scroll.offset().y);
+        let send = |cmd: AppCommand, cx: &mut gpui_test::VisualTestContext| {
+            state.update(cx, |s, cx| {
+                s.handle(cmd);
+                cx.notify();
+            });
+        };
+
+        draw(cx);
+        let at_top = offset(cx);
+        assert_eq!(sidebar.read_with(cx, |s, _| s.front.as_deref().map(str::to_string)), Some("h05".into()));
+        assert!(in_view("h05", cx));
+        assert!(!in_view("h39", cx), "control: fallback tab h39 is off-screen at the bottom");
+
+        send(AppCommand::EndSession("h05".into()), cx);
+        draw(cx);
+        assert_eq!(sidebar.read_with(cx, |s, _| s.front.as_deref().map(str::to_string)), Some("h39".into()));
+        assert_eq!(offset(cx), at_top, "ending the front session must not scroll the sidebar to fallback tab h39");
+        assert!(!in_view("h39", cx));
+
+        send(AppCommand::EndSession("h03".into()), cx);
+        draw(cx);
+        assert_eq!(offset(cx), at_top, "ending a non-front session must not scroll the sidebar");
+
+        send(AppCommand::OpenSession("h02".into()), cx);
+        draw(cx);
+        let before_close = offset(cx);
+        assert!(in_view("h02", cx));
+        assert!(!in_view("h39", cx));
+        send(AppCommand::CloseTab("h02".into()), cx);
+        draw(cx);
+        assert_eq!(sidebar.read_with(cx, |s, _| s.front.as_deref().map(str::to_string)), Some("h39".into()));
+        assert_eq!(offset(cx), before_close, "closing a tab must not jump the sidebar to fallback tab h39");
+        assert!(!in_view("h39", cx));
     }
 }

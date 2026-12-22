@@ -322,6 +322,9 @@ pub struct AppState {
     /// Bumped whenever a session is opened or a tab activated, so the pane in front takes the keyboard even
     /// when it was already in front.
     pub focus_request: u64,
+    /// Bumped only on explicit navigation (open/browse/activate/launch/initial restore) so the sidebar
+    /// reveals the active row without jumping when ending a session or closing a tab falls back to a neighbor.
+    pub sidebar_reveal: u64,
     pub daemon_connected: bool,
     pub status_message: Option<String>,
     /// Moves with every status message, so a timer clears only the message it was started for.
@@ -367,6 +370,7 @@ impl Default for AppState {
             chat_zoom: 1.0,
             chat_column_width: None,
             focus_request: 0,
+            sidebar_reveal: 0,
             daemon_connected: false,
             status_message: None,
             status_generation: 0,
@@ -529,6 +533,7 @@ impl AppState {
         self.ending.clear();
         if !self.has_snapshot {
             self.focus_request += 1;
+            self.sidebar_reveal += 1;
         }
         self.has_snapshot = true;
         self.sync_tabs();
@@ -601,6 +606,7 @@ impl AppState {
                         None => self.deck.add(TabItem::from_launch(&result), true),
                     }
                     self.focus_request += 1;
+                    self.sidebar_reveal += 1;
                     self.deck.activate(&result.host_id);
                     return self.persist_layout().into_iter().collect();
                 }
@@ -1072,6 +1078,7 @@ impl AppState {
 
             C::ActivateTab(host_id) => {
                 self.focus_request += 1;
+                self.sidebar_reveal += 1;
                 let changed = self.deck.activate(&host_id);
                 let mut effects = self.deck_changed(changed);
                 if let Some(sid) = self.session(&host_id).filter(|s| s.is_unread).map(|s| s.session_id.clone()) {
@@ -1249,6 +1256,7 @@ impl AppState {
 
     /// `take_focus` hands the front pane the keyboard, as a click does; stepping through the list keeps it there.
     fn open_session(&mut self, host_id: &str, take_focus: bool) -> Vec<Effect> {
+        self.sidebar_reveal += 1;
         if take_focus {
             self.focus_request += 1;
         }
