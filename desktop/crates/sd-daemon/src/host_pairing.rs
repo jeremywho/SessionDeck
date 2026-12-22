@@ -72,7 +72,7 @@ pub fn pair(
 pub fn can_descend(s: &SessionInfo, h: &HostRecord) -> bool {
     !h.provider.eq_ignore_ascii_case("Agy")
         && !h.provider.eq_ignore_ascii_case("OpenCode")
-        && !(s.provider == SessionProvider::Codex && s.kind != "tui")
+        && !(s.provider == SessionProvider::Codex && !matches!(s.kind.as_str(), "tui" | "chat"))
 }
 
 /// The row a host shows before (or without) a scanned session of its own.
@@ -172,11 +172,17 @@ mod tests {
     fn nothing_under_an_agy_pane_and_no_headless_codex_thread_is_its_session() {
         let agy = HostRecord { provider: "Agy".into(), ..host("agy", "", 9, false) };
         let claude = host("claude", "", 9, false);
+        let codex = HostRecord { provider: "Codex".into(), ..host("codex", "", 9, false) };
         let exec = SessionInfo { provider: SessionProvider::Codex, kind: "exec".into(), ..info("x", 5, "busy") };
+        let companion = SessionInfo { provider: SessionProvider::Codex, kind: "companion".into(), ..info("c", 5, "busy") };
         let tui = SessionInfo { provider: SessionProvider::Codex, kind: "tui".into(), ..info("y", 6, "busy") };
+        let chat = SessionInfo { provider: SessionProvider::Codex, kind: "chat".into(), ..info("z", 7, "idle") };
         assert!(!can_descend(&tui, &agy));
+        assert!(!can_descend(&chat, &agy));
         assert!(!can_descend(&exec, &claude));
+        assert!(!can_descend(&companion, &codex));
         assert!(can_descend(&tui, &claude));
+        assert!(can_descend(&chat, &codex));
         let pairs = pair(&[agy], &[tui], &|_, _| true, &mut HashSet::new());
         assert_eq!(pairs[0].1.provider, SessionProvider::Agy);
         assert_eq!(pairs[0].1.session_id, "");

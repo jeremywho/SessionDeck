@@ -35,16 +35,18 @@ pub fn scan(prune: bool) -> ScanResult {
     };
     let claude = session_scanner::scan();
     let claude_ms = lap();
-    let codex = codex_scanner::scan();
+    let mut codex = codex_scanner::scan();
     let codex_ms = lap();
     let parents = native::build_parent_map();
     let processes_ms = lap();
-    let (claude_discovered, codex_discovered) = (claude.len(), codex.len());
-    let mut unowned = Vec::new();
-    let found = codex_attribution::fold(claude, codex, Some(&parents), Some(&mut unowned));
-    let attribution_ms = lap();
     let hosts = host_manager::discover(prune);
     let registry_ms = lap();
+    promote_hosted_codex_chats(&mut codex, &hosts);
+    let other_host_pids = non_claude_host_pids(&hosts);
+    let (claude_discovered, codex_discovered) = (claude.len(), codex.len());
+    let mut unowned = Vec::new();
+    let found = codex_attribution::fold_with_other_hosts(claude, codex, Some(&parents), Some(&other_host_pids), Some(&mut unowned));
+    let attribution_ms = lap();
     let elapsed_ms = total.elapsed().as_millis() as u64;
     if elapsed_ms >= 1000 {
         crate::paths::log_perf(&format!(
@@ -53,6 +55,38 @@ pub fn scan(prune: bool) -> ScanResult {
         ));
     }
     ScanResult { sessions: found, hosts, parents, unowned, claude_discovered, codex_discovered, elapsed_ms }
+}
+
+/// A Codex chat host may resume a thread whose rollout header still carries another app's originator
+/// (for example VS Code or Claude Code). When the live `codex app-server` holding that rollout is
+/// literally one of our Codex chat hosts, treat it as `chat`, not a headless companion task.
+pub fn promote_hosted_codex_chats(codex: &mut [SessionInfo], hosts: &[HostRecord]) {
+    let chat_pids: HashSet<u32> = hosts
+        .iter()
+        .filter(|h| !h.has_exited() && h.is_chat() && h.provider.eq_ignore_ascii_case("Codex") && h.child_pid != 0)
+        .map(|h| h.child_pid)
+        .collect();
+    if chat_pids.is_empty() {
+        return;
+    }
+    for s in codex.iter_mut() {
+        if s.kind == "companion" && chat_pids.contains(&s.pid) {
+            s.kind = "chat".into();
+        }
+    }
+}
+
+fn non_claude_host_pids(hosts: &[HostRecord]) -> HashSet<u32> {
+    let mut pids = HashSet::new();
+    for h in hosts.iter().filter(|h| !h.has_exited() && !h.provider.eq_ignore_ascii_case("Claude")) {
+        if h.host_pid != 0 {
+            pids.insert(h.host_pid);
+        }
+        if h.child_pid != 0 {
+            pids.insert(h.child_pid);
+        }
+    }
+    pids
 }
 
 /// One row per host, whether or not a tab is open. A scanned session belongs to a host when its id
@@ -307,5 +341,25 @@ mod tests {
         assert_eq!(effort_of_model("gemini-4-neon-high"), "high");
         assert_eq!(effort_of_model("Gemini-3.5-Flash-XHIGH"), "xhigh");
         assert_eq!(effort_of_model("claude-opus-5"), "");
+    }
+
+    #[test]
+    fn a_resumed_companion_thread_running_in_a_codex_chat_host_becomes_a_chat() {
+        let host = HostRecord {
+            id: "h1".into(),
+            provider: "Codex".into(),
+            kind: CHAT_KIND.into(),
+            child_pid: 555,
+            ..Default::default()
+        };
+        let mut codex = vec![
+            SessionInfo { provider: SessionProvider::Codex, pid: 555, kind: "companion".into(), ..Default::default() },
+            SessionInfo { provider: SessionProvider::Codex, pid: 555, kind: "exec".into(), ..Default::default() },
+            SessionInfo { provider: SessionProvider::Codex, pid: 999, kind: "companion".into(), ..Default::default() },
+        ];
+        promote_hosted_codex_chats(&mut codex, &[host]);
+        assert_eq!(codex[0].kind, "chat");
+        assert_eq!(codex[1].kind, "exec");
+        assert_eq!(codex[2].kind, "companion");
     }
 }

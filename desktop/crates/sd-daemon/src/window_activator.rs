@@ -435,10 +435,10 @@ mod uia {
                 };
                 let name = unsafe { el.CurrentName() }.map(|b| b.to_string()).unwrap_or_default();
                 let label = TabLabel::new(hwnd, name);
-                if !label.norm.is_empty() {
-                    if let Some(tab_com) = ComScope::enter() {
-                        out.push(UiaTab { label, element: el, _com: tab_com });
-                    }
+                if !label.norm.is_empty()
+                    && let Some(tab_com) = ComScope::enter()
+                {
+                    out.push(UiaTab { label, element: el, _com: tab_com });
                 }
             }
         }

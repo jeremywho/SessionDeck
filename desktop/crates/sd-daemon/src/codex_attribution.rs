@@ -4,7 +4,7 @@
 //! daemon: live, but with no terminal to click into. Claude's own `bg` sessions are the same. A row
 //! for one offers nothing to do, so each becomes a count on its parent instead, or is dropped.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::types::{SessionInfo, SessionProvider};
 
@@ -15,6 +15,19 @@ pub fn fold(
     claude: Vec<SessionInfo>,
     codex: Vec<SessionInfo>,
     parents: Option<&HashMap<u32, u32>>,
+    unowned: Option<&mut Vec<SessionInfo>>,
+) -> Vec<SessionInfo> {
+    fold_with_other_hosts(claude, codex, parents, None, unowned)
+}
+
+/// Like [`fold`], also excluding headless processes whose ancestor is a live non-Claude host PID
+/// (for example an Agy or Codex pane running `codex exec` in `C:\Users\Jeremy`) from falling back
+/// to folder-matching an unrelated Claude session.
+pub fn fold_with_other_hosts(
+    claude: Vec<SessionInfo>,
+    codex: Vec<SessionInfo>,
+    parents: Option<&HashMap<u32, u32>>,
+    other_host_pids: Option<&HashSet<u32>>,
     mut unowned: Option<&mut Vec<SessionInfo>>,
 ) -> Vec<SessionInfo> {
     // Only sessions you could sit in are candidate parents: folding onto a headless one would hide
@@ -27,7 +40,7 @@ pub fn fold(
             rows.push(s);
             continue;
         }
-        match owner_of(&s, &rows[..owners], parents) {
+        match owner_of_with_other_hosts(&s, &rows[..owners], parents, other_host_pids) {
             Some(i) => {
                 rows[i].background_tasks += 1;
                 rows[i].folded_threads.push(s);
@@ -53,6 +66,15 @@ pub fn is_headless(s: &SessionInfo) -> bool {
 /// a scratchpad path naming the session, then a shared working folder, where the busy session (the
 /// one waiting on a second opinion) and then the latest status change win; the first on a tie.
 pub fn owner_of(headless: &SessionInfo, claude: &[SessionInfo], parents: Option<&HashMap<u32, u32>>) -> Option<usize> {
+    owner_of_with_other_hosts(headless, claude, parents, None)
+}
+
+fn owner_of_with_other_hosts(
+    headless: &SessionInfo,
+    claude: &[SessionInfo],
+    parents: Option<&HashMap<u32, u32>>,
+    other_host_pids: Option<&HashSet<u32>>,
+) -> Option<usize> {
     if let Some(i) = owner_by_process_tree(headless, claude, parents) {
         return Some(i);
     }
@@ -60,6 +82,9 @@ pub fn owner_of(headless: &SessionInfo, claude: &[SessionInfo], parents: Option<
         && let Some(i) = claude.iter().position(|c| c.session_id.eq_ignore_ascii_case(&id))
     {
         return Some(i);
+    }
+    if descends_from_other_host(headless.pid, parents, other_host_pids) {
+        return None;
     }
 
     let mut best: Option<usize> = None;
@@ -73,6 +98,33 @@ pub fn owner_of(headless: &SessionInfo, claude: &[SessionInfo], parents: Option<
         }
     }
     best
+}
+
+fn descends_from_other_host(
+    pid: u32,
+    parents: Option<&HashMap<u32, u32>>,
+    other_host_pids: Option<&HashSet<u32>>,
+) -> bool {
+    let (Some(parents), Some(others)) = (parents, other_host_pids) else {
+        return false;
+    };
+    if pid == 0 || others.is_empty() {
+        return false;
+    }
+    let mut cur = pid;
+    for _ in 0..12 {
+        if others.contains(&cur) {
+            return true;
+        }
+        let Some(&parent) = parents.get(&cur) else {
+            return false;
+        };
+        if parent == 0 || parent == cur {
+            return false;
+        }
+        cur = parent;
+    }
+    false
 }
 
 /// The nearest ancestor process that is itself a listed session. Bounded to 12 hops, so a deep
@@ -303,5 +355,27 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(unowned, vec![exec]);
         assert!(rows[0].folded_threads.is_empty());
+    }
+
+    #[test]
+    fn a_session_deck_codex_chat_is_never_folded_onto_a_claude_session() {
+        let chat = codex("chat", r"C:\Users\Jeremy");
+        let rows = fold(vec![claude("a", r"C:\Users\Jeremy")], vec![chat.clone()], None, None);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].background_tasks, 0);
+        assert!(rows.contains(&chat));
+    }
+
+    #[test]
+    fn a_codex_exec_spawned_by_a_non_claude_host_is_not_blamed_on_a_claude_session_in_the_same_folder() {
+        let owner = SessionInfo { pid: 100, ..claude("a", r"C:\Users\Jeremy") };
+        let exec = SessionInfo { pid: 400, ..codex("exec", r"C:\Users\Jeremy") };
+        let parents = HashMap::from([(400, 300), (300, 200)]);
+        let others = HashSet::from([200]);
+        let mut unowned = Vec::new();
+        let rows = fold_with_other_hosts(vec![owner], vec![exec.clone()], Some(&parents), Some(&others), Some(&mut unowned));
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].background_tasks, 0);
+        assert_eq!(unowned, vec![exec]);
     }
 }

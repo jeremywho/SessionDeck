@@ -266,13 +266,16 @@ pub fn is_thread_live(session_id: &str) -> bool {
     !path.is_empty() && file_holders::query_owner(&path, "codex").state == FileOwnerState::Owned
 }
 
-/// What is driving this thread, from the header's `originator`: `tui` a terminal, `exec` a headless
-/// one-shot, `companion` a thread another app drives through the app server. Empty or unknown stays
-/// `tui`: misreading a terminal as a companion silently breaks focus and restore.
+/// What is driving this thread, from the header's `originator`: `tui` a terminal, `chat` a
+/// Session Deck chat pane, `exec` a headless one-shot, `companion` a thread another app drives
+/// through the app server. Empty or unknown stays `tui`: misreading a terminal as a companion
+/// silently breaks focus and restore.
 pub fn kind_for(originator: &str) -> &'static str {
     let lower = originator.to_lowercase();
     if lower.contains("exec") {
         "exec"
+    } else if lower == "session-deck" {
+        "chat"
     } else if originator.is_empty() || lower.starts_with("codex") {
         "tui"
     } else {
@@ -1256,9 +1259,15 @@ mod tests {
 
     #[test]
     fn originator_maps_to_kind() {
-        for (originator, expected) in
-            [("codex-tui", "tui"), ("codex_exec", "exec"), ("Claude Code", "companion"), ("VS Code", "companion"), ("", "tui")]
-        {
+        for (originator, expected) in [
+            ("codex-tui", "tui"),
+            ("codex_exec", "exec"),
+            ("session-deck", "chat"),
+            ("Session-Deck", "chat"),
+            ("Claude Code", "companion"),
+            ("VS Code", "companion"),
+            ("", "tui"),
+        ] {
             assert_eq!(kind_for(originator), expected, "{originator}");
         }
     }
