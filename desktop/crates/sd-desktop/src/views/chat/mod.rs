@@ -2542,4 +2542,94 @@ mod tests {
         let selected = cx.update(gpui_kit::base::TextSelection::selected_text);
         assert!(!selected.trim().is_empty(), "dragging past click slop must still select link text");
     }
+
+    #[test]
+    fn long_question_answers_and_option_labels_wrap_inside_the_card() {
+        let mut app = TestAppContext::single();
+        let (_sent, _state, chat, cx) = wide_chat(&mut app, sd_protocol::Settings::default());
+        let long_answer = "(Recommended) Unblocked holdout + 16 middle-tier + tr-ble-web inspect.rs splits + LOC ratchet, \
+            (Recommended) Clean up broken tr-cert CI/coverage ghost workflow refs, \
+            (Recommended) Panic/expect/stderr lockdown + indexing_slicing on wire/packet decoders + expect reasons, \
+            (Recommended) Workspace dependency consolidation + unused-dep audit + large_futures";
+        let long_option = "(Recommended) Unblocked holdout + 16 middle-tier + tr-ble-web inspect.rs splits + LOC ratchet \
+            with extra detail that spans well beyond the reading column width so it must wrap cleanly inside the option box";
+        chat.update(cx, |chat, cx| {
+            chat.model.ingest_durable_line(&serde_json::json!({
+                "type": "control_request",
+                "request_id": "ask-wrap-r1",
+                "request": {
+                    "subtype": "can_use_tool",
+                    "tool_name": "AskUserQuestion",
+                    "tool_use_id": "ask-wrap-t1",
+                    "input": {
+                        "questions": [{
+                            "question": "Which tracks should we execute in this next series of waves?",
+                            "multiSelect": true,
+                            "options": [{ "label": "Track A" }]
+                        }]
+                    }
+                }
+            }));
+            chat.model.ingest_durable_line(&serde_json::json!({
+                "type": "control_response",
+                "response": {
+                    "subtype": "success",
+                    "request_id": "ask-wrap-r1",
+                    "response": {
+                        "behavior": "allow",
+                        "updatedInput": {
+                            "answers": {
+                                "Which tracks should we execute in this next series of waves?": long_answer
+                            }
+                        }
+                    }
+                }
+            }));
+            chat.model.ingest_durable_line(&serde_json::json!({
+                "type": "control_request",
+                "request_id": "ask-wrap-r2",
+                "request": {
+                    "subtype": "can_use_tool",
+                    "tool_name": "AskUserQuestion",
+                    "tool_use_id": "ask-wrap-t2",
+                    "input": {
+                        "questions": [{
+                            "question": "Pick a wave?",
+                            "options": [{ "label": long_option, "description": "Short detail" }]
+                        }]
+                    }
+                }
+            }));
+            chat.after_model_change(cx);
+        });
+        frame(cx);
+
+        let answered_card = cx.debug_bounds("chat-ask-ask-wrap-t1").expect("answered card is drawn");
+        let answer = cx.debug_bounds("chat-ask-answer-ask-wrap-t1-0").expect("answer line is drawn");
+        assert!(
+            answer.right() <= answered_card.right() + px(0.5),
+            "long answer must wrap inside the card, not overflow right: answer={answer:?} card={answered_card:?}"
+        );
+        assert!(
+            f32::from(answer.size.height) > transcript::CHAT_TEXT_SIZE * transcript::CHAT_LINE_HEIGHT * 2.0,
+            "long answer must wrap onto multiple lines: answer={answer:?}"
+        );
+
+        let open_card = cx.debug_bounds("chat-ask-ask-wrap-t2").expect("open question card is drawn");
+        let option = cx.debug_bounds("chat-ask-option-ask-wrap-t2-0-0").expect("option row is drawn");
+        let label = cx.debug_bounds("chat-ask-option-label-ask-wrap-t2-0-0").expect("option label is drawn");
+        let rec = cx.debug_bounds("chat-ask-option-rec-ask-wrap-t2-0-0").expect("recommended badge is drawn");
+        assert!(
+            option.right() <= open_card.right() + px(0.5) && label.right() <= option.right() + px(0.5),
+            "long option label must stay inside the option and card: label={label:?} option={option:?} card={open_card:?}"
+        );
+        assert!(
+            f32::from(label.size.height) > transcript::CHAT_TEXT_SIZE * transcript::CHAT_LINE_HEIGHT * 1.5,
+            "long option label must wrap onto multiple lines: label={label:?}"
+        );
+        assert!(
+            f32::from(rec.top() - label.top()).abs() <= 6.0,
+            "recommended badge stays aligned with line 1 when a label wraps: rec={rec:?} label={label:?}"
+        );
+    }
 }

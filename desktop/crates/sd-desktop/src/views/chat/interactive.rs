@@ -3,7 +3,7 @@ use std::collections::{HashMap, HashSet};
 use gpui_kit::component::Sizable;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::prelude::*;
-use gpui_kit::{AnyElement, App, Entity, Focusable as _, FontWeight, SharedString, Subscription, Window, div, px, rems};
+use gpui_kit::{AnyElement, App, Entity, Focusable as _, FontWeight, HighlightStyle, SharedString, StyledText, Subscription, Window, div, px, rems};
 use sd_chat_core::display::{AlwaysOffer, Interaction, ToolView};
 use sd_chat_core::model::{ChatModel, Decision, Guardian, ItemBody, ReqIdx, ToolIdx};
 use sd_chat_core::wire::{Wire, claude_modes};
@@ -228,17 +228,18 @@ impl ChatView {
         card_shell(p, CardEdge::Edge)
             .debug_selector(move || format!("chat-perm-{id}"))
             .child(div().font_weight(FontWeight::SEMIBOLD).child("Permission required"))
-            .when(!req.description.is_empty(), |d| d.child(div().text_color(p.chat_fg2).child(req.description.clone())))
+            .when(!req.description.is_empty(), |d| d.child(div().min_w_0().text_color(p.chat_fg2).child(req.description.clone())))
             .when_some(always.filter(|a| !a.detail.is_empty()), |d, a| {
                 d.child(
                     div()
                         .flex()
                         .flex_col()
+                        .min_w_0()
                         .gap_1()
                         .text_size(rems(0.9))
                         .text_color(p.chat_fg2)
                         .child(format!("{} covers", a.label))
-                        .child(div().font_family(crate::theme::chat_mono_font()).text_color(p.chat_fg).child(a.detail.clone())),
+                        .child(div().min_w_0().font_family(crate::theme::chat_mono_font()).text_color(p.chat_fg).child(a.detail.clone())),
                 )
             })
             .child(row)
@@ -262,7 +263,7 @@ impl ChatView {
                 move || format!("chat-guardian-{tool_id}")
             })
             .child(div().font_weight(FontWeight::SEMIBOLD).text_color(p.chat_amber).child(head))
-            .when(!g.rationale.is_empty(), |d| d.child(div().text_color(p.chat_fg2).child(g.rationale.clone())))
+            .when(!g.rationale.is_empty(), |d| d.child(div().min_w_0().text_color(p.chat_fg2).child(g.rationale.clone())))
             .when(!g.approved && !g.review_id.is_empty(), |d| {
                 d.child(
                     div().flex().child(
@@ -298,7 +299,12 @@ impl ChatView {
         let live = waiting && !spent;
         let picks = self.asks.picks.get(&tool.id).cloned().unwrap_or_default();
         let single = questions.len() == 1;
-        let mut card = card_shell(p, if waiting { CardEdge::Edge } else { CardEdge::Line }).gap_3();
+        let mut card = card_shell(p, if waiting { CardEdge::Edge } else { CardEdge::Line })
+            .debug_selector({
+                let id = tool.id.clone();
+                move || format!("chat-ask-{id}")
+            })
+            .gap_3();
 
         for (qi, q) in questions.iter().enumerate() {
             let multi = is_multi(q);
@@ -306,21 +312,27 @@ impl ChatView {
                 let h = text_at(q, "header");
                 if !h.is_empty() { h.to_string() } else if multi { "Select all that apply".into() } else { String::new() }
             };
-            let mut block = div().flex().flex_col().gap(rems(0.5)).when(qi > 0, |d| d.pt_3().border_t_1().border_color(p.chat_line));
+            let mut block = div().flex().flex_col().min_w_0().gap(rems(0.5)).when(qi > 0, |d| d.pt_3().border_t_1().border_color(p.chat_line));
             if !header.is_empty() {
                 block = block.child(div().text_size(rems(0.8125)).text_color(p.chat_fg3).child(header));
             }
-            block = block.child(div().child(text_at(q, "question").to_string()));
+            block = block.child(div().min_w_0().child(text_at(q, "question").to_string()));
             if !waiting {
                 let given = req.and_then(|r| r.answers.as_ref()).and_then(|a| a.get(text_at(q, "question"))).and_then(Value::as_str);
                 if let Some(given) = given.filter(|g| !g.is_empty()) {
-                    block = block.child(div().flex().gap_1().text_color(p.chat_fg2).child("Answer:").child(div().font_weight(FontWeight::SEMIBOLD).text_color(p.chat_fg).child(given.to_string())));
+                    const PREFIX: &str = "Answer: ";
+                    let answer = StyledText::new(format!("{PREFIX}{given}")).with_highlights([(
+                        PREFIX.len()..PREFIX.len() + given.len(),
+                        HighlightStyle { color: Some(p.chat_fg), font_weight: Some(FontWeight::SEMIBOLD), ..Default::default() },
+                    )]);
+                    let selector = format!("chat-ask-answer-{}-{qi}", tool.id);
+                    block = block.child(div().debug_selector(move || selector).min_w_0().text_color(p.chat_fg2).child(answer));
                 }
                 card = card.child(block);
                 continue;
             }
             let chosen = picks.get(qi).map(|p| p.options.clone()).unwrap_or_default();
-            let mut options = div().flex().flex_col().gap(rems(0.375));
+            let mut options = div().flex().flex_col().min_w_0().gap(rems(0.375));
             for (oi, o) in options_of(q).iter().enumerate() {
                 let (recommended, label) = split_recommended(text_at(o, "label"));
                 let description = text_at(o, "description");
@@ -328,12 +340,15 @@ impl ChatView {
                 let picked = chosen.contains(&oi);
                 let tool_id = tool.id.clone();
                 let selector = format!("chat-ask-option-{}-{qi}-{oi}", tool.id);
+                let label_selector = format!("chat-ask-option-label-{}-{qi}-{oi}", tool.id);
+                let rec_selector = format!("chat-ask-option-rec-{}-{qi}-{oi}", tool.id);
                 let option = div()
                     .id(SharedString::from(format!("ask-{}-{qi}-{oi}", tool.id)))
                     .debug_selector(move || selector)
                     .flex()
                     .items_start()
                     .gap(rems(0.375))
+                    .min_w_0()
                     .px(rems(0.75))
                     .py(rems(0.5))
                     .rounded(rems(0.5))
@@ -346,17 +361,21 @@ impl ChatView {
                         div()
                             .flex()
                             .flex_col()
+                            .flex_1()
                             .min_w_0()
                             .child(
                                 div()
                                     .flex()
-                                    .flex_wrap()
-                                    .items_baseline()
+                                    .items_start()
                                     .gap(rems(0.375))
+                                    .min_w_0()
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .when(recommended, |d| {
                                         d.child(
                                             div()
+                                                .debug_selector(move || rec_selector)
+                                                .flex_none()
+                                                .mt(px(2.))
                                                 .px(rems(0.375))
                                                 .py(px(1.))
                                                 .rounded(rems(0.3125))
@@ -366,9 +385,9 @@ impl ChatView {
                                                 .child("Recommended"),
                                         )
                                     })
-                                    .child(label),
+                                    .child(div().debug_selector(move || label_selector).flex_1().min_w_0().child(label)),
                             )
-                            .when_some(detail, |d, t| d.child(div().text_size(rems(0.9)).text_color(p.chat_fg2).child(t))),
+                            .when_some(detail, |d, t| d.child(div().min_w_0().text_size(rems(0.9)).text_color(p.chat_fg2).child(t))),
                     );
                 let option = if live {
                     option.cursor_pointer().hover(|s| s.bg(p.chat_over)).owns_press().on_click(cx.listener(move |this, _, window, cx| {
@@ -509,7 +528,7 @@ pub(super) enum CardEdge {
 }
 
 fn card_shell(p: &DeckPalette, edge: CardEdge) -> gpui_kit::Div {
-    let card = div().flex().flex_col().gap_2().min_w_0().px_4().py(rems(0.875)).rounded(rems(0.875)).bg(p.chat_raised);
+    let card = div().flex().flex_col().gap_2().w_full().min_w_0().overflow_hidden().px_4().py(rems(0.875)).rounded(rems(0.875)).bg(p.chat_raised);
     match edge {
         CardEdge::Edge => card.border_1().border_color(p.chat_edge),
         CardEdge::Line => card.border_1().border_color(p.chat_line),
