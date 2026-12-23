@@ -1209,6 +1209,16 @@ impl ChatModel {
                     }
                     self.settle(key);
                 } else if !text.trim().is_empty() {
+                    if thinking
+                        && self.mark_at.is_none()
+                        && let Some(ChatItem { key, body: ItemBody::Thinking(prev), .. }) = self.items.last_mut()
+                        && !prev.draft
+                    {
+                        let prev_key = *key;
+                        append_thinking(prev, &text, &uuid, partial, at);
+                        self.touch_item(prev_key);
+                        continue;
+                    }
                     let block = TextBlock { text, draft: false, partial, uuid: uuid.clone(), at_ms: at };
                     self.add(if thinking { ItemBody::Thinking(block) } else { ItemBody::AssistantText(block) });
                 }
@@ -1318,6 +1328,23 @@ impl ChatModel {
         };
         self.touch_item(key);
         if blank {
+            self.remove(key);
+            return;
+        }
+        if let Some(i) = self.index_of(key)
+            && i > 0
+            && matches!(self.items[i].body, ItemBody::Thinking(_))
+            && matches!(&self.items[i - 1].body, ItemBody::Thinking(prev) if !prev.draft)
+        {
+            let (text, uuid, partial, at_ms) = match &self.items[i].body {
+                ItemBody::Thinking(t) => (t.text.clone(), t.uuid.clone(), t.partial, t.at_ms),
+                _ => return,
+            };
+            let prev_key = self.items[i - 1].key;
+            if let ItemBody::Thinking(prev) = &mut self.items[i - 1].body {
+                append_thinking(prev, &text, &uuid, partial, at_ms);
+            }
+            self.touch_item(prev_key);
             self.remove(key);
         }
     }
@@ -1820,6 +1847,20 @@ impl ChatModel {
             }
             self.touch_item(first);
         }
+        let seam_is_thinking = matches!(older.items.last().map(|i| &i.body), Some(ItemBody::Thinking(t)) if !t.draft);
+        let first_thinking = match self.items.first() {
+            Some(ChatItem { key, body: ItemBody::Thinking(t), .. }) if !t.draft => Some(*key),
+            _ => None,
+        };
+        if let (true, Some(first)) = (seam_is_thinking, first_thinking)
+            && let Some(ChatItem { body: ItemBody::Thinking(mut seam), .. }) = older.items.pop()
+        {
+            if let Some(ChatItem { body: ItemBody::Thinking(head), .. }) = self.items.first_mut() {
+                append_thinking(&mut seam, &head.text, &head.uuid, head.partial, head.at_ms);
+                *head = seam;
+            }
+            self.touch_item(first);
+        }
         let added = older.items.len();
         for item in &older.items {
             self.mark_dirty(item.key);
@@ -2029,6 +2070,39 @@ impl ChatModel {
     pub fn set_cwd(&mut self, path: &str) -> ClientMessage {
         ClientMessage::SetCwd { request: self.request_id("cd"), path: path.into() }
     }
+}
+
+fn reasoning_base(uuid: &str) -> &str {
+    if let Some((prefix, suffix)) = uuid.rsplit_once('.')
+        && prefix.ends_with(":t")
+        && !suffix.is_empty()
+        && suffix.bytes().all(|b| b.is_ascii_digit())
+    {
+        prefix
+    } else {
+        uuid
+    }
+}
+
+fn append_thinking(prev: &mut TextBlock, text: &str, uuid: &str, partial: bool, at_ms: Option<i64>) {
+    if !prev.text.is_empty() && !text.is_empty() {
+        let same = !prev.uuid.is_empty() && !uuid.is_empty() && reasoning_base(&prev.uuid) == reasoning_base(uuid);
+        if same {
+            let ends_space = prev.text.chars().last().is_some_and(char::is_whitespace);
+            let starts_space = text.chars().next().is_some_and(char::is_whitespace);
+            if !ends_space && !starts_space {
+                prev.text.push(' ');
+            }
+        } else {
+            prev.text.push_str("\n\n");
+        }
+    }
+    prev.text.push_str(text);
+    if !uuid.is_empty() {
+        prev.uuid = uuid.to_string();
+    }
+    prev.partial = partial;
+    prev.at_ms = prev.at_ms.or(at_ms);
 }
 
 /// The words of a message: a string, or its text blocks joined.

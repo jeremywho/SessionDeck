@@ -344,6 +344,35 @@ fn a_thinking_block_with_nothing_to_show_leaves_no_row_behind() {
 }
 
 #[test]
+fn consecutive_thinking_blocks_collapse_into_one_fold() {
+    let thought_with = |uuid: &str, text: &str| {
+        json!({ "type": "assistant", "uuid": uuid, "message": { "role": "assistant", "content": [{ "type": "thinking", "thinking": text }] }, "parent_tool_use_id": null })
+    };
+    let mut m = ChatModel::new();
+    m.ingest_durable_line(&thought_with("msg_a:reasoning:0:t", "5184 = 12 + 4*"));
+    m.ingest_durable_line(&thought_with("msg_a:reasoning:0:t.7405", "1296; next step."));
+    m.ingest_durable_line(&thought_with("msg_b:reasoning:0:t", "Separate thought."));
+    assert_eq!(kinds(&m), ["thinking"]);
+    assert_eq!(text_at(&m, 0), "5184 = 12 + 4* 1296; next step.\n\nSeparate thought.");
+
+    m.ingest_live_line(&began("thinking"));
+    m.ingest_live_line(&stream(json!({ "type": "content_block_delta", "delta": { "type": "thinking_delta", "thinking": "Streamed thought." } })));
+    m.ingest_durable_line(&thought_with("msg_c:reasoning:0:t", "Streamed thought."));
+    assert_eq!(kinds(&m), ["thinking"]);
+    assert_eq!(text_at(&m, 0), "5184 = 12 + 4* 1296; next step.\n\nSeparate thought.\n\nStreamed thought.");
+
+    m.ingest_durable_line(&used("t1", "Read", json!({ "file_path": "x" })));
+    m.ingest_durable_line(&thought_with("msg_d:reasoning:0:t", "After tool."));
+    assert_eq!(kinds(&m), ["thinking", "tools", "thinking"]);
+
+    let mut paged = ChatModel::new();
+    paged.ingest_durable_line(&thought_with("msg_p:reasoning:0:t.2", "second half"));
+    paged.prepend_history(&[thought_with("msg_p:reasoning:0:t", "first half")], None);
+    assert_eq!(kinds(&paged), ["thinking"]);
+    assert_eq!(text_at(&paged, 0), "first half second half");
+}
+
+#[test]
 fn a_message_typed_here_shows_at_once_and_is_matched_with_the_session_copy_not_doubled() {
     let mut m = ChatModel::new();
     let mine = m.add_pending_user("do the thing", vec![], vec![], vec![]);

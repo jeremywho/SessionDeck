@@ -79,6 +79,32 @@ test('a thinking block with nothing to show leaves no row behind', () => {
   assert.deepEqual(kinds(m), ['thinking']);
 });
 
+test('consecutive thinking blocks collapse into one fold', () => {
+  const thoughtWith = (uuid, text) => ({ type: 'assistant', uuid, message: { role: 'assistant', content: [{ type: 'thinking', thinking: text }] }, parent_tool_use_id: null });
+  const m = new ChatModel();
+  m.durable(thoughtWith('msg_a:reasoning:0:t', '5184 = 12 + 4*'));
+  m.durable(thoughtWith('msg_a:reasoning:0:t.7405', '1296; next step.'));
+  m.durable(thoughtWith('msg_b:reasoning:0:t', 'Separate thought.'));
+  assert.deepEqual(kinds(m), ['thinking']);
+  assert.equal(m.items[0].text, '5184 = 12 + 4* 1296; next step.\n\nSeparate thought.');
+
+  m.live(blockStart(0, 'thinking'));
+  m.live({ type: 'stream_event', event: { type: 'content_block_delta', delta: { type: 'thinking_delta', thinking: 'Streamed thought.' } }, parent_tool_use_id: null });
+  m.durable(thoughtWith('msg_c:reasoning:0:t', 'Streamed thought.'));
+  assert.deepEqual(kinds(m), ['thinking']);
+  assert.equal(m.items[0].text, '5184 = 12 + 4* 1296; next step.\n\nSeparate thought.\n\nStreamed thought.');
+
+  m.durable(used('t1', 'Read', { file_path: 'x' }));
+  m.durable(thoughtWith('msg_d:reasoning:0:t', 'After tool.'));
+  assert.deepEqual(kinds(m), ['thinking', 'tools', 'thinking']);
+
+  const paged = new ChatModel();
+  paged.durable(thoughtWith('msg_p:reasoning:0:t.2', 'second half'));
+  paged.prepend([thoughtWith('msg_p:reasoning:0:t', 'first half')], null);
+  assert.deepEqual(kinds(paged), ['thinking']);
+  assert.equal(paged.items[0].text, 'first half second half');
+});
+
 test('a message typed here shows at once and is matched with the session copy, not doubled', () => {
   const m = new ChatModel();
   const mine = m.sent('do the thing');

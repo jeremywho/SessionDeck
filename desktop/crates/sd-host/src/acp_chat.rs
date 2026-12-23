@@ -1742,6 +1742,9 @@ impl AcpChat {
             return effects;
         }
         let Some(update) = p.get("update") else { return effects };
+        if update.get("_meta").and_then(|m| m.get("opencode/child-session")).is_some() {
+            return effects;
+        }
         let about = text(&p, "sessionId");
         let mut replay = self.loading.as_deref() == Some(about);
         if !replay && about != self.session {
@@ -4471,6 +4474,61 @@ mod tests_part_a {
         let whole = kept(&agy.from_cli(&j(&response(id(&agy_turn), &stopped("end_turn"))), &mut agy_record, t0()));
         assert_eq!(strings(&["assistant", "result"]), types(&whole));
         assert_eq!("1\n2\n3", said(&whole[0]));
+    }
+
+    #[test]
+    fn opencode_child_session_updates_do_not_leak_or_fragment_parent_thinking() {
+        let (mut chat, mut record, _) = open("OpenCode");
+        let turn = prompt(&mut chat, &mut record, "Inspect the binary.");
+        const PARENT_THOUGHT: &str = "msg_parent:reasoning:0";
+        const PARENT_REPLY: &str = "msg_parent";
+        let child_meta = json!({
+            "opencode/child-session": {
+                "id": "ses_child_1",
+                "parentID": OC_ID,
+                "depth": 1,
+                "title": "Explore code"
+            }
+        });
+        let child_thought = json!({
+            "sessionUpdate": "agent_thought_chunk",
+            "messageId": "msg_child:reasoning:0",
+            "content": { "type": "text", "text": "child reasoning chunk" },
+            "_meta": child_meta,
+        });
+        let child_tool = json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "ses_child_1:call_1",
+            "title": "Explore code: read",
+            "kind": "read",
+            "status": "in_progress",
+            "rawInput": { "path": "a.rs" },
+            "_meta": child_meta,
+        });
+        let child_text = json!({
+            "sessionUpdate": "agent_message_chunk",
+            "messageId": "msg_child",
+            "content": { "type": "text", "text": "child prose" },
+            "_meta": child_meta,
+        });
+
+        assert!(kept(&chat.from_cli(&j(&update(OC_ID, &chunk_of("agent_thought_chunk", "First half of thought. ", PARENT_THOUGHT))), &mut record, t0())).is_empty());
+        let ignored_thought = chat.from_cli(&j(&update(OC_ID, &child_thought.to_string())), &mut record, t0());
+        assert!(kept(&ignored_thought).is_empty() && passed(&ignored_thought).is_empty());
+        let ignored_tool = chat.from_cli(&j(&update(OC_ID, &child_tool.to_string())), &mut record, t0());
+        assert!(kept(&ignored_tool).is_empty() && passed(&ignored_tool).is_empty());
+        let ignored_text = chat.from_cli(&j(&update(OC_ID, &child_text.to_string())), &mut record, t0());
+        assert!(kept(&ignored_text).is_empty() && passed(&ignored_text).is_empty());
+        assert!(kept(&chat.from_cli(&j(&update(OC_ID, &chunk_of("agent_thought_chunk", "Second half of thought.", PARENT_THOUGHT))), &mut record, t0())).is_empty());
+
+        let reply = chat.from_cli(&j(&update(OC_ID, &chunk_of("agent_message_chunk", "Done.", PARENT_REPLY))), &mut record, t0());
+        let thinking = single(kept(&reply));
+        assert_eq!(s(&block(&thinking), "type"), "thinking");
+        assert_eq!(s(&block(&thinking), "thinking"), "First half of thought. Second half of thought.");
+
+        let end = kept(&chat.from_cli(&j(&response(id(&turn), &stopped("end_turn"))), &mut record, t0()));
+        assert_eq!(strings(&["assistant", "result"]), types(&end));
+        assert_eq!(said(&end[0]), "Done.");
     }
 
     #[test]

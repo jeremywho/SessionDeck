@@ -115,6 +115,24 @@
     }).join('\n');
   }
 
+  function reasoningBase(uuid) {
+    if (typeof uuid !== 'string' || !uuid) return '';
+    return uuid.replace(/:t\.\d+$/, ':t');
+  }
+
+  function appendThinking(prev, text, uuid) {
+    if (prev.text && text) {
+      const same = Boolean(prev.uuid && uuid && reasoningBase(prev.uuid) === reasoningBase(uuid));
+      if (same) {
+        if (!/\s$/.test(prev.text) && !/^\s/.test(text)) prev.text += ' ';
+      } else {
+        prev.text += '\n\n';
+      }
+    }
+    prev.text += text;
+    if (uuid) prev.uuid = uuid;
+  }
+
   class ChatModel {
     // `now` is the viewer's clock, for what is said from here before the session's own line of it comes back.
     // Without one, times come from the session's lines alone.
@@ -239,6 +257,13 @@
       if (seam && first && seam.kind === 'tools' && first.kind === 'tools') {
         for (const tool of seam.tools) tool.run = first;
         first.tools = seam.tools.concat(first.tools);
+        older.items.pop();
+        this.dirty.add(first);
+      } else if (seam && first && seam.kind === 'thinking' && first.kind === 'thinking' && !seam.draft && !first.draft) {
+        const merged = { ...seam };
+        appendThinking(merged, first.text, first.uuid || '');
+        first.text = merged.text;
+        first.uuid = merged.uuid;
         older.items.pop();
         this.dirty.add(first);
       }
@@ -488,13 +513,23 @@
         if (b.type === 'text' || b.type === 'thinking') {
           const kind = b.type === 'text' ? 'assistant' : 'thinking';
           const text = (b.type === 'text' ? b.text : b.thinking) || '';
+          const uuid = typeof line.uuid === 'string' ? line.uuid : '';
           const at = this.drafts.findIndex(d => d.kind === kind);
           if (at >= 0) {
             const draft = this.drafts.splice(at, 1)[0];
             if (this.current === draft) this.current = null;
             draft.text = text || draft.text;
+            draft.uuid = uuid;
             this.settle(draft);
-          } else if (text.trim()) this.add({ kind, text });
+          } else if (text.trim()) {
+            const last = this.items[this.items.length - 1];
+            if (kind === 'thinking' && this.markAt === null && last && last.kind === 'thinking' && !last.draft) {
+              appendThinking(last, text, uuid);
+              this.touch(last);
+            } else {
+              this.add({ kind, text, uuid });
+            }
+          }
         } else if (typeof b.type === 'string' && b.type.endsWith('_tool_result') && b.tool_use_id) {
           const ran = this.tools.get(b.tool_use_id);
           if (ran) { ran.result = serverResult(b); this.touch(ran); }
@@ -557,7 +592,16 @@
       draft.draft = false;
       this.touch(draft);
       // White space alone is not a message: an agent can begin one with a blank line and say the rest as another.
-      if (!draft.text.trim()) this.remove(draft);
+      if (!draft.text.trim()) { this.remove(draft); return; }
+      if (draft.kind === 'thinking') {
+        const i = this.items.indexOf(draft);
+        const prev = i > 0 ? this.items[i - 1] : null;
+        if (prev && prev.kind === 'thinking' && !prev.draft) {
+          appendThinking(prev, draft.text, draft.uuid || '');
+          this.touch(prev);
+          this.remove(draft);
+        }
+      }
     }
 
     // The socket was attached again. A host that says what is being said to whoever attaches (HOST_REPLAYS) says
