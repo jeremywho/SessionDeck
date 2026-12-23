@@ -31,7 +31,7 @@ public class DeviceStoreTests : IDisposable
         Assert.NotEqual(paired.Value.Token, second!.Value.Token);
         Assert.Equal(2, store.Devices.Count);
         Assert.Null(store.Redeem(code, "late", T0.AddMinutes(6)));
-        Assert.Equal(T0.AddMinutes(5), store.CodeExpiresUtc);
+        Assert.Null(store.CodeExpiresUtc);
 
         Assert.Equal(paired.Value.Device.Id, store.Authenticate(paired.Value.Token, T0.AddMinutes(3))!.Id);
         Assert.Null(store.Authenticate("nope", T0));
@@ -82,5 +82,19 @@ public class DeviceStoreTests : IDisposable
         Assert.Empty(store.Devices);
         Assert.NotNull(store.Redeem(store.IssuePairingCode(T0), "Phone", T0));
         Assert.Single(new DeviceStore(_path).Devices);
+    }
+
+    [Fact]
+    public void Five_failed_attempts_invalidate_the_pairing_code()
+    {
+        var store = new DeviceStore(_path);
+        string code = store.IssuePairingCode(T0);
+        for (int i = 0; i < 4; i++) Assert.Null(store.Redeem("WRONG000", "Attacker", T0.AddSeconds(1)));
+        Assert.NotNull(store.Redeem(code, "Legit", T0.AddSeconds(2)));
+
+        string second = store.IssuePairingCode(T0);
+        for (int i = 0; i < 5; i++) Assert.Null(store.Redeem("WRONG000", "Attacker", T0.AddSeconds(1)));
+        Assert.Null(store.CodeExpiresUtc);
+        Assert.Null(store.Redeem(second, "TooLate", T0.AddSeconds(2)));
     }
 }

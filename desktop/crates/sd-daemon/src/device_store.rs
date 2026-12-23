@@ -15,6 +15,7 @@ use crate::atomic_file;
 use crate::types::PairedDevice;
 
 const CODE_ALPHABET: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+const MAX_PAIR_ATTEMPTS: u32 = 5;
 
 fn code_lifetime() -> Duration {
     Duration::minutes(5)
@@ -66,6 +67,7 @@ struct State {
     devices: Vec<PairedDevice>,
     code: Option<String>,
     code_issued_utc: Option<DateTime<Utc>>,
+    failed_attempts: u32,
 }
 
 pub struct DeviceStore {
@@ -94,6 +96,7 @@ impl DeviceStore {
         let mut s = self.lock();
         s.code = Some(code.clone());
         s.code_issued_utc = Some(now_utc);
+        s.failed_attempts = 0;
         code
     }
 
@@ -108,9 +111,23 @@ impl DeviceStore {
         let (Some(current), Some(issued)) = (s.code.as_deref(), s.code_issued_utc) else {
             return None;
         };
-        if now_utc - issued > code_lifetime() || !code.trim().eq_ignore_ascii_case(current) {
+        if now_utc - issued > code_lifetime() {
+            s.code = None;
+            s.code_issued_utc = None;
+            s.failed_attempts = 0;
             return None;
         }
+        let candidate = code.trim().to_ascii_uppercase();
+        if !fixed_time_eq(candidate.as_bytes(), current.as_bytes()) {
+            s.failed_attempts += 1;
+            if s.failed_attempts >= MAX_PAIR_ATTEMPTS {
+                s.code = None;
+                s.code_issued_utc = None;
+                s.failed_attempts = 0;
+            }
+            return None;
+        }
+        s.failed_attempts = 0;
         let token = hex_lower(&random_bytes(32));
         let name = device_name.trim();
         let device = PairedDevice {
@@ -343,7 +360,7 @@ mod tests {
         assert_ne!(token, token2);
         assert_eq!(store.devices().len(), 2);
         assert!(store.redeem(&code, "late", t0() + Duration::minutes(6)).is_none());
-        assert_eq!(store.code_expires_utc(), Some(t0() + Duration::minutes(5)));
+        assert_eq!(store.code_expires_utc(), None);
 
         assert_eq!(store.authenticate(Some(&token), t0() + Duration::minutes(3)).unwrap().id, device.id);
         assert!(store.authenticate(Some("nope"), t0()).is_none());
@@ -429,5 +446,23 @@ mod tests {
             let ip: std::net::Ipv4Addr = lan.parse().expect("an IPv4 address");
             assert!(!ip.is_loopback());
         }
+    }
+
+    #[test]
+    fn five_failed_attempts_invalidate_the_pairing_code() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = DeviceStore::new(dir.path().join("devices.json"));
+        let code = store.issue_pairing_code(t0());
+        for _ in 0..4 {
+            assert!(store.redeem("WRONG000", "Attacker", t0() + Duration::seconds(1)).is_none());
+        }
+        assert!(store.redeem(&code, "Legit", t0() + Duration::seconds(2)).is_some());
+
+        let second = store.issue_pairing_code(t0());
+        for _ in 0..5 {
+            assert!(store.redeem("WRONG000", "Attacker", t0() + Duration::seconds(1)).is_none());
+        }
+        assert_eq!(store.code_expires_utc(), None);
+        assert!(store.redeem(&second, "TooLate", t0() + Duration::seconds(2)).is_none());
     }
 }

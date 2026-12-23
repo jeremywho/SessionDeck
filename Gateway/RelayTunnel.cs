@@ -1,7 +1,6 @@
 using System.Diagnostics;
 using System.IO;
 using System.Net.Http;
-using System.Net.Http.Headers;
 using System.Text.Json;
 using SessionDeck.Host;
 
@@ -30,6 +29,7 @@ internal sealed class RelayTunnel : IAsyncDisposable
 {
     public const string KeyFileName = "relay_ed25519";
     public const string KnownHostsFileName = "relay_known_hosts";
+    const int DefaultMaxProbeFailures = 6;
     static readonly TimeSpan LongLived = TimeSpan.FromSeconds(60);
     static readonly TimeSpan FirstProbe = TimeSpan.FromSeconds(2);
 
@@ -42,13 +42,14 @@ internal sealed class RelayTunnel : IAsyncDisposable
     readonly Func<int, TimeSpan> _backoff;
     readonly TimeSpan _probeEvery;
     readonly TimeSpan _retryEvery;
+    readonly int _maxProbeFailures;
     IRelayChild? _child;
 
     public RelayTunnel(RelaySettings settings, int gatewayPort, string dataDir,
                        Func<IReadOnlyList<string>, IRelayChild> start,
                        Func<CancellationToken, Task<string?>> probe,
                        Action<RelayStatus> publish,
-                       Func<int, TimeSpan>? backoff = null, TimeSpan? probeEvery = null, TimeSpan? retryEvery = null)
+                       Func<int, TimeSpan>? backoff = null, TimeSpan? probeEvery = null, TimeSpan? retryEvery = null, int maxProbeFailures = DefaultMaxProbeFailures)
     {
         _settings = settings;
         _gatewayPort = gatewayPort;
@@ -59,11 +60,14 @@ internal sealed class RelayTunnel : IAsyncDisposable
         _backoff = backoff ?? Backoff;
         _probeEvery = probeEvery ?? TimeSpan.FromSeconds(30);
         _retryEvery = retryEvery ?? TimeSpan.FromSeconds(5);
+        _maxProbeFailures = Math.Max(1, maxProbeFailures);
     }
 
     public async Task RunAsync(CancellationToken ct)
     {
         if (!File.Exists(Path.Combine(_dataDir, KeyFileName))) { Publish("down", "no key file"); return; }
+        if (!File.Exists(Path.Combine(_dataDir, KnownHostsFileName))) { Publish("down", "no known_hosts file"); return; }
+        if (!TryParseProbeUri(_settings.PublicUrl, out _, out string? urlError)) { Publish("down", urlError); return; }
         int attempt = 0;
         try
         {
@@ -80,11 +84,11 @@ internal sealed class RelayTunnel : IAsyncDisposable
                     continue;
                 }
                 _child = child;
-                await WatchUntilExit(child, ct);
+                string? probeFailure = await WatchUntilExit(child, ct);
                 _child = null;
 
                 string tail = child.StderrTail.Trim();
-                string reason = tail.Length > 0 ? LastLine(tail) : "tunnel exited";
+                string reason = probeFailure ?? (tail.Length > 0 ? LastLine(tail) : "tunnel exited");
                 if (Classify(tail) == RelayExit.Terminal) { Publish("down", reason); return; }
                 if (DateTime.UtcNow - startedAt >= LongLived) attempt = 0;
                 Publish("down", reason);
@@ -100,29 +104,37 @@ internal sealed class RelayTunnel : IAsyncDisposable
         }
     }
 
-    async Task WatchUntilExit(IRelayChild child, CancellationToken ct)
+    async Task<string?> WatchUntilExit(IRelayChild child, CancellationToken ct)
     {
         DateTime? since = null;
+        int consecutiveFailures = 0;
         var wait = _probeEvery < FirstProbe ? _probeEvery : FirstProbe;
         while (true)
         {
             var done = await Task.WhenAny(child.Exited, Task.Delay(wait, ct));
             ct.ThrowIfCancellationRequested();
-            if (done == child.Exited) return;
+            if (done == child.Exited) return null;
             string? trouble;
             try { trouble = await _probe(ct); }
             catch (OperationCanceledException) { throw; }
             catch (Exception ex) { trouble = ex.Message; }
-            if (child.Exited.IsCompleted) return;
+            if (child.Exited.IsCompleted) return null;
             if (trouble == null)
             {
+                consecutiveFailures = 0;
                 since ??= DateTime.UtcNow;
                 Publish("connected", null, since, DateTime.UtcNow);
             }
             else
             {
                 since = null;
+                consecutiveFailures++;
                 Publish("down", trouble, null, DateTime.UtcNow);
+                if (consecutiveFailures >= _maxProbeFailures)
+                {
+                    child.Kill();
+                    return trouble;
+                }
             }
             // Until the path has answered once, ask again soon: the first probe can beat the forward by milliseconds.
             wait = since == null ? Min(_retryEvery, _probeEvery) : _probeEvery;
@@ -156,7 +168,7 @@ internal sealed class RelayTunnel : IAsyncDisposable
         "-o", "ExitOnForwardFailure=yes",
         "-o", "ServerAliveInterval=20",
         "-o", "ServerAliveCountMax=3",
-        "-o", "StrictHostKeyChecking=accept-new",
+        "-o", "StrictHostKeyChecking=yes",
         "-o", "UserKnownHostsFile=" + Path.Combine(dataDir, KnownHostsFileName),
         "-i", Path.Combine(dataDir, KeyFileName),
         "-p", s.SshPort.ToString(),
@@ -195,26 +207,56 @@ internal sealed class RelayTunnel : IAsyncDisposable
     public static void WriteStatus(string dataDir, RelayStatus status) =>
         AtomicFile.Write(StatusPath(dataDir), JsonSerializer.Serialize(status, new JsonSerializerOptions { WriteIndented = true }));
 
-    static readonly HttpClient ProbeClient = new() { Timeout = TimeSpan.FromSeconds(5) };
-
-    /// <summary>GET <c>&lt;publicUrl&gt;/health</c> with the relay key: null when it answered 204, otherwise what went wrong.</summary>
-    public static Func<CancellationToken, Task<string?>> HttpProbe(string publicUrl, string key)
+    static readonly HttpClient ProbeClient = new(new SocketsHttpHandler
     {
-        if (!Uri.TryCreate(publicUrl.Trim().TrimEnd('/') + "/health", UriKind.Absolute, out var uri) || (uri.Scheme != "https" && uri.Scheme != "http"))
-            return _ => Task.FromResult<string?>($"relay URL is not an http(s) address: {publicUrl}");
-        return async ct =>
+        AllowAutoRedirect = false,
+        UseProxy = false,
+        UseCookies = false,
+        ConnectTimeout = TimeSpan.FromSeconds(3),
+    }) { Timeout = TimeSpan.FromSeconds(5) };
+
+    internal static bool TryParseProbeUri(string publicUrl, out Uri? probeUri, out string? error)
+    {
+        string trimmed = publicUrl.Trim().TrimEnd('/');
+        if (!Uri.TryCreate(trimmed, UriKind.Absolute, out var baseUri)
+            || baseUri.Scheme != "https"
+            || string.IsNullOrEmpty(baseUri.Host)
+            || baseUri.UserInfo.Length > 0
+            || baseUri.Query.Length > 0
+            || baseUri.Fragment.Length > 0)
         {
-            try
-            {
-                using var req = new HttpRequestMessage(HttpMethod.Get, uri);
-                req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", key.Trim());
-                using var res = await ProbeClient.SendAsync(req, ct);
-                return res.StatusCode == System.Net.HttpStatusCode.NoContent ? null : $"{(int)res.StatusCode} from {uri.Host}";
-            }
-            catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
-            catch (Exception ex) { return ex.InnerException?.Message ?? ex.Message; }
+            probeUri = null;
+            error = $"relay URL must use https: {publicUrl}";
+            return false;
+        }
+        var builder = new UriBuilder(baseUri)
+        {
+            Path = baseUri.AbsolutePath.TrimEnd('/') + "/health",
         };
+        probeUri = builder.Uri;
+        error = null;
+        return true;
     }
+
+    /// <summary>Unauthenticated GET <c>&lt;publicUrl&gt;/health</c> over HTTPS only: null when it answered 204, otherwise what went wrong.</summary>
+    public static Func<CancellationToken, Task<string?>> HttpProbe(string publicUrl)
+    {
+        if (!TryParseProbeUri(publicUrl, out var uri, out string? error))
+            return _ => Task.FromResult<string?>(error);
+        return ProbeUri(uri!);
+    }
+
+    internal static Func<CancellationToken, Task<string?>> ProbeUri(Uri uri) => async ct =>
+    {
+        try
+        {
+            using var req = new HttpRequestMessage(HttpMethod.Get, uri);
+            using var res = await ProbeClient.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct);
+            return res.StatusCode == System.Net.HttpStatusCode.NoContent ? null : $"{(int)res.StatusCode} from {uri.Host}";
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+        catch (Exception ex) { return ex.InnerException?.Message ?? ex.Message; }
+    };
 
     /// <summary>The real child: Windows' bundled ssh, stderr kept (last lines) for the reason when it exits, in a kill-on-close job.</summary>
     public static IRelayChild StartSsh(IReadOnlyList<string> args) => new SshChild(args);

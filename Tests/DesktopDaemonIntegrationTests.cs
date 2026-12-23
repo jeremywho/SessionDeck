@@ -1002,12 +1002,15 @@ public class DesktopDaemonIntegrationTests : IAsyncDisposable
         on.Gateway.Enabled = true;
         on.Gateway.Port = FreePort();
         await side.ApplyAsync(on);
+        Assert.True(rig.Server.RelayPort > 0);
+        Assert.NotEqual(on.Gateway.Port, rig.Server.RelayPort);
         Assert.Equal((on.Gateway.Port, rig.Server.DesktopPort), records.Last());
-        Assert.Equal(new[] { on.Gateway.Port }, relayAsked);
+        Assert.Equal(new[] { rig.Server.RelayPort }, relayAsked);
 
         var off = new Settings();
         off.Gateway.Enabled = false;
         await side.ApplyAsync(off);
+        Assert.Equal(0, rig.Server.RelayPort);
         Assert.Equal((0, rig.Server.DesktopPort), records.Last());
         Assert.Single(relayAsked);
         Assert.Null(side.RelayStatus);

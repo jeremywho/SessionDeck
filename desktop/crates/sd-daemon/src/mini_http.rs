@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
+use std::time::Duration;
 
 use chrono::{DateTime, Timelike, Utc};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -13,6 +14,11 @@ use tokio::sync::Notify;
 use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
 
 const MAX_HEAD: usize = 65536;
+const HEAD_CHUNK: usize = 4096;
+const BODY_CHUNK: usize = 16 * 1024;
+pub const HEAD_TIMEOUT: Duration = Duration::from_secs(10);
+pub const BODY_TIMEOUT: Duration = Duration::from_secs(15);
+pub const WRITE_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Request {
@@ -54,24 +60,43 @@ impl Request {
 
 /// The request head (up to the blank line) and whatever was read past it.
 pub async fn read_head<S: AsyncRead + Unpin>(s: &mut S) -> Option<(String, Vec<u8>)> {
-    let mut buf = vec![0u8; MAX_HEAD];
-    let mut len = 0;
-    while len < buf.len() {
-        let n = s.read(&mut buf[len..]).await.ok()?;
+    read_head_timeout(s, HEAD_TIMEOUT, &Cancel::new()).await
+}
+
+pub async fn read_head_timeout<S: AsyncRead + Unpin>(s: &mut S, timeout: Duration, cancel: &Cancel) -> Option<(String, Vec<u8>)> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut buf = Vec::with_capacity(HEAD_CHUNK);
+    let mut chunk = [0u8; HEAD_CHUNK];
+    while buf.len() < MAX_HEAD {
+        let want = (MAX_HEAD - buf.len()).min(chunk.len());
+        let n = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return None,
+            res = tokio::time::timeout_at(deadline, s.read(&mut chunk[..want])) => match res {
+                Ok(Ok(n)) => n,
+                _ => return None,
+            },
+        };
         if n == 0 {
             return None;
         }
-        len += n;
-        if let Some(at) = find(&buf[..len], b"\r\n\r\n") {
+        let scan_from = buf.len().saturating_sub(3);
+        buf.extend_from_slice(&chunk[..n]);
+        if let Some(rel) = find(&buf[scan_from..], b"\r\n\r\n") {
+            let at = scan_from + rel;
             let head = buf[..at].iter().map(|&b| if b.is_ascii() { b as char } else { '?' }).collect();
-            return Some((head, buf[at + 4..len].to_vec()));
+            return Some((head, buf[at + 4..].to_vec()));
         }
     }
     None
 }
 
 pub async fn read_request<S: AsyncRead + Unpin>(s: &mut S) -> Option<Request> {
-    let (head, leftover) = read_head(s).await?;
+    read_request_timeout(s, HEAD_TIMEOUT, &Cancel::new()).await
+}
+
+pub async fn read_request_timeout<S: AsyncRead + Unpin>(s: &mut S, timeout: Duration, cancel: &Cancel) -> Option<Request> {
+    let (head, leftover) = read_head_timeout(s, timeout, cancel).await?;
     parse(&head, leftover)
 }
 
@@ -162,18 +187,43 @@ fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
 
 /// The body of a request whose head has been read: what came with the head plus the rest of `Content-Length`, capped.
 pub async fn read_body<S: AsyncRead + Unpin>(s: &mut S, r: &Request, max_bytes: usize) -> Vec<u8> {
+    read_body_timeout(s, r, max_bytes, BODY_TIMEOUT, &Cancel::new()).await.unwrap_or_default()
+}
+
+/// Incremental body read bounded by `max_bytes`, total wall-clock `timeout`, and `cancel`. Returns `None` on timeout,
+/// cancellation, transport read error, or premature EOF so callers drop truncated requests instead of acting on partial payloads.
+pub async fn read_body_timeout<S: AsyncRead + Unpin>(
+    s: &mut S,
+    r: &Request,
+    max_bytes: usize,
+    timeout: Duration,
+    cancel: &Cancel,
+) -> Option<Vec<u8>> {
     let length = r.header("Content-Length").trim().parse::<i64>().map(|l| l.clamp(0, max_bytes as i64) as usize).unwrap_or(0);
-    let mut body = vec![0u8; length];
-    let mut have = r.leftover.len().min(length);
-    body[..have].copy_from_slice(&r.leftover[..have]);
-    while have < length {
-        match s.read(&mut body[have..]).await {
-            Ok(0) | Err(_) => break,
-            Ok(n) => have += n,
-        }
+    let have = r.leftover.len().min(length);
+    let mut body = Vec::with_capacity(have);
+    body.extend_from_slice(&r.leftover[..have]);
+    if body.len() >= length {
+        return Some(body);
     }
-    body.truncate(have);
-    body
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut chunk = [0u8; BODY_CHUNK];
+    while body.len() < length {
+        let want = (length - body.len()).min(chunk.len());
+        let n = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return None,
+            res = tokio::time::timeout_at(deadline, s.read(&mut chunk[..want])) => match res {
+                Ok(Ok(n)) => n,
+                _ => return None,
+            },
+        };
+        if n == 0 {
+            return None;
+        }
+        body.extend_from_slice(&chunk[..n]);
+    }
+    Some(body)
 }
 
 pub fn accept_key(key: &str) -> String {
@@ -181,17 +231,31 @@ pub fn accept_key(key: &str) -> String {
 }
 
 pub async fn write_ascii<S: AsyncWrite + Unpin>(s: &mut S, text: &str) -> std::io::Result<()> {
-    s.write_all(text.as_bytes()).await?;
-    s.flush().await
+    write_ascii_cancel(s, text, &Cancel::new()).await
+}
+
+pub async fn write_ascii_cancel<S: AsyncWrite + Unpin>(s: &mut S, text: &str, cancel: &Cancel) -> std::io::Result<()> {
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "write cancelled")),
+        res = tokio::time::timeout(WRITE_TIMEOUT, async {
+            s.write_all(text.as_bytes()).await?;
+            s.flush().await
+        }) => res.map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "write timed out"))?,
+    }
 }
 
 pub async fn write_status<S: AsyncWrite + Unpin>(s: &mut S, status: u16, reason: &str, extra_headers: &str) -> std::io::Result<()> {
+    write_status_cancel(s, status, reason, extra_headers, &Cancel::new()).await
+}
+
+pub async fn write_status_cancel<S: AsyncWrite + Unpin>(s: &mut S, status: u16, reason: &str, extra_headers: &str, cancel: &Cancel) -> std::io::Result<()> {
     let text = if status == 304 {
         format!("HTTP/1.1 {status} {reason}\r\n{extra_headers}Connection: close\r\n\r\n")
     } else {
         format!("HTTP/1.1 {status} {reason}\r\n{extra_headers}Content-Length: 0\r\nConnection: close\r\n\r\n")
     };
-    write_ascii(s, &text).await
+    write_ascii_cancel(s, &text, cancel).await
 }
 
 pub async fn write_body<S: AsyncWrite + Unpin>(
@@ -202,26 +266,53 @@ pub async fn write_body<S: AsyncWrite + Unpin>(
     body: &[u8],
     extra_headers: &str,
 ) -> std::io::Result<()> {
+    write_body_cancel(s, status, reason, content_type, body, extra_headers, &Cancel::new()).await
+}
+
+pub async fn write_body_cancel<S: AsyncWrite + Unpin>(
+    s: &mut S,
+    status: u16,
+    reason: &str,
+    content_type: &str,
+    body: &[u8],
+    extra_headers: &str,
+    cancel: &Cancel,
+) -> std::io::Result<()> {
     let head = format!(
         "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\n{extra_headers}Content-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
     );
-    s.write_all(head.as_bytes()).await?;
-    s.write_all(body).await?;
-    s.flush().await
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "write cancelled")),
+        res = tokio::time::timeout(WRITE_TIMEOUT, async {
+            s.write_all(head.as_bytes()).await?;
+            s.write_all(body).await?;
+            s.flush().await
+        }) => res.map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "write timed out"))?,
+    }
 }
 
 pub async fn write_json<S: AsyncWrite + Unpin>(s: &mut S, status: u16, reason: &str, json: &str) -> std::io::Result<()> {
-    write_body(s, status, reason, "application/json", json.as_bytes(), "").await
+    write_json_cancel(s, status, reason, json, &Cancel::new()).await
+}
+
+pub async fn write_json_cancel<S: AsyncWrite + Unpin>(s: &mut S, status: u16, reason: &str, json: &str, cancel: &Cancel) -> std::io::Result<()> {
+    write_body_cancel(s, status, reason, "application/json", json.as_bytes(), "", cancel).await
 }
 
 pub async fn write_upgrade<S: AsyncWrite + Unpin>(s: &mut S, key: &str) -> std::io::Result<()> {
-    write_ascii(
+    write_upgrade_cancel(s, key, &Cancel::new()).await
+}
+
+pub async fn write_upgrade_cancel<S: AsyncWrite + Unpin>(s: &mut S, key: &str, cancel: &Cancel) -> std::io::Result<()> {
+    write_ascii_cancel(
         s,
         &format!(
             "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {}\r\n\r\n",
             accept_key(key)
         ),
+        cancel,
     )
     .await
 }
@@ -278,7 +369,8 @@ impl Cancel {
         children.push(Arc::downgrade(&child.inner));
         drop(children);
         if self.is_cancelled() {
-            child.cancel();
+            let frame = self.close_frame();
+            cancel_inner(&child.inner, frame.as_ref());
         }
         child
     }
@@ -288,18 +380,13 @@ impl Cancel {
     }
 
     pub fn cancel(&self) {
-        cancel_inner(&self.inner);
+        cancel_inner(&self.inner, None);
     }
 
     /// Cancel, asking whoever owns the socket to close it with `code` (the first close asked for wins).
     pub fn cancel_with_close(&self, code: u16, reason: &str) {
-        {
-            let mut close = self.inner.close.lock().unwrap_or_else(|e| e.into_inner());
-            if close.is_none() {
-                *close = Some((code, reason.to_string()));
-            }
-        }
-        self.cancel();
+        let frame = (code, reason.to_string());
+        cancel_inner(&self.inner, Some(&frame));
     }
 
     pub fn close_frame(&self) -> Option<(u16, String)> {
@@ -322,14 +409,20 @@ impl Cancel {
     }
 }
 
-fn cancel_inner(inner: &Arc<CancelInner>) {
+fn cancel_inner(inner: &Arc<CancelInner>, close: Option<&(u16, String)>) {
+    if let Some(frame) = close {
+        let mut slot = inner.close.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.is_none() {
+            *slot = Some(frame.clone());
+        }
+    }
     if inner.flag.swap(true, Ordering::SeqCst) {
         return;
     }
     inner.notify.notify_waiters();
     let children: Vec<_> = inner.children.lock().unwrap_or_else(|e| e.into_inner()).drain(..).collect();
     for c in children.iter().filter_map(Weak::upgrade) {
-        cancel_inner(&c);
+        cancel_inner(&c, close);
     }
 }
 
@@ -387,7 +480,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn read_body_takes_the_leftover_then_the_stream_and_caps() {
+    async fn read_body_takes_the_leftover_then_the_stream_caps_and_rejects_premature_eof() {
         let r = parse("POST / HTTP/1.1\r\nContent-Length: 10", b"abc".to_vec()).unwrap();
         let mut rest: &[u8] = b"defghijklmnop";
         assert_eq!(read_body(&mut rest, &r, 1024).await, b"abcdefghij");
@@ -395,7 +488,7 @@ mod tests {
         assert_eq!(read_body(&mut rest, &r, 5).await, b"abcde");
         let short = parse("POST / HTTP/1.1\r\nContent-Length: 10", Vec::new()).unwrap();
         let mut rest: &[u8] = b"xy";
-        assert_eq!(read_body(&mut rest, &short, 1024).await, b"xy");
+        assert!(read_body_timeout(&mut rest, &short, 1024, BODY_TIMEOUT, &Cancel::new()).await.is_none());
     }
 
     #[tokio::test]
@@ -425,5 +518,25 @@ mod tests {
         assert!(other.is_cancelled());
         assert!(parent.child().is_cancelled());
         tokio::time::timeout(std::time::Duration::from_secs(1), other.cancelled()).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn read_head_and_body_enforce_timeout_cancel_and_incremental_allocation() {
+        let (mut server, _client) = tokio::io::duplex(64);
+        assert!(read_head_timeout(&mut server, Duration::from_millis(40), &Cancel::new()).await.is_none());
+
+        let (mut server2, _client2) = tokio::io::duplex(64);
+        let cancel = Cancel::new();
+        let c = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            c.cancel();
+        });
+        assert!(read_head_timeout(&mut server2, Duration::from_secs(5), &cancel).await.is_none());
+
+        // A stalled 30 MiB Content-Length header times out without allocating 30 MiB upfront.
+        let r = parse("POST /share HTTP/1.1\r\nContent-Length: 31457280", Vec::new()).unwrap();
+        let (mut server3, _client3) = tokio::io::duplex(64);
+        assert!(read_body_timeout(&mut server3, &r, 30 * 1024 * 1024, Duration::from_millis(40), &Cancel::new()).await.is_none());
     }
 }

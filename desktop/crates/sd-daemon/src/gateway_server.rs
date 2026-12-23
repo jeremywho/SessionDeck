@@ -20,6 +20,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinHandle;
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message;
@@ -41,9 +42,18 @@ const MAX_SHARE_BODY: usize = 30 * 1024 * 1024;
 const MAX_STAGED_SHARES: usize = 8;
 const SHARE_TTL: chrono::Duration = chrono::Duration::minutes(15);
 const MAX_DESKTOP_BODY: usize = 4 * 1024 * 1024;
+const MAX_MOBILE_CONNECTIONS: usize = 64;
+const MAX_RELAY_CONNECTIONS: usize = 64;
 const REVOKED_CLOSE: u16 = 4401;
 const GOING_AWAY: u16 = 1001;
 const KEEP_ALIVE: Duration = Duration::from_secs(30);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ListenerKind {
+    Mobile,
+    Relay,
+    Desktop,
+}
 
 /// The one device that is a key in the settings rather than a row in `devices.json`: the phone build that comes in
 /// through the relay.
@@ -212,10 +222,14 @@ pub struct GatewayServer {
     mobile_switch: tokio::sync::Mutex<()>,
     shares: Mutex<Vec<StagedShare>>,
     static_cache: Mutex<HashMap<String, Arc<StaticAsset>>>,
+    mobile_slots: Arc<Semaphore>,
+    relay_slots: Arc<Semaphore>,
     stop: Cancel,
     mobile: Mutex<Option<Listening>>,
+    relay_listener: Mutex<Option<Listening>>,
     desktop_listener: Mutex<Option<Listening>>,
     port: AtomicU16,
+    relay_port: AtomicU16,
     desktop_port: AtomicU16,
 }
 
@@ -243,10 +257,14 @@ impl GatewayServer {
             mobile_switch: tokio::sync::Mutex::new(()),
             shares: Mutex::new(Vec::new()),
             static_cache: Mutex::new(HashMap::new()),
+            mobile_slots: Arc::new(Semaphore::new(MAX_MOBILE_CONNECTIONS)),
+            relay_slots: Arc::new(Semaphore::new(MAX_RELAY_CONNECTIONS)),
             stop: Cancel::new(),
             mobile: Mutex::new(None),
+            relay_listener: Mutex::new(None),
             desktop_listener: Mutex::new(None),
             port: AtomicU16::new(0),
+            relay_port: AtomicU16::new(0),
             desktop_port: AtomicU16::new(0),
         })
     }
@@ -259,7 +277,7 @@ impl GatewayServer {
             let listener = TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), self.requested_desktop_port as u16)).await?;
             self.desktop_port.store(listener.local_addr()?.port(), Ordering::SeqCst);
             let cancel = self.stop.child();
-            let task = tokio::spawn(accept_loop(self.me.clone(), listener, true, cancel.clone()));
+            let task = tokio::spawn(accept_loop(self.me.clone(), listener, ListenerKind::Desktop, cancel.clone()));
             *lock(&self.desktop_listener) = Some(Listening { cancel, task });
         }
         Ok(())
@@ -268,6 +286,11 @@ impl GatewayServer {
     /// The phone listener's port; 0 while it is off.
     pub fn port(&self) -> u16 {
         self.port.load(Ordering::SeqCst)
+    }
+
+    /// The loopback-only relay listener's port; 0 while the phone side is off.
+    pub fn relay_port(&self) -> u16 {
+        self.relay_port.load(Ordering::SeqCst)
     }
 
     /// The loopback desktop listener's port; 0 when there is none.
@@ -314,23 +337,29 @@ impl GatewayServer {
     }
 
     async fn start_mobile(&self, port: u16) -> io::Result<()> {
+        let relay = TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)).await?;
         let listener = TcpListener::bind(SocketAddr::new(self.bind, port)).await?;
         self.port.store(listener.local_addr()?.port(), Ordering::SeqCst);
+        self.relay_port.store(relay.local_addr()?.port(), Ordering::SeqCst);
         let cancel = self.stop.child();
-        let task = tokio::spawn(accept_loop(self.me.clone(), listener, false, cancel.clone()));
-        *lock(&self.mobile) = Some(Listening { cancel, task });
+        let mobile_task = tokio::spawn(accept_loop(self.me.clone(), listener, ListenerKind::Mobile, cancel.clone()));
+        let relay_task = tokio::spawn(accept_loop(self.me.clone(), relay, ListenerKind::Relay, cancel.clone()));
+        *lock(&self.mobile) = Some(Listening { cancel: cancel.clone(), task: mobile_task });
+        *lock(&self.relay_listener) = Some(Listening { cancel, task: relay_task });
         Ok(())
     }
 
     async fn stop_mobile(&self) {
         let listening = lock(&self.mobile).take();
+        let relay = lock(&self.relay_listener).take();
         self.port.store(0, Ordering::SeqCst);
-        if let Some(l) = listening {
-            l.cancel.cancel();
-            let _ = l.task.await;
-        }
+        self.relay_port.store(0, Ordering::SeqCst);
         for c in self.connections_where(|c| !c.desktop) {
             c.cancel.cancel_with_close(GOING_AWAY, "gateway moving");
+        }
+        for l in [listening, relay].into_iter().flatten() {
+            l.cancel.cancel_with_close(GOING_AWAY, "gateway moving");
+            let _ = l.task.await;
         }
     }
 
@@ -445,18 +474,20 @@ impl GatewayServer {
         removed
     }
 
-    /// Closes every socket and both listeners.
+    /// Closes every socket and all listeners.
     pub async fn shutdown(&self) {
         for c in self.connections_where(|_| true) {
             c.cancel.cancel_with_close(GOING_AWAY, "gateway stopping");
         }
         self.stop.cancel();
         let mobile = lock(&self.mobile).take();
+        let relay = lock(&self.relay_listener).take();
         let desktop = lock(&self.desktop_listener).take();
-        for l in [mobile, desktop].into_iter().flatten() {
+        for l in [mobile, relay, desktop].into_iter().flatten() {
             let _ = l.task.await;
         }
         self.port.store(0, Ordering::SeqCst);
+        self.relay_port.store(0, Ordering::SeqCst);
     }
 
     fn machine(&self) -> Option<MachineLoad> {
@@ -479,65 +510,78 @@ impl GatewayServer {
         token_matches(r.header("X-Admin-Token"), &self.admin_token)
     }
 
-    async fn serve(self: Arc<Self>, mut tcp: TcpStream, remote: Option<SocketAddr>, is_desktop: bool) {
+    async fn serve(
+        self: Arc<Self>,
+        mut tcp: TcpStream,
+        remote: Option<SocketAddr>,
+        kind: ListenerKind,
+        listener_cancel: Cancel,
+        _permit: Option<OwnedSemaphorePermit>,
+    ) {
         let _ = tcp.set_nodelay(true);
-        let Some(r) = mini_http::read_request(&mut tcp).await else { return };
-        let _ = if is_desktop { self.route_desktop(tcp, r, remote).await } else { self.route_mobile(tcp, r).await };
+        let Some(r) = mini_http::read_request_timeout(&mut tcp, mini_http::HEAD_TIMEOUT, &listener_cancel).await else { return };
+        let _ = match kind {
+            ListenerKind::Desktop => self.route_desktop(tcp, r, remote, &listener_cancel).await,
+            ListenerKind::Mobile => self.route_mobile(tcp, r, remote, false, &listener_cancel).await,
+            ListenerKind::Relay => self.route_mobile(tcp, r, remote, true, &listener_cancel).await,
+        };
     }
 
     /// The phone side never reaches a desktop route, whatever it presents.
-    async fn route_mobile(&self, mut s: TcpStream, r: Request) -> io::Result<()> {
+    async fn route_mobile(&self, mut s: TcpStream, r: Request, remote: Option<SocketAddr>, from_relay: bool, listener_cancel: &Cancel) -> io::Result<()> {
         if is_desktop_path(&r.path) {
-            return mini_http::write_status(&mut s, 404, "Not Found", "").await;
+            return mini_http::write_status_cancel(&mut s, 404, "Not Found", "", listener_cancel).await;
         }
-        self.route(s, r).await
+        self.route(s, r, remote, from_relay, listener_cancel).await
     }
 
     /// Loopback peers with the admin token only: the token in the header, or for a WebSocket upgrade in the query,
     /// since a client library may not set headers on one. A native client sends no Origin; a browser page does, and
     /// is refused.
-    async fn route_desktop(&self, mut s: TcpStream, r: Request, remote: Option<SocketAddr>) -> io::Result<()> {
-        if !remote.is_some_and(|a| a.ip().is_loopback()) || forwarded(&r) {
-            return mini_http::write_status(&mut s, 403, "Forbidden", "").await;
+    async fn route_desktop(&self, mut s: TcpStream, r: Request, remote: Option<SocketAddr>, listener_cancel: &Cancel) -> io::Result<()> {
+        if !remote_is_loopback(remote) || forwarded(&r) {
+            return mini_http::write_status_cancel(&mut s, 403, "Forbidden", "", listener_cancel).await;
         }
         if r.method == "GET" && r.path == "/health" {
-            return mini_http::write_status(&mut s, 204, "No Content", "").await;
+            return mini_http::write_status_cancel(&mut s, 204, "No Content", "", listener_cancel).await;
         }
         let admin = self.is_admin(&r) || (r.is_websocket_upgrade() && token_matches(r.query_value("adminToken").unwrap_or(""), &self.admin_token));
         if !admin {
-            return mini_http::write_status(&mut s, 401, "Unauthorized", "").await;
+            return mini_http::write_status_cancel(&mut s, 401, "Unauthorized", "", listener_cancel).await;
         }
         if r.is_websocket_upgrade() {
             if !r.header("Origin").is_empty() {
-                return mini_http::write_status(&mut s, 403, "Forbidden", "").await;
+                return mini_http::write_status_cancel(&mut s, 403, "Forbidden", "", listener_cancel).await;
             }
             if r.path == "/desktop/events"
                 && let Some(api) = self.desktop_api()
             {
-                self.desktop_events(s, r, api).await;
+                self.desktop_events(s, r, api, listener_cancel).await;
                 return Ok(());
             }
-            return mini_http::write_status(&mut s, 404, "Not Found", "").await;
+            return mini_http::write_status_cancel(&mut s, 404, "Not Found", "", listener_cancel).await;
         }
         if is_desktop_path(&r.path) {
             let Some(api) = self.desktop_api() else {
-                return mini_http::write_status(&mut s, 404, "Not Found", "").await;
+                return mini_http::write_status_cancel(&mut s, 404, "Not Found", "", listener_cancel).await;
             };
-            let body = mini_http::read_body(&mut s, &r, MAX_DESKTOP_BODY).await;
+            let Some(body) = mini_http::read_body_timeout(&mut s, &r, MAX_DESKTOP_BODY, mini_http::BODY_TIMEOUT, listener_cancel).await else {
+                return Ok(());
+            };
             let answer = api.handle_async(&r.method, &r.path, body).await;
             return match answer.json {
-                None => mini_http::write_status(&mut s, answer.status, reason(answer.status), "").await,
-                Some(json) => mini_http::write_json(&mut s, answer.status, reason(answer.status), &json).await,
+                None => mini_http::write_status_cancel(&mut s, answer.status, reason(answer.status), "", listener_cancel).await,
+                Some(json) => mini_http::write_json_cancel(&mut s, answer.status, reason(answer.status), &json, listener_cancel).await,
             };
         }
-        self.route(s, r).await
+        self.route(s, r, remote, false, listener_cancel).await
     }
 
     /// The first desktop socket claims the files and the last one to close releases them. Ownership changes raise
     /// the state service's events, which reach [`Self::broadcast_desktop`], so the claims lock is taken first and
     /// never while holding another.
-    async fn desktop_events(&self, mut s: TcpStream, r: Request, api: Arc<dyn DesktopApi>) {
-        if mini_http::write_upgrade(&mut s, r.websocket_key()).await.is_err() {
+    async fn desktop_events(&self, mut s: TcpStream, r: Request, api: Arc<dyn DesktopApi>, listener_cancel: &Cancel) {
+        if mini_http::write_upgrade_cancel(&mut s, r.websocket_key(), listener_cancel).await.is_err() {
             return;
         }
         let ws = WebSocketStream::from_partially_read(s, r.leftover, Role::Server, None).await;
@@ -562,32 +606,40 @@ impl GatewayServer {
         drop(release);
     }
 
-    async fn route(&self, mut s: TcpStream, r: Request) -> io::Result<()> {
+    async fn route(&self, mut s: TcpStream, r: Request, remote: Option<SocketAddr>, from_relay: bool, listener_cancel: &Cancel) -> io::Result<()> {
         let now = Utc::now();
+        let is_forwarded = from_relay || forwarded(&r);
+        let is_loopback = remote_is_loopback(remote);
         if r.method == "GET" && r.path == "/health" {
-            return mini_http::write_status(&mut s, 204, "No Content", "").await;
+            return mini_http::write_status_cancel(&mut s, 204, "No Content", "", listener_cancel).await;
         }
         if r.method == "GET" && r.path == "/identity" {
-            return self.identity(&mut s, &r).await;
+            return mini_http::write_status_cancel(&mut s, 404, "Not Found", "", listener_cancel).await;
         }
-        if forwarded(&r) && (r.path == "/pair" || r.path.starts_with("/admin/")) {
-            return mini_http::write_status(&mut s, 404, "Not Found", "").await;
+        if is_forwarded && (r.path == "/pair" || r.path.starts_with("/admin/")) {
+            return mini_http::write_status_cancel(&mut s, 404, "Not Found", "", listener_cancel).await;
         }
         match (r.method.as_str(), r.path.as_str()) {
-            ("POST", "/pair") => return self.pair(&mut s, &r, now).await,
+            ("POST", "/pair") => return self.pair(&mut s, &r, now, listener_cancel).await,
             ("POST", "/admin/pair-code") => {
+                if !is_loopback {
+                    return mini_http::write_status_cancel(&mut s, 403, "Forbidden", "", listener_cancel).await;
+                }
                 if !self.is_admin(&r) {
-                    return mini_http::write_status(&mut s, 401, "Unauthorized", "").await;
+                    return mini_http::write_status_cancel(&mut s, 401, "Unauthorized", "", listener_cancel).await;
                 }
                 let code = self.devices.issue_pairing_code(now);
                 let body = json!({ "code": code, "expiresAtUtc": self.devices.code_expires_utc().map(utc_text) });
-                return mini_http::write_json(&mut s, 200, "OK", &body.to_string()).await;
+                return mini_http::write_json_cancel(&mut s, 200, "OK", &body.to_string(), listener_cancel).await;
             }
             ("POST", "/admin/quit") => {
-                if !self.is_admin(&r) {
-                    return mini_http::write_status(&mut s, 401, "Unauthorized", "").await;
+                if !is_loopback {
+                    return mini_http::write_status_cancel(&mut s, 403, "Forbidden", "", listener_cancel).await;
                 }
-                mini_http::write_status(&mut s, 204, "No Content", "").await?;
+                if !self.is_admin(&r) {
+                    return mini_http::write_status_cancel(&mut s, 401, "Unauthorized", "", listener_cancel).await;
+                }
+                mini_http::write_status_cancel(&mut s, 204, "No Content", "", listener_cancel).await?;
                 if let Some(quit) = self.hook().quit_requested {
                     quit();
                 }
@@ -599,111 +651,114 @@ impl GatewayServer {
         if r.method == "GET"
             && let Some(file) = r.path.strip_prefix("/mobile/")
         {
-            return self.serve_static(&mut s, &r, file).await;
+            return self.serve_static(&mut s, &r, file, listener_cancel).await;
         }
 
         let presented = bearer_token(&r);
-        let device = if key_matches(presented.as_deref().unwrap_or(""), &self.relay_key()) {
-            Some(relay_device())
+        let (device, presented_relay_key) = if from_relay && key_matches(presented.as_deref().unwrap_or(""), &self.relay_key()) {
+            (Some(relay_device()), presented.as_deref().map(|k| k.trim().to_string()))
         } else {
-            self.devices.authenticate(presented.as_deref(), now)
+            (self.devices.authenticate(presented.as_deref(), now), None)
         };
-        let admin = self.is_admin(&r);
+        let admin = !is_forwarded && is_loopback && self.is_admin(&r);
         if r.is_websocket_upgrade() {
             let Some(device) = device else {
-                return mini_http::write_status(&mut s, 401, "Unauthorized", "").await;
+                return mini_http::write_status_cancel(&mut s, 401, "Unauthorized", "", listener_cancel).await;
             };
-            if !origin_allowed(&r) {
-                return mini_http::write_status(&mut s, 403, "Forbidden", "").await;
+            if !origin_allowed_for(&r, from_relay) {
+                return mini_http::write_status_cancel(&mut s, 403, "Forbidden", "", listener_cancel).await;
             }
             if r.path == "/events" {
-                self.events(s, r, device).await;
+                self.events(s, r, device, presented_relay_key, listener_cancel).await;
                 return Ok(());
             }
             if let Some(c) = re(&ATTACH, r"^/sessions/([A-Za-z0-9]+)/attach$").captures(&r.path) {
                 let host_id = c[1].to_string();
-                return self.attach(s, r, device, &host_id).await;
+                return self.attach(s, r, device, presented_relay_key, &host_id, listener_cancel).await;
             }
-            return mini_http::write_status(&mut s, 404, "Not Found", "").await;
+            return mini_http::write_status_cancel(&mut s, 404, "Not Found", "", listener_cancel).await;
         }
 
         if device.is_none() && !admin {
-            return mini_http::write_status(&mut s, 401, "Unauthorized", "").await;
+            return mini_http::write_status_cancel(&mut s, 401, "Unauthorized", "", listener_cancel).await;
         }
         match (r.method.as_str(), r.path.as_str()) {
             ("GET", "/sessions") => {
                 let list = serde_json::to_string(&(self.catalog)()).unwrap_or_else(|_| "[]".into());
-                return mini_http::write_json(&mut s, 200, "OK", &list).await;
+                return mini_http::write_json_cancel(&mut s, 200, "OK", &list, listener_cancel).await;
             }
-            ("GET", "/meta") => return mini_http::write_json(&mut s, 200, "OK", &self.meta_json()).await,
-            ("POST", "/sessions") => return self.start_session(&mut s, &r).await,
-            ("POST", "/read") => return self.read(&mut s, &r).await,
-            ("POST", "/share") => return self.stage_share(&mut s, &r).await,
-            ("GET", "/share/latest") => return self.take_share(&mut s, None).await,
+            ("GET", "/meta") => {
+                let include_direct = from_relay || (is_loopback && !is_forwarded);
+                return mini_http::write_json_cancel(&mut s, 200, "OK", &self.meta_json(is_forwarded, include_direct), listener_cancel).await;
+            }
+            ("POST", "/sessions") => return self.start_session(&mut s, &r, listener_cancel).await,
+            ("POST", "/read") => return self.read(&mut s, &r, listener_cancel).await,
+            ("POST", "/share") => return self.stage_share(&mut s, &r, listener_cancel).await,
+            ("GET", "/share/latest") => return self.take_share(&mut s, None, listener_cancel).await,
             ("GET", "/devices") => {
                 let list: Vec<DeviceInfo> = DesktopFrames::device_list(&self.devices.devices());
-                return mini_http::write_json(&mut s, 200, "OK", &serde_json::to_string(&list).unwrap_or_else(|_| "[]".into())).await;
+                return mini_http::write_json_cancel(&mut s, 200, "OK", &serde_json::to_string(&list).unwrap_or_else(|_| "[]".into()), listener_cancel).await;
             }
             _ => {}
         }
         if r.path == "/page" || r.path.starts_with("/page/") {
             let Some(page) = self.configured_pages().into_iter().find(|p| !p.is_direct()) else {
                 if r.method != "GET" && r.method != "POST" {
-                    return mini_http::write_status(&mut s, 405, "Method Not Allowed", "").await;
+                    return mini_http::write_status_cancel(&mut s, 405, "Method Not Allowed", "", listener_cancel).await;
                 }
-                return mini_http::write_status(&mut s, 404, "Not Found", "").await;
+                return mini_http::write_status_cancel(&mut s, 404, "Not Found", "", listener_cancel).await;
             };
-            return serve_page(&mut s, &r, &*page).await;
+            return serve_page(&mut s, &r, &*page, listener_cancel).await;
         }
         if let Some(c) = re(&PAGES, r"^/pages/([a-z0-9-]+)(?:/.*)?$").captures(&r.path) {
             let page_id = &c[1];
             let Some(page) = self.configured_pages().into_iter().find(|p| !p.is_direct() && p.id() == page_id) else {
                 if r.method != "GET" && r.method != "POST" {
-                    return mini_http::write_status(&mut s, 405, "Method Not Allowed", "").await;
+                    return mini_http::write_status_cancel(&mut s, 405, "Method Not Allowed", "", listener_cancel).await;
                 }
-                return mini_http::write_status(&mut s, 404, "Not Found", "").await;
+                return mini_http::write_status_cancel(&mut s, 404, "Not Found", "", listener_cancel).await;
             };
-            return serve_page(&mut s, &r, &*page).await;
+            return serve_page(&mut s, &r, &*page, listener_cancel).await;
         }
         if let Some(c) = re(&SWARM, r"^/sessions/([A-Za-z0-9]+)/swarm(?:/(member))?$").captures(&r.path) {
             let member = c.get(2).is_some();
             let host_id = c[1].to_string();
-            return self.swarm(&mut s, &r, &host_id, member).await;
+            return self.swarm(&mut s, &r, &host_id, member, listener_cancel).await;
         }
         if let Some(c) = re(&MCP, r"^/sessions/([A-Za-z0-9]+)/mcp$").captures(&r.path) {
             let host_id = c[1].to_string();
-            return self.mcp(&mut s, &r, &host_id).await;
+            return self.mcp(&mut s, &r, &host_id, listener_cancel).await;
         }
         if r.method == "POST"
             && let Some(c) = re(&END, r"^/sessions/([A-Za-z0-9]+)/end$").captures(&r.path)
         {
             let Some(end) = self.hook().end_session else {
-                return mini_http::write_status(&mut s, 501, "Not Implemented", "").await;
+                return mini_http::write_status_cancel(&mut s, 501, "Not Implemented", "", listener_cancel).await;
             };
             return if end(&c[1]) {
-                mini_http::write_status(&mut s, 204, "No Content", "").await
+                mini_http::write_status_cancel(&mut s, 204, "No Content", "", listener_cancel).await
             } else {
-                mini_http::write_status(&mut s, 404, "Not Found", "").await
+                mini_http::write_status_cancel(&mut s, 404, "Not Found", "", listener_cancel).await
             };
         }
         if r.method == "GET"
             && let Some(c) = re(&SHARE, r"^/share/([A-Za-z0-9-]+)$").captures(&r.path)
         {
-            return self.take_share(&mut s, Some(&c[1])).await;
+            return self.take_share(&mut s, Some(&c[1]), listener_cancel).await;
         }
         if r.method == "DELETE"
             && let Some(c) = re(&DEVICE, r"^/devices/([A-Za-z0-9]+)$").captures(&r.path)
         {
             return if self.revoke(&c[1]) {
-                mini_http::write_status(&mut s, 204, "No Content", "").await
+                mini_http::write_status_cancel(&mut s, 204, "No Content", "", listener_cancel).await
             } else {
-                mini_http::write_status(&mut s, 404, "Not Found", "").await
+                mini_http::write_status_cancel(&mut s, 404, "Not Found", "", listener_cancel).await
             };
         }
-        mini_http::write_status(&mut s, 404, "Not Found", "").await
+        mini_http::write_status_cancel(&mut s, 404, "Not Found", "", listener_cancel).await
     }
 
-    fn meta_json(&self) -> String {
+    fn meta_json(&self, is_forwarded: bool, include_direct_tokens: bool) -> String {
         let hooks = self.hook();
         let pages = self.configured_pages();
         let legacy = pages.iter().find(|p| !p.is_direct());
@@ -716,8 +771,8 @@ impl GatewayServer {
                         "name": p.name(),
                         "icon": p.icon(),
                         "url": p.is_direct().then(|| p.url()),
-                        "authPath": p.auth_path(),
-                        "token": p.auth_token(),
+                        "authPath": include_direct_tokens.then(|| p.auth_path()).flatten(),
+                        "token": include_direct_tokens.then(|| p.auth_token()).flatten(),
                     });
                     if p.is_interactive() {
                         obj["interactive"] = json!(true);
@@ -730,15 +785,13 @@ impl GatewayServer {
             "folders": hooks.folders.map(|f| f()).unwrap_or_default(),
             "providers": PROVIDERS,
             "machine": hooks.machine.and_then(|m| m()),
-            "lan": self.lan_base(hooks.lan_address.as_ref()),
+            "lan": if is_forwarded { None } else { self.lan_base(hooks.lan_address.as_ref()) },
             "page": legacy.map(|p| json!({ "name": p.name() })),
             "pages": listed,
         })
         .to_string()
     }
 
-    /// Where this gateway can be reached on the local network, so a phone that came in through the relay can take the
-    /// short way next time; `None` when no LAN address is known.
     fn lan_base(&self, lan_address: Option<&LanAddressFn>) -> Option<String> {
         let port = self.port();
         if port == 0 {
@@ -751,51 +804,57 @@ impl GatewayServer {
         Some(format!("http://{address}:{port}"))
     }
 
-    async fn start_session(&self, s: &mut TcpStream, r: &Request) -> io::Result<()> {
+    async fn start_session(&self, s: &mut TcpStream, r: &Request, listener_cancel: &Cancel) -> io::Result<()> {
         let Some(start) = self.hook().start_session else {
-            return mini_http::write_json(s, 501, "Not Implemented", r#"{"error":"starting sessions is off"}"#).await;
+            return mini_http::write_json_cancel(s, 501, "Not Implemented", r#"{"error":"starting sessions is off"}"#, listener_cancel).await;
         };
-        let body = mini_http::read_body(s, r, MAX_BODY).await;
+        let Some(body) = mini_http::read_body_timeout(s, r, MAX_BODY, mini_http::BODY_TIMEOUT, listener_cancel).await else {
+            return Ok(());
+        };
         let request = match serde_json::from_slice::<Value>(&body) {
             Ok(v @ Value::Object(_)) => serde_json::from_value::<StartRequest>(v).ok(),
             _ => None,
         };
         let Some(request) = request.filter(|q| !q.provider.trim().is_empty()) else {
-            return mini_http::write_json(s, 400, "Bad Request", r#"{"error":"provider and cwd are required"}"#).await;
+            return mini_http::write_json_cancel(s, 400, "Bad Request", r#"{"error":"provider and cwd are required"}"#, listener_cancel).await;
         };
         match start(request) {
-            None => mini_http::write_json(s, 400, "Bad Request", r#"{"error":"unknown provider or folder"}"#).await,
-            Some(host_id) => mini_http::write_json(s, 201, "Created", &json!({ "hostId": host_id }).to_string()).await,
+            None => mini_http::write_json_cancel(s, 400, "Bad Request", r#"{"error":"unknown provider or folder"}"#, listener_cancel).await,
+            Some(host_id) => mini_http::write_json_cancel(s, 201, "Created", &json!({ "hostId": host_id }).to_string(), listener_cancel).await,
         }
     }
 
     /// `POST /read {"sessionId": "..."}`: the phone opened that session, so it is read on every screen.
-    async fn read(&self, s: &mut TcpStream, r: &Request) -> io::Result<()> {
+    async fn read(&self, s: &mut TcpStream, r: &Request, listener_cancel: &Cancel) -> io::Result<()> {
         let Some(mark) = self.hook().mark_read else {
-            return mini_http::write_status(s, 501, "Not Implemented", "").await;
+            return mini_http::write_status_cancel(s, 501, "Not Implemented", "", listener_cancel).await;
         };
-        let body = mini_http::read_body(s, r, MAX_BODY).await;
+        let Some(body) = mini_http::read_body_timeout(s, r, MAX_BODY, mini_http::BODY_TIMEOUT, listener_cancel).await else {
+            return Ok(());
+        };
         let session_id = match serde_json::from_slice::<Value>(&body) {
             Ok(Value::Object(o)) => o.get("sessionId").and_then(Value::as_str).unwrap_or("").to_string(),
             _ => String::new(),
         };
         if session_id.is_empty() || session_id.chars().count() > 128 {
-            return mini_http::write_status(s, 400, "Bad Request", "").await;
+            return mini_http::write_status_cancel(s, 400, "Bad Request", "", listener_cancel).await;
         }
         mark(&session_id);
-        mini_http::write_status(s, 204, "No Content", "").await
+        mini_http::write_status_cancel(s, 204, "No Content", "", listener_cancel).await
     }
 
     /// `POST /share`: stages shared files and text from the iOS share extension so the app can attach them to the
     /// most recent chat.
-    async fn stage_share(&self, s: &mut TcpStream, r: &Request) -> io::Result<()> {
+    async fn stage_share(&self, s: &mut TcpStream, r: &Request, listener_cancel: &Cancel) -> io::Result<()> {
         if r.header("Content-Length").trim().parse::<u64>().is_ok_and(|l| l > MAX_SHARE_BODY as u64) {
-            return mini_http::write_json(s, 413, "Payload Too Large", r#"{"error":"share payload too large"}"#).await;
+            return mini_http::write_json_cancel(s, 413, "Payload Too Large", r#"{"error":"share payload too large"}"#, listener_cancel).await;
         }
-        let body = mini_http::read_body(s, r, MAX_SHARE_BODY).await;
+        let Some(body) = mini_http::read_body_timeout(s, r, MAX_SHARE_BODY, mini_http::BODY_TIMEOUT, listener_cancel).await else {
+            return Ok(());
+        };
         let root = match serde_json::from_slice::<Value>(&body) {
             Ok(Value::Object(o)) => o,
-            _ => return mini_http::write_status(s, 400, "Bad Request", "").await,
+            _ => return mini_http::write_status_cancel(s, 400, "Bad Request", "", listener_cancel).await,
         };
         let text = root.get("text").and_then(Value::as_str).unwrap_or("").trim().to_string();
         let mut files = Vec::new();
@@ -810,7 +869,7 @@ impl GatewayServer {
             }
         }
         if text.is_empty() && files.is_empty() {
-            return mini_http::write_json(s, 400, "Bad Request", r#"{"error":"nothing to share"}"#).await;
+            return mini_http::write_json_cancel(s, 400, "Bad Request", r#"{"error":"nothing to share"}"#, listener_cancel).await;
         }
         let id = uuid::Uuid::new_v4().simple().to_string();
         let now = Utc::now();
@@ -822,10 +881,10 @@ impl GatewayServer {
             }
             shares.push(StagedShare { id: id.clone(), created: now, text, files });
         }
-        mini_http::write_json(s, 201, "Created", &json!({ "id": id }).to_string()).await
+        mini_http::write_json_cancel(s, 201, "Created", &json!({ "id": id }).to_string(), listener_cancel).await
     }
 
-    async fn take_share(&self, s: &mut TcpStream, id: Option<&str>) -> io::Result<()> {
+    async fn take_share(&self, s: &mut TcpStream, id: Option<&str>, listener_cancel: &Cancel) -> io::Result<()> {
         let now = Utc::now();
         let found = {
             let mut shares = lock(&self.shares);
@@ -838,43 +897,45 @@ impl GatewayServer {
         };
         let Some(found) = found else {
             return if id.is_none() {
-                mini_http::write_status(s, 204, "No Content", "").await
+                mini_http::write_status_cancel(s, 204, "No Content", "", listener_cancel).await
             } else {
-                mini_http::write_status(s, 404, "Not Found", "").await
+                mini_http::write_status_cancel(s, 404, "Not Found", "", listener_cancel).await
             };
         };
         let files: Vec<Value> = found.files.iter().map(|(n, m, d)| json!({ "name": n, "mediaType": m, "data": d })).collect();
-        mini_http::write_json(s, 200, "OK", &json!({ "id": found.id, "text": found.text, "files": files }).to_string()).await
+        mini_http::write_json_cancel(s, 200, "OK", &json!({ "id": found.id, "text": found.text, "files": files }).to_string(), listener_cancel).await
     }
 
-    async fn pair(&self, s: &mut TcpStream, r: &Request, now: DateTime<Utc>) -> io::Result<()> {
-        let body = mini_http::read_body(s, r, MAX_BODY).await;
+    async fn pair(&self, s: &mut TcpStream, r: &Request, now: DateTime<Utc>, listener_cancel: &Cancel) -> io::Result<()> {
+        let Some(body) = mini_http::read_body_timeout(s, r, MAX_BODY, mini_http::BODY_TIMEOUT, listener_cancel).await else {
+            return Ok(());
+        };
         let (mut code, mut name) = (String::new(), String::new());
         if let Ok(Value::Object(o)) = serde_json::from_slice::<Value>(&body) {
             code = o.get("code").and_then(Value::as_str).unwrap_or("").to_string();
             name = o.get("deviceName").and_then(Value::as_str).unwrap_or("").to_string();
         }
         let Some((token, device)) = self.devices.redeem(&code, &name, now) else {
-            return mini_http::write_json(s, 403, "Forbidden", r#"{"error":"bad code"}"#).await;
+            return mini_http::write_json_cancel(s, 403, "Forbidden", r#"{"error":"bad code"}"#, listener_cancel).await;
         };
         self.devices_changed();
-        mini_http::write_json(s, 200, "OK", &json!({ "token": token, "deviceId": device.id }).to_string()).await
+        mini_http::write_json_cancel(s, 200, "OK", &json!({ "token": token, "deviceId": device.id }).to_string(), listener_cancel).await
     }
 
-    async fn serve_static(&self, s: &mut TcpStream, r: &Request, file: &str) -> io::Result<()> {
+    async fn serve_static(&self, s: &mut TcpStream, r: &Request, file: &str, listener_cancel: &Cancel) -> io::Result<()> {
         if !re(&SAFE_FILE, r"^[A-Za-z0-9._-]+$").is_match(file) {
-            return mini_http::write_status(s, 404, "Not Found", "").await;
+            return mini_http::write_status_cancel(s, 404, "Not Found", "", listener_cancel).await;
         }
         let Some(asset) = self.static_asset(file) else {
-            return mini_http::write_status(s, 404, "Not Found", "").await;
+            return mini_http::write_status_cancel(s, 404, "Not Found", "", listener_cancel).await;
         };
         let common = format!("ETag: {}\r\nCache-Control: no-cache\r\nVary: Accept-Encoding\r\n", asset.etag);
         if etag_matches(r.header("If-None-Match"), &asset.etag) {
-            return mini_http::write_status(s, 304, "Not Modified", &common).await;
+            return mini_http::write_status_cancel(s, 304, "Not Modified", &common, listener_cancel).await;
         }
         let gzip = accepts_gzip(r.header("Accept-Encoding")) && asset.gzip.len() < asset.raw.len();
         let (payload, extra) = if gzip { (&asset.gzip, format!("{common}Content-Encoding: gzip\r\n")) } else { (&asset.raw, common) };
-        mini_http::write_body(s, 200, "OK", asset.content_type, payload, &extra).await
+        mini_http::write_body_cancel(s, 200, "OK", asset.content_type, payload, &extra, listener_cancel).await
     }
 
     fn static_asset(&self, file: &str) -> Option<Arc<StaticAsset>> {
@@ -901,12 +962,12 @@ impl GatewayServer {
         Some(lock(&self.static_cache).entry(file.to_string()).or_insert(built).clone())
     }
 
-    async fn swarm(&self, s: &mut TcpStream, r: &Request, host_id: &str, member: bool) -> io::Result<()> {
+    async fn swarm(&self, s: &mut TcpStream, r: &Request, host_id: &str, member: bool, listener_cancel: &Cancel) -> io::Result<()> {
         if r.method != "GET" {
-            return mini_http::write_status(s, 405, "Method Not Allowed", "").await;
+            return mini_http::write_status_cancel(s, 405, "Method Not Allowed", "", listener_cancel).await;
         }
         let Some(host) = (self.host_by_id)(host_id).filter(|h| h.provider.eq_ignore_ascii_case("Agy")) else {
-            return mini_http::write_status(s, 404, "Not Found", "").await;
+            return mini_http::write_status_cancel(s, 404, "Not Found", "", listener_cancel).await;
         };
         let etag = r.query_value("etag").map(str::to_string);
         let disk = self.swarm_disk.read().unwrap_or_else(|e| e.into_inner()).clone();
@@ -914,43 +975,50 @@ impl GatewayServer {
             let conversation = r.query_value("conversation").unwrap_or("").to_string();
             let read = tokio::task::spawn_blocking(move || agy_swarm_board::read_member(&disk, &host.session_id, &conversation, etag.as_deref()));
             return match read.await.ok().flatten() {
-                None => mini_http::write_status(s, 404, "Not Found", "").await,
-                Some(json) => mini_http::write_json(s, 200, "OK", &json).await,
+                None => mini_http::write_status_cancel(s, 404, "Not Found", "", listener_cancel).await,
+                Some(json) => mini_http::write_json_cancel(s, 200, "OK", &json, listener_cancel).await,
             };
         }
         let read = tokio::task::spawn_blocking(move || agy_swarm_board::read_board(&disk, &host.session_id, etag.as_deref()));
         let board = read.await.unwrap_or_else(|_| "{}".into());
-        mini_http::write_json(s, 200, "OK", &board).await
+        mini_http::write_json_cancel(s, 200, "OK", &board, listener_cancel).await
     }
 
-    async fn mcp(&self, s: &mut TcpStream, r: &Request, host_id: &str) -> io::Result<()> {
+    async fn mcp(&self, s: &mut TcpStream, r: &Request, host_id: &str, listener_cancel: &Cancel) -> io::Result<()> {
         if r.method != "GET" && r.method != "POST" {
-            return mini_http::write_status(s, 405, "Method Not Allowed", "").await;
+            return mini_http::write_status_cancel(s, 405, "Method Not Allowed", "", listener_cancel).await;
         }
         let Some(host) = (self.host_by_id)(host_id).filter(|h| h.provider.eq_ignore_ascii_case("Agy")) else {
-            return mini_http::write_status(s, 404, "Not Found", "").await;
+            return mini_http::write_status_cancel(s, 404, "Not Found", "", listener_cancel).await;
         };
         let do_probe = r.query_value("probe") != Some("0");
         let paths = self.mcp_paths.read().unwrap_or_else(|e| e.into_inner()).clone();
         if r.method == "POST" {
-            let body = String::from_utf8_lossy(&mini_http::read_body(s, r, MAX_BODY).await).into_owned();
+            let Some(raw) = mini_http::read_body_timeout(s, r, MAX_BODY, mini_http::BODY_TIMEOUT, listener_cancel).await else {
+                return Ok(());
+            };
+            let body = String::from_utf8_lossy(&raw).into_owned();
             let (p, cwd) = (paths.clone(), host.cwd.clone());
             let (ok, error, _) = tokio::task::spawn_blocking(move || agy_mcp::mutate(&p, &cwd, &body))
                 .await
                 .unwrap_or_else(|e| (false, e.to_string(), String::new()));
             if !ok {
-                return mini_http::write_json(s, 400, "Bad Request", &json!({ "error": error }).to_string()).await;
+                return mini_http::write_json_cancel(s, 400, "Bad Request", &json!({ "error": error }).to_string(), listener_cancel).await;
             }
         }
         let hooks = self.hook();
         let probe = hooks.mcp_probe.as_deref().map(|p| p as &(dyn Fn(String) -> ProbeFuture + Send + Sync));
         let exists = hooks.mcp_command_exists.as_deref().map(|c| c as &(dyn Fn(&str, &str) -> bool + Send + Sync));
-        let snapshot = agy_mcp::read_snapshot_async(&paths, &host.cwd, do_probe, probe, exists).await;
-        mini_http::write_json(s, 200, "OK", &snapshot).await
+        let snapshot = tokio::select! {
+            biased;
+            _ = listener_cancel.cancelled() => return Ok(()),
+            snap = agy_mcp::read_snapshot_async(&paths, &host.cwd, do_probe, probe, exists) => snap,
+        };
+        mini_http::write_json_cancel(s, 200, "OK", &snapshot, listener_cancel).await
     }
 
-    async fn events(&self, mut s: TcpStream, r: Request, device: PairedDevice) {
-        if mini_http::write_upgrade(&mut s, r.websocket_key()).await.is_err() {
+    async fn events(&self, mut s: TcpStream, r: Request, device: PairedDevice, presented_relay_key: Option<String>, listener_cancel: &Cancel) {
+        if listener_cancel.is_cancelled() || mini_http::write_upgrade_cancel(&mut s, r.websocket_key(), listener_cancel).await.is_err() {
             return;
         }
         let mut ws = WebSocketStream::from_partially_read(s, r.leftover, Role::Server, None).await;
@@ -958,8 +1026,8 @@ impl GatewayServer {
         if let Some(before) = self.hook().before_register_for_tests {
             before().await;
         }
-        let (id, conn) = self.register(Connection { device_id: device.id, desktop: false, events: Some(tx.clone()), cancel: self.stop.child() });
-        if self.still_paired(&conn, &mut ws).await {
+        let (id, conn) = self.register(Connection { device_id: device.id, desktop: false, events: Some(tx.clone()), cancel: listener_cancel.child() });
+        if self.still_paired(&conn, presented_relay_key.as_deref(), &mut ws).await {
             let _ = tx.send(self.events_frame());
             drop(tx);
             if let Some(connected) = self.hook().subscriber_connected {
@@ -970,50 +1038,57 @@ impl GatewayServer {
         self.unregister(id);
     }
 
-    async fn attach(&self, mut s: TcpStream, r: Request, device: PairedDevice, host_id: &str) -> io::Result<()> {
+    async fn attach(
+        &self,
+        mut s: TcpStream,
+        r: Request,
+        device: PairedDevice,
+        presented_relay_key: Option<String>,
+        host_id: &str,
+        listener_cancel: &Cancel,
+    ) -> io::Result<()> {
         let host = match (self.host_by_id)(host_id) {
             Some(h) if !h.has_exited() => h,
-            _ => return mini_http::write_status(&mut s, 404, "Not Found", "").await,
+            _ => return mini_http::write_status_cancel(&mut s, 404, "Not Found", "", listener_cancel).await,
         };
         if host.protocol < 4 {
-            return mini_http::write_json(&mut s, 409, "Conflict", r#"{"error":"restart from the desktop to open here"}"#).await;
+            return mini_http::write_json_cancel(&mut s, 409, "Conflict", r#"{"error":"restart from the desktop to open here"}"#, listener_cancel).await;
+        }
+        if listener_cancel.is_cancelled() {
+            return Ok(());
         }
         let after = r.query_value("after").and_then(|a| a.parse::<i64>().ok()).unwrap_or(0);
-        mini_http::write_upgrade(&mut s, r.websocket_key()).await?;
+        mini_http::write_upgrade_cancel(&mut s, r.websocket_key(), listener_cancel).await?;
         let mut ws = WebSocketStream::from_partially_read(s, r.leftover, Role::Server, None).await;
         if let Some(before) = self.hook().before_register_for_tests {
             before().await;
         }
-        let (id, conn) = self.register(Connection { device_id: device.id, desktop: false, events: None, cancel: self.stop.child() });
-        if self.still_paired(&conn, &mut ws).await {
+        let (id, conn) = self.register(Connection { device_id: device.id, desktop: false, events: None, cancel: listener_cancel.child() });
+        if self.still_paired(&conn, presented_relay_key.as_deref(), &mut ws).await {
             let _ = attach_relay::run(ws, &host, after, &conn.cancel).await;
         }
         self.unregister(id);
         Ok(())
     }
 
-    /// A revoke between authentication and registration would miss this socket; checked again once it is registered.
-    async fn still_paired(&self, conn: &Connection, ws: &mut WebSocketStream<TcpStream>) -> bool {
-        let paired = conn.device_id == RELAY_DEVICE_ID || self.devices.devices().iter().any(|d| d.id == conn.device_id);
-        if paired && !conn.cancel.is_cancelled() {
-            return true;
-        }
-        let (code, reason) = conn.cancel.close_frame().unwrap_or((REVOKED_CLOSE, "revoked".into()));
-        attach_relay::close_socket(ws, code, &reason).await;
-        false
-    }
-
-    /// Proves this gateway holds the relay key without being shown it: the phone sends a fresh nonce and checks the
-    /// HMAC itself, so on a strange network it never hands the key to whoever answers at the address it remembers.
-    async fn identity(&self, s: &mut TcpStream, r: &Request) -> io::Result<()> {
-        let key = self.relay_key();
-        if key.is_empty() || forwarded(r) {
-            return mini_http::write_status(s, 404, "Not Found", "").await;
-        }
-        let Some(nonce) = r.query_value("nonce").filter(|n| re(&NONCE, r"^[0-9a-fA-F]{16,64}$").is_match(n)) else {
-            return mini_http::write_status(s, 400, "Bad Request", "").await;
+    /// A revoke, relay-key rotation, or mobile-listener stop between authentication and registration would miss this
+    /// socket; checked again once it is registered.
+    async fn still_paired(&self, conn: &Connection, presented_relay_key: Option<&str>, ws: &mut WebSocketStream<TcpStream>) -> bool {
+        let paired = if conn.device_id == RELAY_DEVICE_ID {
+            presented_relay_key.is_some_and(|k| key_matches(k, &self.relay_key()))
+        } else {
+            self.devices.devices().iter().any(|d| d.id == conn.device_id)
         };
-        mini_http::write_json(s, 200, "OK", &json!({ "proof": proof(nonce, &key) }).to_string()).await
+        if !paired {
+            attach_relay::close_socket(ws, REVOKED_CLOSE, "revoked").await;
+            return false;
+        }
+        if conn.cancel.is_cancelled() {
+            let (code, reason) = conn.cancel.close_frame().unwrap_or((GOING_AWAY, "gateway moving".into()));
+            attach_relay::close_socket(ws, code, &reason).await;
+            return false;
+        }
+        true
     }
 }
 
@@ -1038,7 +1113,7 @@ impl Drop for ReleaseOnDrop<'_> {
     }
 }
 
-async fn accept_loop(server: Weak<GatewayServer>, listener: TcpListener, is_desktop: bool, cancel: Cancel) {
+async fn accept_loop(server: Weak<GatewayServer>, listener: TcpListener, kind: ListenerKind, cancel: Cancel) {
     loop {
         let accepted = tokio::select! {
             biased;
@@ -1047,7 +1122,24 @@ async fn accept_loop(server: Weak<GatewayServer>, listener: TcpListener, is_desk
         };
         let Ok((tcp, remote)) = accepted else { continue };
         let Some(server) = server.upgrade() else { break };
-        tokio::spawn(server.serve(tcp, Some(remote), is_desktop));
+        let permit = match kind {
+            ListenerKind::Desktop => None,
+            ListenerKind::Mobile => {
+                let Ok(permit) = server.mobile_slots.clone().try_acquire_owned() else {
+                    drop(tcp);
+                    continue;
+                };
+                Some(permit)
+            }
+            ListenerKind::Relay => {
+                let Ok(permit) = server.relay_slots.clone().try_acquire_owned() else {
+                    drop(tcp);
+                    continue;
+                };
+                Some(permit)
+            }
+        };
+        tokio::spawn(server.serve(tcp, Some(remote), kind, cancel.clone(), permit));
     }
 }
 
@@ -1073,32 +1165,42 @@ async fn pump(mut ws: WebSocketStream<TcpStream>, conn: &Connection, mut rx: Unb
     attach_relay::close_socket(&mut ws, code, &reason).await;
 }
 
-async fn serve_page(s: &mut TcpStream, r: &Request, page: &dyn PhonePageSource) -> io::Result<()> {
+async fn serve_page(s: &mut TcpStream, r: &Request, page: &dyn PhonePageSource, listener_cancel: &Cancel) -> io::Result<()> {
     match r.method.as_str() {
         "GET" => {
-            let answer = page.read(&r.path).await;
-            write_page(s, &answer).await
+            let answer = tokio::select! {
+                biased;
+                _ = listener_cancel.cancelled() => return Ok(()),
+                a = page.read(&r.path) => a,
+            };
+            write_page(s, &answer, listener_cancel).await
         }
         "POST" => {
             if !page.is_interactive() {
-                return mini_http::write_status(s, 405, "Method Not Allowed", "").await;
+                return mini_http::write_status_cancel(s, 405, "Method Not Allowed", "", listener_cancel).await;
             }
             if r.header("Content-Length")
                 .trim()
                 .parse::<usize>()
                 .is_ok_and(|n| n > crate::phone_page::MOST_BYTES)
             {
-                return mini_http::write_status(s, 413, "Payload Too Large", "").await;
+                return mini_http::write_status_cancel(s, 413, "Payload Too Large", "", listener_cancel).await;
             }
-            let body = mini_http::read_body(s, r, crate::phone_page::MOST_BYTES).await;
-            let answer = page.post(&r.path, r.headers(), &body).await;
-            write_page(s, &answer).await
+            let Some(body) = mini_http::read_body_timeout(s, r, crate::phone_page::MOST_BYTES, mini_http::BODY_TIMEOUT, listener_cancel).await else {
+                return Ok(());
+            };
+            let answer = tokio::select! {
+                biased;
+                _ = listener_cancel.cancelled() => return Ok(()),
+                a = page.post(&r.path, r.headers(), &body) => a,
+            };
+            write_page(s, &answer, listener_cancel).await
         }
-        _ => mini_http::write_status(s, 405, "Method Not Allowed", "").await,
+        _ => mini_http::write_status_cancel(s, 405, "Method Not Allowed", "", listener_cancel).await,
     }
 }
 
-async fn write_page(s: &mut TcpStream, answer: &PageAnswer) -> io::Result<()> {
+async fn write_page(s: &mut TcpStream, answer: &PageAnswer, listener_cancel: &Cancel) -> io::Result<()> {
     let reason = match answer.status {
         200 => "OK",
         201 => "Created",
@@ -1113,7 +1215,7 @@ async fn write_page(s: &mut TcpStream, answer: &PageAnswer) -> io::Result<()> {
         422 => "Unprocessable Entity",
         _ => "Bad Gateway",
     };
-    mini_http::write_body(s, answer.status, reason, &answer.content_type, &answer.body, "").await
+    mini_http::write_body_cancel(s, answer.status, reason, &answer.content_type, &answer.body, "", listener_cancel).await
 }
 
 fn relay_device() -> PairedDevice {
@@ -1164,6 +1266,10 @@ pub fn key_matches(presented: &str, key: &str) -> bool {
     fixed_time_eq(presented.trim().as_bytes(), key.trim().as_bytes())
 }
 
+fn remote_is_loopback(remote: Option<SocketAddr>) -> bool {
+    remote.is_some_and(|a| a.ip().to_canonical().is_loopback())
+}
+
 /// Caddy on the relay adds this; nothing on the LAN does.
 pub fn forwarded(r: &Request) -> bool {
     !r.header("X-Forwarded-For").is_empty()
@@ -1172,12 +1278,20 @@ pub fn forwarded(r: &Request) -> bool {
 /// A page may only open sockets to the host it was served from; behind the relay that host speaks https, which the
 /// proxy says in `X-Forwarded-Proto`.
 pub fn origin_allowed(r: &Request) -> bool {
+    origin_allowed_for(r, false)
+}
+
+fn origin_allowed_for(r: &Request, from_relay: bool) -> bool {
     let origin = r.header("Origin");
     if origin.is_empty() {
         return true;
     }
     let proto = r.header("X-Forwarded-Proto");
-    let scheme = if proto.is_empty() { "http" } else { proto };
+    let scheme = if proto.is_empty() {
+        if from_relay { "https" } else { "http" }
+    } else {
+        proto
+    };
     origin.eq_ignore_ascii_case(&format!("{scheme}://{}", r.header("Host")))
 }
 
@@ -1250,7 +1364,6 @@ static END: OnceLock<Regex> = OnceLock::new();
 static SHARE: OnceLock<Regex> = OnceLock::new();
 static DEVICE: OnceLock<Regex> = OnceLock::new();
 static SAFE_FILE: OnceLock<Regex> = OnceLock::new();
-static NONCE: OnceLock<Regex> = OnceLock::new();
 
 fn re(cell: &'static OnceLock<Regex>, pattern: &str) -> &'static Regex {
     cell.get_or_init(|| Regex::new(pattern).expect("valid regex"))
@@ -1434,6 +1547,14 @@ mod tests {
             format!("ws://127.0.0.1:{}{path}", self.server.port())
         }
 
+        fn relay_url(&self, path: &str) -> String {
+            format!("http://127.0.0.1:{}{path}", self.server.relay_port())
+        }
+
+        fn relay_ws(&self, path: &str) -> String {
+            format!("ws://127.0.0.1:{}{path}", self.server.relay_port())
+        }
+
         fn get(&self, path: &str, token: Option<&str>) -> reqwest::RequestBuilder {
             let b = self.http.get(self.url(path));
             match token {
@@ -1442,8 +1563,24 @@ mod tests {
             }
         }
 
+        fn relay_get(&self, path: &str, token: Option<&str>) -> reqwest::RequestBuilder {
+            let b = self.http.get(self.relay_url(path));
+            match token {
+                Some(t) => b.bearer_auth(t),
+                None => b,
+            }
+        }
+
         fn post(&self, path: &str, token: Option<&str>, body: &str) -> reqwest::RequestBuilder {
             let b = self.http.post(self.url(path)).header("Content-Type", "application/json").body(body.to_string());
+            match token {
+                Some(t) => b.bearer_auth(t),
+                None => b,
+            }
+        }
+
+        fn relay_post(&self, path: &str, token: Option<&str>, body: &str) -> reqwest::RequestBuilder {
+            let b = self.http.post(self.relay_url(path)).header("Content-Type", "application/json").body(body.to_string());
             match token {
                 Some(t) => b.bearer_auth(t),
                 None => b,
@@ -2070,11 +2207,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn relay_key_lists_sessions_and_opens_sockets_as_the_relay_device() {
+    async fn relay_key_works_only_on_the_dedicated_relay_listener_and_is_rejected_on_lan() {
         let rig = Rig::new(RELAY_KEY).await;
-        let list = rig.get("/sessions", Some(RELAY_KEY)).send().await.unwrap().text().await.unwrap();
+        assert_ne!(rig.server.relay_port(), 0);
+        assert_ne!(rig.server.relay_port(), rig.server.port());
+
+        assert_eq!(status(rig.get("/sessions", Some(RELAY_KEY))).await, StatusCode::UNAUTHORIZED);
+        assert!(ws_connect(&rig.ws(&format!("/events?token={RELAY_KEY}")), &[]).await.is_err());
+
+        let list = rig.relay_get("/sessions", Some(RELAY_KEY)).send().await.unwrap().text().await.unwrap();
         assert!(list.contains("\"hostId\":\"h1\""));
-        let mut ws = ws_connect(&rig.ws(&format!("/events?token={RELAY_KEY}")), &[]).await.unwrap();
+        let mut ws = ws_connect(&rig.relay_ws(&format!("/events?token={RELAY_KEY}")), &[]).await.unwrap();
         let first: Value = serde_json::from_str(&next_text(&mut ws).await).unwrap();
         assert_eq!(first["type"], "sessions");
         assert!(rig.devices.devices().is_empty());
@@ -2084,17 +2227,17 @@ mod tests {
     #[tokio::test]
     async fn relay_key_is_matched_exactly_after_trimming() {
         let rig = Rig::new(RELAY_KEY).await;
-        let padded = rig.get("/sessions", None).header("Authorization", format!("Bearer  {RELAY_KEY} "));
+        let padded = rig.relay_get("/sessions", None).header("Authorization", format!("Bearer  {RELAY_KEY} "));
         assert_eq!(status(padded).await, StatusCode::OK);
-        assert_eq!(status(rig.get("/sessions", Some(&RELAY_KEY.to_uppercase()))).await, StatusCode::UNAUTHORIZED);
+        assert_eq!(status(rig.relay_get("/sessions", Some(&RELAY_KEY.to_uppercase()))).await, StatusCode::UNAUTHORIZED);
 
         let no_key = Rig::new("").await;
-        assert_eq!(status(no_key.get("/sessions", None).header("Authorization", "Bearer ")).await, StatusCode::UNAUTHORIZED);
-        assert_eq!(status(no_key.get("/sessions", Some(RELAY_KEY))).await, StatusCode::UNAUTHORIZED);
+        assert_eq!(status(no_key.relay_get("/sessions", None).header("Authorization", "Bearer ")).await, StatusCode::UNAUTHORIZED);
+        assert_eq!(status(no_key.relay_get("/sessions", Some(RELAY_KEY))).await, StatusCode::UNAUTHORIZED);
     }
 
     #[tokio::test]
-    async fn forwarded_requests_cannot_pair_or_reach_admin() {
+    async fn forwarded_and_relay_requests_cannot_pair_or_reach_admin_even_without_x_forwarded_for() {
         let rig = Rig::new(RELAY_KEY).await;
         let code = rig.devices.issue_pairing_code(Utc::now());
         let body = json!({ "code": code, "deviceName": "Far phone" }).to_string();
@@ -2102,6 +2245,12 @@ mod tests {
         assert_eq!(status(far(rig.post("/pair", None, &body))).await, StatusCode::NOT_FOUND);
         assert_eq!(status(far(rig.post("/admin/pair-code", None, "").header("X-Admin-Token", ADMIN))).await, StatusCode::NOT_FOUND);
         assert_eq!(status(far(rig.post("/admin/quit", None, "").header("X-Admin-Token", ADMIN))).await, StatusCode::NOT_FOUND);
+
+        assert_eq!(status(rig.relay_post("/pair", None, &body)).await, StatusCode::NOT_FOUND);
+        assert_eq!(status(rig.relay_post("/admin/pair-code", None, "").header("X-Admin-Token", ADMIN)).await, StatusCode::NOT_FOUND);
+        assert_eq!(status(rig.relay_post("/admin/quit", None, "").header("X-Admin-Token", ADMIN)).await, StatusCode::NOT_FOUND);
+        assert_eq!(status(rig.relay_get("/devices", None).header("X-Admin-Token", ADMIN)).await, StatusCode::UNAUTHORIZED);
+
         assert_eq!(status(rig.post("/pair", None, &body)).await, StatusCode::OK);
     }
 
@@ -2111,25 +2260,27 @@ mod tests {
         let res = rig.get("/health", None).send().await.unwrap();
         assert_eq!(res.status(), StatusCode::NO_CONTENT);
         assert!(res.text().await.unwrap().is_empty());
+        assert_eq!(status(rig.relay_get("/health", None)).await, StatusCode::NO_CONTENT);
         assert_eq!(status(rig.get("/health", None).header("X-Forwarded-For", "203.0.113.9")).await, StatusCode::NO_CONTENT);
     }
 
     #[tokio::test]
-    async fn origin_follows_the_forwarded_scheme() {
+    async fn origin_follows_the_forwarded_scheme_and_defaults_to_https_on_relay() {
         let rig = Rig::new(RELAY_KEY).await;
-        let url = rig.ws(&format!("/events?token={RELAY_KEY}"));
-        let https = format!("https://127.0.0.1:{}", rig.server.port());
+        let url = rig.relay_ws(&format!("/events?token={RELAY_KEY}"));
+        let https = format!("https://127.0.0.1:{}", rig.server.relay_port());
         let mut secure = ws_connect(&url, &[("Origin", &https), ("X-Forwarded-Proto", "https")]).await.unwrap();
         assert!(next_text(&mut secure).await.contains("sessions"));
         secure.close(None).await.unwrap();
-        let http = format!("http://127.0.0.1:{}", rig.server.port());
+        let http = format!("http://127.0.0.1:{}", rig.server.relay_port());
         assert!(ws_connect(&url, &[("Origin", &http), ("X-Forwarded-Proto", "https")]).await.is_err());
+        assert!(ws_connect(&url, &[("Origin", &http)]).await.is_err());
     }
 
     #[tokio::test]
     async fn revoking_the_relay_device_is_not_a_thing() {
         let rig = Rig::new(RELAY_KEY).await;
-        let mut ws = ws_connect(&rig.ws(&format!("/events?token={RELAY_KEY}")), &[]).await.unwrap();
+        let mut ws = ws_connect(&rig.relay_ws(&format!("/events?token={RELAY_KEY}")), &[]).await.unwrap();
         assert!(next_text(&mut ws).await.contains("sessions"));
         assert_eq!(status(rig.http.delete(rig.url("/devices/relay")).header("X-Admin-Token", ADMIN)).await, StatusCode::NOT_FOUND);
         tokio::time::sleep(Duration::from_millis(500)).await;
@@ -2139,23 +2290,99 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn identity_proves_the_key_without_being_shown_it() {
+    async fn identity_is_disabled_and_meta_never_downgrades_relay_or_leaks_direct_tokens_on_plaintext_lan() {
         let rig = Rig::new(RELAY_KEY).await;
+        rig.server.hooks().lan_address = Some(Arc::new(|| "192.0.2.10".into()));
+        rig.server.hooks().pages = Some(Arc::new(|| vec![Arc::new(FixedPage { id: "web", direct: true }) as Arc<dyn PhonePageSource>]));
         let nonce = "00112233445566778899aabbccddeeff";
-        let res = rig.get(&format!("/identity?nonce={nonce}"), None).send().await.unwrap();
-        assert_eq!(res.status(), StatusCode::OK);
-        let proof_text = res.json::<Value>().await.unwrap()["proof"].as_str().unwrap().to_string();
-        assert_eq!(proof_text, proof(nonce, RELAY_KEY));
-        assert_eq!(proof_text, "030ffc11ec49be148af4e692ad06ac01633f5fcae141bab99873e78ab06db975");
-        assert_ne!(proof(nonce, "other"), proof_text);
+        assert_eq!(status(rig.get(&format!("/identity?nonce={nonce}"), None)).await, StatusCode::NOT_FOUND);
+        assert_eq!(status(rig.relay_get(&format!("/identity?nonce={nonce}"), None)).await, StatusCode::NOT_FOUND);
 
-        assert_eq!(status(rig.get("/identity", None)).await, StatusCode::BAD_REQUEST);
-        assert_eq!(status(rig.get("/identity?nonce=short", None)).await, StatusCode::BAD_REQUEST);
-        assert_eq!(status(rig.get("/identity?nonce=zz112233445566778899aabbccddeeff", None)).await, StatusCode::BAD_REQUEST);
-        assert_eq!(status(rig.get(&format!("/identity?nonce={nonce}"), None).header("X-Forwarded-For", "203.0.113.9")).await, StatusCode::NOT_FOUND);
+        let relay_meta = json_of(rig.relay_get("/meta", Some(RELAY_KEY))).await;
+        assert_eq!(relay_meta["lan"], Value::Null);
+        assert_eq!(relay_meta["pages"][0]["token"], json!("tok"));
 
-        let no_key = Rig::new("").await;
-        assert_eq!(status(no_key.get(&format!("/identity?nonce={nonce}"), None)).await, StatusCode::NOT_FOUND);
+        let lan_non_loopback: Value = serde_json::from_str(&rig.server.meta_json(false, false)).unwrap();
+        assert_eq!(lan_non_loopback["pages"][0]["token"], Value::Null);
+        assert_eq!(lan_non_loopback["pages"][0]["authPath"], Value::Null);
+    }
+
+    #[tokio::test]
+    async fn in_flight_relay_upgrade_is_cut_when_mobile_listener_rotates_key_or_stops() {
+        let rig = Rig::new(RELAY_KEY).await;
+        let paused = Arc::new(tokio::sync::Notify::new());
+        let resume = Arc::new(tokio::sync::Notify::new());
+        let (p, q) = (paused.clone(), resume.clone());
+        rig.server.hooks().before_register_for_tests = Some(Arc::new(move || {
+            let (p, q) = (p.clone(), q.clone());
+            Box::pin(async move {
+                p.notify_one();
+                q.notified().await;
+            })
+        }));
+
+        let url = rig.relay_ws(&format!("/events?token={RELAY_KEY}"));
+        let connecting = tokio::spawn(async move { ws_connect(&url, &[]).await });
+        tokio::time::timeout(Duration::from_secs(10), paused.notified()).await.unwrap();
+        rig.server.set_mobile_listener(true, 0, "rotated-relay-key").await.unwrap();
+        resume.notify_one();
+        let mut ws = connecting.await.unwrap().unwrap();
+        let frame = next_text(&mut ws).await;
+        assert!(frame == "<close 1001>" || frame == "<close 4401>", "{frame}");
+        rig.server.hooks().before_register_for_tests = None;
+    }
+
+    #[tokio::test]
+    async fn mobile_listener_caps_concurrent_connections_without_blocking_relay_or_desktop() {
+        let rig = Rig::with(RELAY_KEY, 0, 0).await;
+        let mut held = Vec::new();
+        for _ in 0..MAX_MOBILE_CONNECTIONS {
+            held.push(TcpStream::connect(("127.0.0.1", rig.server.port())).await.unwrap());
+        }
+        wait_until(|| rig.server.mobile_slots.available_permits() == 0).await;
+
+        let desktop = rig.http.get(format!("http://127.0.0.1:{}/health", rig.server.desktop_port())).send().await.unwrap();
+        assert_eq!(desktop.status(), StatusCode::NO_CONTENT);
+        assert_eq!(status(rig.relay_get("/health", None)).await, StatusCode::NO_CONTENT);
+
+        let extra = rig.get("/health", None).send().await;
+        assert!(extra.is_err(), "connections past the mobile cap must be dropped immediately");
+        drop(held);
+        wait_until(|| rig.server.mobile_slots.available_permits() == MAX_MOBILE_CONNECTIONS).await;
+        assert_eq!(status(rig.get("/health", None)).await, StatusCode::NO_CONTENT);
+    }
+
+    #[tokio::test]
+    async fn stopping_the_mobile_listener_closes_live_sockets_with_1001() {
+        let rig = Rig::new(RELAY_KEY).await;
+        let mut ws = ws_connect(&rig.relay_ws(&format!("/events?token={RELAY_KEY}")), &[]).await.unwrap();
+        assert!(next_text(&mut ws).await.contains("sessions"));
+        rig.server.set_mobile_listener(false, 0, "").await.unwrap();
+        assert_eq!(next_text(&mut ws).await, "<close 1001>");
+    }
+
+    #[tokio::test]
+    async fn truncated_pair_post_is_dropped_without_running_redeem() {
+        use tokio::io::AsyncWriteExt;
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(crate::device_store::DeviceStore::new(dir.path().join("devices.json")));
+        let mut config = GatewayConfig::new(store.clone(), Arc::new(Vec::new), Arc::new(|_| None), ADMIN);
+        config.bind = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        config.port = 0;
+        let server = GatewayServer::new(config);
+        server.start().await.unwrap();
+
+        let code = store.issue_pairing_code(Utc::now());
+        for _ in 0..6 {
+            let mut tcp = TcpStream::connect(("127.0.0.1", server.port())).await.unwrap();
+            tcp.write_all(b"POST /pair HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 50\r\n\r\n{\"code\":\"BAD")
+                .await
+                .unwrap();
+            tcp.shutdown().await.unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(store.redeem(&code, "Legit", Utc::now()).is_some(), "truncated POST /pair must not consume pairing attempts");
+        server.shutdown().await;
     }
 
     #[test]

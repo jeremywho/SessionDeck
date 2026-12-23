@@ -39,6 +39,10 @@ internal sealed class GatewayServer : IAsyncDisposable
     readonly ConcurrentDictionary<string, StaticAsset> _staticCache = new(StringComparer.Ordinal);
 
     const int MaxDesktopBody = 4 * 1024 * 1024;
+    internal const int MaxMobileConnections = 64;
+    internal const int MaxRelayConnections = 64;
+
+    enum ListenerKind { Mobile, Relay, Desktop }
 
     readonly IPAddress _bind;
     readonly int _requestedPort;
@@ -53,6 +57,8 @@ internal sealed class GatewayServer : IAsyncDisposable
     readonly object _desktopFrames = new();
     readonly object _desktopClaims = new();
     readonly SemaphoreSlim _mobileSwitch = new(1, 1);
+    readonly SemaphoreSlim _mobileSlots = new(MaxMobileConnections, MaxMobileConnections);
+    readonly SemaphoreSlim _relaySlots = new(MaxRelayConnections, MaxRelayConnections);
 
     /// <summary>The one device that is a key in the settings rather than a row in devices.json: the phone build that comes in through the relay.</summary>
     internal const string RelayDeviceId = "relay";
@@ -82,6 +88,8 @@ internal sealed class GatewayServer : IAsyncDisposable
     readonly CancellationTokenSource _stop = new();
     TcpListener? _listener;
     Task? _accept;
+    TcpListener? _relayListener;
+    Task? _relayAccept;
     CancellationTokenSource? _mobileStop;
     TcpListener? _desktopListener;
     Task? _desktopAccept;
@@ -93,6 +101,18 @@ internal sealed class GatewayServer : IAsyncDisposable
         public required CancellationTokenSource Cancel;
         public Channel<string>? Events;
         public bool Desktop;
+        readonly object _closeGate = new();
+        (WebSocketCloseStatus Status, string Reason)? _close;
+
+        public void SetClose(WebSocketCloseStatus status, string reason)
+        {
+            lock (_closeGate) _close ??= (status, reason);
+        }
+
+        public (WebSocketCloseStatus Status, string Reason) CloseReasonOr(WebSocketCloseStatus defaultStatus, string defaultReason)
+        {
+            lock (_closeGate) return _close ?? (defaultStatus, defaultReason);
+        }
     }
 
     /// <param name="port">The phone listener on <paramref name="bind"/>; below 0 starts none (it can be started later with <see cref="SetMobileListenerAsync"/>).</param>
@@ -113,8 +133,11 @@ internal sealed class GatewayServer : IAsyncDisposable
 
     /// <summary>The phone listener's port; 0 while it is off.</summary>
     public int Port { get; private set; }
+    /// <summary>The loopback-only relay listener's port; 0 while the phone side is off.</summary>
+    public int RelayPort { get; private set; }
     /// <summary>The loopback desktop listener's port; 0 when there is none.</summary>
     public int DesktopPort { get; private set; }
+    internal int AvailableMobileSlots => _mobileSlots.CurrentCount;
     public int Subscribers => _connections.Keys.Count(c => c.Events != null && !c.Desktop);
     public int DesktopSubscribers => _connections.Keys.Count(c => c.Events != null && c.Desktop);
     /// <summary>What the desktop listener serves under <c>/desktop/</c>; null serves nothing there.</summary>
@@ -131,40 +154,60 @@ internal sealed class GatewayServer : IAsyncDisposable
             desktop.Start();
             _desktopListener = desktop;
             DesktopPort = ((IPEndPoint)desktop.LocalEndpoint).Port;
-            _desktopAccept = Task.Run(() => AcceptLoop(desktop, isDesktop: true, _stop.Token));
+            _desktopAccept = Task.Run(() => AcceptLoop(desktop, ListenerKind.Desktop, _stop.Token));
         }
         return Task.CompletedTask;
     }
 
     void StartMobile(int port)
     {
-        var listener = new TcpListener(_bind, port);
-        listener.Start();
-        var stop = CancellationTokenSource.CreateLinkedTokenSource(_stop.Token);
+        var relay = new TcpListener(IPAddress.Loopback, 0);
+        relay.Start();
+        TcpListener listener;
+        try
+        {
+            listener = new TcpListener(_bind, port);
+            listener.Start();
+        }
+        catch
+        {
+            try { relay.Stop(); } catch { }
+            throw;
+        }
+        var stop = new CancellationTokenSource();
         _listener = listener;
+        _relayListener = relay;
         _mobileStop = stop;
         Port = ((IPEndPoint)listener.LocalEndpoint).Port;
-        _accept = Task.Run(() => AcceptLoop(listener, isDesktop: false, stop.Token));
+        RelayPort = ((IPEndPoint)relay.LocalEndpoint).Port;
+        _accept = Task.Run(() => AcceptLoop(listener, ListenerKind.Mobile, stop.Token));
+        _relayAccept = Task.Run(() => AcceptLoop(relay, ListenerKind.Relay, stop.Token));
     }
 
     async Task StopMobileAsync()
     {
         var listener = _listener;
+        var relay = _relayListener;
         var stop = _mobileStop;
         var accept = _accept;
+        var relayAccept = _relayAccept;
         _listener = null;
+        _relayListener = null;
         _mobileStop = null;
         _accept = null;
+        _relayAccept = null;
         Port = 0;
-        stop?.Cancel();
-        try { listener?.Stop(); } catch { }
-        if (accept != null) { try { await accept; } catch { } }
+        RelayPort = 0;
         foreach (var c in _connections.Keys.Where(c => !c.Desktop))
         {
-            c.Cancel.Cancel();
-            await CloseAsync(c.Socket, WebSocketCloseStatus.EndpointUnavailable, "gateway moving");
+            c.SetClose(WebSocketCloseStatus.EndpointUnavailable, "gateway moving");
+            try { c.Cancel.Cancel(); } catch (ObjectDisposedException) { }
         }
-        stop?.Dispose();
+        stop?.Cancel();
+        try { listener?.Stop(); } catch { }
+        try { relay?.Stop(); } catch { }
+        if (accept != null) { try { await accept; } catch { } }
+        if (relayAccept != null) { try { await relayAccept; } catch { } }
     }
 
     /// <summary>
@@ -222,8 +265,8 @@ internal sealed class GatewayServer : IAsyncDisposable
         bool removed = _devices.Revoke(deviceId);
         foreach (var c in _connections.Keys.Where(c => c.DeviceId == deviceId))
         {
-            _ = CloseAsync(c.Socket, (WebSocketCloseStatus)RevokedClose, "revoked");
-            c.Cancel.Cancel();
+            c.SetClose((WebSocketCloseStatus)RevokedClose, "revoked");
+            try { c.Cancel.Cancel(); } catch (ObjectDisposedException) { }
         }
         if (removed) DevicesChanged();
         return removed;
@@ -231,70 +274,88 @@ internal sealed class GatewayServer : IAsyncDisposable
 
     string EventsFrame() => JsonSerializer.Serialize(new { type = "sessions", sessions = _catalog(), machine = Machine() }, Json);
 
-    async Task AcceptLoop(TcpListener listener, bool isDesktop, CancellationToken ct)
+    SemaphoreSlim? SlotsFor(ListenerKind kind) => kind switch
     {
+        ListenerKind.Mobile => _mobileSlots,
+        ListenerKind.Relay => _relaySlots,
+        _ => null,
+    };
+
+    async Task AcceptLoop(TcpListener listener, ListenerKind kind, CancellationToken ct)
+    {
+        var slots = SlotsFor(kind);
         while (!ct.IsCancellationRequested)
         {
             TcpClient tcp;
             try { tcp = await listener.AcceptTcpClientAsync(ct); }
             catch { break; }
-            _ = Task.Run(() => Serve(tcp, isDesktop));
+            if (slots != null && !slots.Wait(0))
+            {
+                try { tcp.Close(); } catch { }
+                continue;
+            }
+            _ = Task.Run(() => Serve(tcp, kind, ct));
         }
     }
 
-    async Task Serve(TcpClient tcp, bool isDesktop)
+    async Task Serve(TcpClient tcp, ListenerKind kind, CancellationToken listenerCt)
     {
-        tcp.NoDelay = true;
-        using var _ = tcp;
-        var stream = tcp.GetStream();
+        var slots = SlotsFor(kind);
         try
         {
-            var r = await MiniHttp.ReadRequest(stream);
+            using var _ = tcp;
+            tcp.NoDelay = true;
+            var stream = tcp.GetStream();
+            var r = await MiniHttp.ReadRequest(stream, listenerCt);
             if (r == null) return;
-            if (isDesktop) await RouteDesktop(stream, r, tcp.Client.RemoteEndPoint);
-            else await RouteMobile(stream, r);
+            if (kind == ListenerKind.Desktop) await RouteDesktop(stream, r, tcp.Client.RemoteEndPoint, listenerCt);
+            else await RouteMobile(stream, r, tcp.Client.RemoteEndPoint, kind == ListenerKind.Relay, listenerCt);
         }
-        catch (Exception ex) when (ex is IOException or SocketException or WebSocketException or OperationCanceledException) { }
+        catch (Exception ex) when (ex is IOException or SocketException or WebSocketException or OperationCanceledException or ObjectDisposedException) { }
         catch (Exception ex) { App.LogError(ex); }
+        finally
+        {
+            slots?.Release();
+        }
     }
 
     internal static bool IsDesktopPath(string path) =>
         path.Equals("/desktop", StringComparison.OrdinalIgnoreCase) || path.StartsWith("/desktop/", StringComparison.OrdinalIgnoreCase);
 
     /// <summary>The phone side never reaches a desktop route, whatever it presents.</summary>
-    async Task RouteMobile(NetworkStream s, MiniHttp.Request r)
+    async Task RouteMobile(NetworkStream s, MiniHttp.Request r, EndPoint? remote, bool fromRelay, CancellationToken listenerCt)
     {
-        if (IsDesktopPath(r.Path)) { await MiniHttp.WriteStatus(s, 404, "Not Found"); return; }
-        await Route(s, r);
+        if (IsDesktopPath(r.Path)) { await MiniHttp.WriteStatus(s, 404, "Not Found", "", listenerCt); return; }
+        await Route(s, r, remote, fromRelay, listenerCt);
     }
 
     /// <summary>
     /// Loopback peers with the admin token only: the token in the header, or for a WebSocket upgrade in the query, since
     /// a client library may not set headers on one. A native client sends no Origin; a page in a browser does, and is refused.
     /// </summary>
-    async Task RouteDesktop(NetworkStream s, MiniHttp.Request r, EndPoint? remote)
+    async Task RouteDesktop(NetworkStream s, MiniHttp.Request r, EndPoint? remote, CancellationToken listenerCt)
     {
-        if (remote is not IPEndPoint ep || !IPAddress.IsLoopback(ep.Address) || Forwarded(r)) { await MiniHttp.WriteStatus(s, 403, "Forbidden"); return; }
-        if (r.Method == "GET" && r.Path == "/health") { await MiniHttp.WriteStatus(s, 204, "No Content"); return; }
+        if (!RemoteIsLoopback(remote) || Forwarded(r)) { await MiniHttp.WriteStatus(s, 403, "Forbidden", "", listenerCt); return; }
+        if (r.Method == "GET" && r.Path == "/health") { await MiniHttp.WriteStatus(s, 204, "No Content", "", listenerCt); return; }
         bool admin = IsAdmin(r) || (r.IsWebSocketUpgrade && TokenMatches(r.Query.GetValueOrDefault("adminToken") ?? "", _adminToken));
-        if (!admin) { await MiniHttp.WriteStatus(s, 401, "Unauthorized"); return; }
+        if (!admin) { await MiniHttp.WriteStatus(s, 401, "Unauthorized", "", listenerCt); return; }
         if (r.IsWebSocketUpgrade)
         {
-            if (r.Header("Origin").Length > 0) { await MiniHttp.WriteStatus(s, 403, "Forbidden"); return; }
-            if (r.Path == "/desktop/events" && Desktop is { } events) { await DesktopEvents(s, r, events); return; }
-            await MiniHttp.WriteStatus(s, 404, "Not Found");
+            if (r.Header("Origin").Length > 0) { await MiniHttp.WriteStatus(s, 403, "Forbidden", "", listenerCt); return; }
+            if (r.Path == "/desktop/events" && Desktop is { } events) { await DesktopEvents(s, r, events, listenerCt); return; }
+            await MiniHttp.WriteStatus(s, 404, "Not Found", "", listenerCt);
             return;
         }
         if (IsDesktopPath(r.Path))
         {
-            if (Desktop is not { } api) { await MiniHttp.WriteStatus(s, 404, "Not Found"); return; }
-            var body = await MiniHttp.ReadBody(s, r, MaxDesktopBody);
+            if (Desktop is not { } api) { await MiniHttp.WriteStatus(s, 404, "Not Found", "", listenerCt); return; }
+            var body = await MiniHttp.ReadBody(s, r, MaxDesktopBody, listenerCt);
             var answer = await api.HandleAsync(r.Method, r.Path, body);
-            if (answer.Json == null) await MiniHttp.WriteStatus(s, answer.Status, Reason(answer.Status));
-            else await MiniHttp.WriteJson(s, answer.Status, Reason(answer.Status), answer.Json);
+            if (answer.Json == null) await MiniHttp.WriteStatus(s, answer.Status, Reason(answer.Status), "", listenerCt);
+            else await MiniHttp.WriteJson(s, answer.Status, Reason(answer.Status), answer.Json, listenerCt);
             return;
         }
-        await Route(s, r);
+        await Route(s, r, remote, fromRelay: false, listenerCt);
     }
 
     static string Reason(int status) => status switch
@@ -322,11 +383,12 @@ internal sealed class GatewayServer : IAsyncDisposable
     /// state service's events, which reach <see cref="BroadcastDesktop"/>, so this lock is taken first and never while
     /// holding another.
     /// </summary>
-    async Task DesktopEvents(NetworkStream s, MiniHttp.Request r, IDesktopApi api)
+    async Task DesktopEvents(NetworkStream s, MiniHttp.Request r, IDesktopApi api, CancellationToken listenerCt)
     {
-        await MiniHttp.WriteUpgrade(s, r.WebSocketKey);
+        await MiniHttp.WriteUpgrade(s, r.WebSocketKey, listenerCt);
         using var ws = WebSocket.CreateFromStream(s, new WebSocketCreationOptions { IsServer = true, KeepAliveInterval = TimeSpan.FromSeconds(30) });
         var conn = new Connection { DeviceId = "", Socket = ws, Cancel = new CancellationTokenSource(), Events = Channel.CreateUnbounded<string>(), Desktop = true };
+        using var stopCloseReg = _stop.Token.Register(() => conn.SetClose(WebSocketCloseStatus.EndpointUnavailable, "gateway stopping"));
         lock (_desktopClaims)
         {
             try { api.Claim(); }
@@ -358,138 +420,167 @@ internal sealed class GatewayServer : IAsyncDisposable
     async Task Pump(WebSocket ws, Connection conn)
     {
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(conn.Cancel.Token, _stop.Token);
+        var cancelTcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var cancelReg = linked.Token.Register(() => cancelTcs.TrySetResult());
         var send = Task.Run(async () =>
         {
             try
             {
                 await foreach (var frame in conn.Events!.Reader.ReadAllAsync(linked.Token))
-                    await ws.SendAsync(Encoding.UTF8.GetBytes(frame), WebSocketMessageType.Text, true, linked.Token);
+                {
+                    if (linked.IsCancellationRequested) break;
+                    using var writeTimeout = new CancellationTokenSource(MiniHttp.WriteTimeout);
+                    await ws.SendAsync(Encoding.UTF8.GetBytes(frame), WebSocketMessageType.Text, true, writeTimeout.Token);
+                }
             }
             catch (OperationCanceledException) { }
             catch (WebSocketException) { }
+            catch (IOException) { }
+            catch (ObjectDisposedException) { }
+            var fallback = _stop.IsCancellationRequested
+                ? (WebSocketCloseStatus.EndpointUnavailable, "gateway stopping")
+                : (WebSocketCloseStatus.NormalClosure, "bye");
+            var (status, reason) = conn.CloseReasonOr(fallback.Item1, fallback.Item2);
+            await CloseAsync(ws, status, reason);
         });
-        var buf = new byte[1024];
-        try
+        var receive = Task.Run(async () =>
         {
-            while (ws.State == WebSocketState.Open && !linked.IsCancellationRequested)
+            var buf = new byte[1024];
+            try
             {
-                var res = await ws.ReceiveAsync(buf, linked.Token);
-                if (res.MessageType == WebSocketMessageType.Close) break;
+                while (ws.State == WebSocketState.Open)
+                {
+                    var res = await ws.ReceiveAsync(buf, CancellationToken.None);
+                    if (res.MessageType == WebSocketMessageType.Close) break;
+                }
             }
+            catch (OperationCanceledException) { }
+            catch (WebSocketException) { }
+            catch (IOException) { }
+            catch (ObjectDisposedException) { }
+            linked.Cancel();
+        });
+        await Task.WhenAny(send, cancelTcs.Task);
+        if (!send.IsCompleted && await Task.WhenAny(send, Task.Delay(TimeSpan.FromSeconds(2))) != send)
+        {
+            try { ws.Abort(); } catch { }
         }
-        catch (OperationCanceledException) { }
-        catch (WebSocketException) { }
-        linked.Cancel();
         await send;
-        await CloseAsync(ws, WebSocketCloseStatus.NormalClosure, "bye");
+        if (!receive.IsCompleted && await Task.WhenAny(receive, Task.Delay(TimeSpan.FromSeconds(2))) != receive)
+        {
+            try { ws.Abort(); } catch { }
+        }
+        await receive;
     }
 
-    async Task Route(NetworkStream s, MiniHttp.Request r)
+    async Task Route(NetworkStream s, MiniHttp.Request r, EndPoint? remote, bool fromRelay, CancellationToken listenerCt)
     {
         var now = DateTime.UtcNow;
-        if (r.Method == "GET" && r.Path == "/health") { await MiniHttp.WriteStatus(s, 204, "No Content"); return; }
-        if (r.Method == "GET" && r.Path == "/identity") { await Identity(s, r); return; }
-        // Through the proxy there is no pairing code to guess and no admin: those belong to the LAN.
-        if (Forwarded(r) && (r.Path == "/pair" || r.Path.StartsWith("/admin/"))) { await MiniHttp.WriteStatus(s, 404, "Not Found"); return; }
+        bool isForwarded = fromRelay || Forwarded(r);
+        bool isLoopback = RemoteIsLoopback(remote);
+        if (r.Method == "GET" && r.Path == "/health") { await MiniHttp.WriteStatus(s, 204, "No Content", "", listenerCt); return; }
+        if (r.Method == "GET" && r.Path == "/identity") { await MiniHttp.WriteStatus(s, 404, "Not Found", "", listenerCt); return; }
+        // Through the relay or any proxy there is no pairing code to guess and no admin: those belong to the LAN/loopback.
+        if (isForwarded && (r.Path == "/pair" || r.Path.StartsWith("/admin/"))) { await MiniHttp.WriteStatus(s, 404, "Not Found", "", listenerCt); return; }
         switch (r.Method, r.Path)
         {
-            case ("POST", "/pair"): await Pair(s, r, now); return;
+            case ("POST", "/pair"): await Pair(s, r, now, listenerCt); return;
             case ("POST", "/admin/pair-code"):
-                if (!IsAdmin(r)) { await MiniHttp.WriteStatus(s, 401, "Unauthorized"); return; }
+                if (!isLoopback) { await MiniHttp.WriteStatus(s, 403, "Forbidden", "", listenerCt); return; }
+                if (!IsAdmin(r)) { await MiniHttp.WriteStatus(s, 401, "Unauthorized", "", listenerCt); return; }
                 string code = _devices.IssuePairingCode(now);
-                await MiniHttp.WriteJson(s, 200, "OK", JsonSerializer.Serialize(new { code, expiresAtUtc = _devices.CodeExpiresUtc }, Json));
+                await MiniHttp.WriteJson(s, 200, "OK", JsonSerializer.Serialize(new { code, expiresAtUtc = _devices.CodeExpiresUtc }, Json), listenerCt);
                 return;
             case ("POST", "/admin/quit"):
-                if (!IsAdmin(r)) { await MiniHttp.WriteStatus(s, 401, "Unauthorized"); return; }
-                await MiniHttp.WriteStatus(s, 204, "No Content");
+                if (!isLoopback) { await MiniHttp.WriteStatus(s, 403, "Forbidden", "", listenerCt); return; }
+                if (!IsAdmin(r)) { await MiniHttp.WriteStatus(s, 401, "Unauthorized", "", listenerCt); return; }
+                await MiniHttp.WriteStatus(s, 204, "No Content", "", listenerCt);
                 QuitRequested?.Invoke();
                 return;
         }
 
-        if (r.Method == "GET" && r.Path.StartsWith("/mobile/")) { await Static(s, r, r.Path["/mobile/".Length..]); return; }
+        if (r.Method == "GET" && r.Path.StartsWith("/mobile/")) { await Static(s, r, r.Path["/mobile/".Length..], listenerCt); return; }
 
         string? presented = BearerToken(r);
-        var device = KeyMatches(presented ?? "", _relayKey) ? RelayDevice : _devices.Authenticate(presented, now);
-        bool admin = IsAdmin(r);
+        string? presentedRelayKey = null;
+        PairedDevice? device;
+        if (fromRelay && KeyMatches(presented ?? "", _relayKey))
+        {
+            device = RelayDevice;
+            presentedRelayKey = presented?.Trim();
+        }
+        else
+        {
+            device = _devices.Authenticate(presented, now);
+        }
+        bool admin = !isForwarded && isLoopback && IsAdmin(r);
         if (r.IsWebSocketUpgrade)
         {
-            if (device == null) { await MiniHttp.WriteStatus(s, 401, "Unauthorized"); return; }
-            if (!OriginAllowed(r)) { await MiniHttp.WriteStatus(s, 403, "Forbidden"); return; }
-            if (r.Path == "/events") { await Events(s, r, device); return; }
+            if (device == null) { await MiniHttp.WriteStatus(s, 401, "Unauthorized", "", listenerCt); return; }
+            if (!OriginAllowed(r, fromRelay)) { await MiniHttp.WriteStatus(s, 403, "Forbidden", "", listenerCt); return; }
+            if (r.Path == "/events") { await Events(s, r, device, presentedRelayKey, listenerCt); return; }
             var attach = Regex.Match(r.Path, @"^/sessions/([A-Za-z0-9]+)/attach$");
-            if (attach.Success) { await Attach(s, r, device, attach.Groups[1].Value); return; }
-            await MiniHttp.WriteStatus(s, 404, "Not Found");
+            if (attach.Success) { await Attach(s, r, device, presentedRelayKey, attach.Groups[1].Value, listenerCt); return; }
+            await MiniHttp.WriteStatus(s, 404, "Not Found", "", listenerCt);
             return;
         }
 
-        if (device == null && !admin) { await MiniHttp.WriteStatus(s, 401, "Unauthorized"); return; }
+        if (device == null && !admin) { await MiniHttp.WriteStatus(s, 401, "Unauthorized", "", listenerCt); return; }
         switch (r.Method, r.Path)
         {
             case ("GET", "/sessions"):
-                await MiniHttp.WriteJson(s, 200, "OK", SessionCatalog.ToJson(_catalog()));
+                await MiniHttp.WriteJson(s, 200, "OK", SessionCatalog.ToJson(_catalog()), listenerCt);
                 return;
             case ("GET", "/meta"):
-            {
-                var pages = ConfiguredPages();
-                var legacyPage = pages.FirstOrDefault(p => !p.IsDirect);
-                await MiniHttp.WriteJson(s, 200, "OK", JsonSerializer.Serialize(new
-                {
-                    folders = Folders(),
-                    providers = SessionStarter.Providers,
-                    machine = Machine(),
-                    lan = LanBase(),
-                    page = legacyPage is { } named ? new { name = named.Name } : null,
-                    pages = pages.Count > 0 ? pages.Select(p => new { id = p.Id, name = p.Name, icon = p.Icon, url = p.IsDirect ? p.Page.ToString() : null, authPath = p.AuthPath, token = p.AuthToken }).ToArray() : null,
-                }, Json));
+                await MiniHttp.WriteJson(s, 200, "OK", MetaJson(isForwarded, includeDirectTokens: fromRelay || (isLoopback && !isForwarded)), listenerCt);
                 return;
-            }
             case ("POST", "/sessions"):
-                await Start(s, r);
+                await Start(s, r, listenerCt);
                 return;
             case ("POST", "/read"):
-                await Read(s, r);
+                await Read(s, r, listenerCt);
                 return;
             case ("POST", "/share"):
-                await StageShare(s, r);
+                await StageShare(s, r, listenerCt);
                 return;
             case ("GET", "/share/latest"):
-                await TakeShare(s, null);
+                await TakeShare(s, null, listenerCt);
                 return;
             case ("GET", "/devices"):
-                await MiniHttp.WriteJson(s, 200, "OK", JsonSerializer.Serialize(_devices.Devices.Select(d => new { d.Id, d.Name, d.PairedAtUtc, d.LastSeenUtc }), Json));
+                await MiniHttp.WriteJson(s, 200, "OK", JsonSerializer.Serialize(_devices.Devices.Select(d => new { d.Id, d.Name, d.PairedAtUtc, d.LastSeenUtc }), Json), listenerCt);
                 return;
         }
         if (r.Path == "/page" || r.Path.StartsWith("/page/", StringComparison.Ordinal))
         {
             // Read only: whatever the page itself can change is not reachable from a phone.
-            if (r.Method != "GET") { await MiniHttp.WriteStatus(s, 405, "Method Not Allowed"); return; }
-            if (ConfiguredPages().FirstOrDefault(p => !p.IsDirect) is not { } page) { await MiniHttp.WriteStatus(s, 404, "Not Found"); return; }
-            var answer = await page.Read(r.Path, PageFetcher, _stop.Token);
-            await MiniHttp.WriteBody(s, answer.Status, answer.Status == 200 ? "OK" : answer.Status == 404 ? "Not Found" : "Bad Gateway", answer.ContentType, answer.Body);
+            if (r.Method != "GET") { await MiniHttp.WriteStatus(s, 405, "Method Not Allowed", "", listenerCt); return; }
+            if (ConfiguredPages().FirstOrDefault(p => !p.IsDirect) is not { } page) { await MiniHttp.WriteStatus(s, 404, "Not Found", "", listenerCt); return; }
+            var answer = await page.Read(r.Path, PageFetcher, listenerCt);
+            await MiniHttp.WriteBody(s, answer.Status, answer.Status == 200 ? "OK" : answer.Status == 404 ? "Not Found" : "Bad Gateway", answer.ContentType, answer.Body, "", listenerCt);
             return;
         }
         var pagesRoute = Regex.Match(r.Path, @"^/pages/([a-z0-9-]+)(?:/.*)?$");
         if (pagesRoute.Success)
         {
-            if (r.Method != "GET") { await MiniHttp.WriteStatus(s, 405, "Method Not Allowed"); return; }
+            if (r.Method != "GET") { await MiniHttp.WriteStatus(s, 405, "Method Not Allowed", "", listenerCt); return; }
             string pageId = pagesRoute.Groups[1].Value;
             if (ConfiguredPages().FirstOrDefault(p => !p.IsDirect && string.Equals(p.Id, pageId, StringComparison.Ordinal)) is not { } page)
             {
-                await MiniHttp.WriteStatus(s, 404, "Not Found");
+                await MiniHttp.WriteStatus(s, 404, "Not Found", "", listenerCt);
                 return;
             }
-            var answer = await page.Read(r.Path, PageFetcher, _stop.Token);
-            await MiniHttp.WriteBody(s, answer.Status, answer.Status == 200 ? "OK" : answer.Status == 404 ? "Not Found" : "Bad Gateway", answer.ContentType, answer.Body);
+            var answer = await page.Read(r.Path, PageFetcher, listenerCt);
+            await MiniHttp.WriteBody(s, answer.Status, answer.Status == 200 ? "OK" : answer.Status == 404 ? "Not Found" : "Bad Gateway", answer.ContentType, answer.Body, "", listenerCt);
             return;
         }
         var swarm = Regex.Match(r.Path, @"^/sessions/([A-Za-z0-9]+)/swarm(?:/(member))?$");
         if (swarm.Success)
         {
-            if (r.Method != "GET") { await MiniHttp.WriteStatus(s, 405, "Method Not Allowed"); return; }
+            if (r.Method != "GET") { await MiniHttp.WriteStatus(s, 405, "Method Not Allowed", "", listenerCt); return; }
             var host = _hostById(swarm.Groups[1].Value);
             if (host == null || !string.Equals(host.Provider, "Agy", StringComparison.OrdinalIgnoreCase))
             {
-                await MiniHttp.WriteStatus(s, 404, "Not Found");
+                await MiniHttp.WriteStatus(s, 404, "Not Found", "", listenerCt);
                 return;
             }
             string? etag = r.Query.GetValueOrDefault("etag");
@@ -497,80 +588,103 @@ internal sealed class GatewayServer : IAsyncDisposable
             {
                 string member = r.Query.GetValueOrDefault("conversation") ?? "";
                 string? json = await Task.Run(() => AgySwarmBoard.ReadMember(SwarmDisk, host.SessionId, member, etag));
-                if (json == null) { await MiniHttp.WriteStatus(s, 404, "Not Found"); return; }
-                await MiniHttp.WriteJson(s, 200, "OK", json);
+                if (json == null) { await MiniHttp.WriteStatus(s, 404, "Not Found", "", listenerCt); return; }
+                await MiniHttp.WriteJson(s, 200, "OK", json, listenerCt);
                 return;
             }
             string board = await Task.Run(() => AgySwarmBoard.ReadBoard(SwarmDisk, host.SessionId, etag));
-            await MiniHttp.WriteJson(s, 200, "OK", board);
+            await MiniHttp.WriteJson(s, 200, "OK", board, listenerCt);
             return;
         }
         var mcp = Regex.Match(r.Path, @"^/sessions/([A-Za-z0-9]+)/mcp$");
         if (mcp.Success)
         {
-            if (r.Method is not ("GET" or "POST")) { await MiniHttp.WriteStatus(s, 405, "Method Not Allowed"); return; }
+            if (r.Method is not ("GET" or "POST")) { await MiniHttp.WriteStatus(s, 405, "Method Not Allowed", "", listenerCt); return; }
             var host = _hostById(mcp.Groups[1].Value);
             if (host == null || !string.Equals(host.Provider, "Agy", StringComparison.OrdinalIgnoreCase))
             {
-                await MiniHttp.WriteStatus(s, 404, "Not Found");
+                await MiniHttp.WriteStatus(s, 404, "Not Found", "", listenerCt);
                 return;
             }
             bool doProbe = !string.Equals(r.Query.GetValueOrDefault("probe"), "0", StringComparison.Ordinal);
             if (r.Method == "POST")
             {
-                string body = Encoding.UTF8.GetString(await MiniHttp.ReadBody(s, r, MaxBody));
+                string body = Encoding.UTF8.GetString(await MiniHttp.ReadBody(s, r, MaxBody, listenerCt));
                 var (ok, error, _) = await Task.Run(() => AgyMcp.Mutate(McpPaths, host.Cwd, body));
                 if (!ok)
                 {
-                    await MiniHttp.WriteJson(s, 400, "Bad Request", JsonSerializer.Serialize(new { error }, Json));
+                    await MiniHttp.WriteJson(s, 400, "Bad Request", JsonSerializer.Serialize(new { error }, Json), listenerCt);
                     return;
                 }
             }
-            string snap = await AgyMcp.ReadSnapshotAsync(McpPaths, host.Cwd, doProbe, McpProbe, McpCommandExists, _stop.Token);
-            await MiniHttp.WriteJson(s, 200, "OK", snap);
+            string snap = await AgyMcp.ReadSnapshotAsync(McpPaths, host.Cwd, doProbe, McpProbe, McpCommandExists, listenerCt);
+            await MiniHttp.WriteJson(s, 200, "OK", snap, listenerCt);
             return;
         }
         var end = Regex.Match(r.Path, @"^/sessions/([A-Za-z0-9]+)/end$");
         if (r.Method == "POST" && end.Success)
         {
-            if (EndSession == null) { await MiniHttp.WriteStatus(s, 501, "Not Implemented"); return; }
+            if (EndSession == null) { await MiniHttp.WriteStatus(s, 501, "Not Implemented", "", listenerCt); return; }
             bool ended = EndSession(end.Groups[1].Value);
-            await MiniHttp.WriteStatus(s, ended ? 204 : 404, ended ? "No Content" : "Not Found");
+            await MiniHttp.WriteStatus(s, ended ? 204 : 404, ended ? "No Content" : "Not Found", "", listenerCt);
             return;
         }
         var shareById = Regex.Match(r.Path, @"^/share/([A-Za-z0-9-]+)$");
         if (r.Method == "GET" && shareById.Success)
         {
-            await TakeShare(s, shareById.Groups[1].Value);
+            await TakeShare(s, shareById.Groups[1].Value, listenerCt);
             return;
         }
         var del = Regex.Match(r.Path, @"^/devices/([A-Za-z0-9]+)$");
         if (r.Method == "DELETE" && del.Success)
         {
             bool revoked = Revoke(del.Groups[1].Value);
-            await MiniHttp.WriteStatus(s, revoked ? 204 : 404, revoked ? "No Content" : "Not Found");
+            await MiniHttp.WriteStatus(s, revoked ? 204 : 404, revoked ? "No Content" : "Not Found", "", listenerCt);
             return;
         }
-        await MiniHttp.WriteStatus(s, 404, "Not Found");
+        await MiniHttp.WriteStatus(s, 404, "Not Found", "", listenerCt);
     }
 
-    async Task Start(NetworkStream s, MiniHttp.Request r)
+    internal string MetaJson(bool isForwarded, bool includeDirectTokens)
     {
-        if (StartSession == null) { await MiniHttp.WriteJson(s, 501, "Not Implemented", "{\"error\":\"starting sessions is off\"}"); return; }
-        var body = await MiniHttp.ReadBody(s, r, MaxBody);
+        var pages = ConfiguredPages();
+        var legacyPage = pages.FirstOrDefault(p => !p.IsDirect);
+        return JsonSerializer.Serialize(new
+        {
+            folders = Folders(),
+            providers = SessionStarter.Providers,
+            machine = Machine(),
+            lan = isForwarded ? null : LanBase(),
+            page = legacyPage is { } named ? new { name = named.Name } : null,
+            pages = pages.Count > 0 ? pages.Select(p => new
+            {
+                id = p.Id,
+                name = p.Name,
+                icon = p.Icon,
+                url = p.IsDirect ? p.Page.ToString() : null,
+                authPath = includeDirectTokens ? p.AuthPath : null,
+                token = includeDirectTokens ? p.AuthToken : null,
+            }).ToArray() : null,
+        }, Json);
+    }
+
+    async Task Start(NetworkStream s, MiniHttp.Request r, CancellationToken listenerCt)
+    {
+        if (StartSession == null) { await MiniHttp.WriteJson(s, 501, "Not Implemented", "{\"error\":\"starting sessions is off\"}", listenerCt); return; }
+        var body = await MiniHttp.ReadBody(s, r, MaxBody, listenerCt);
         StartRequest? request = null;
         try { request = JsonSerializer.Deserialize<StartRequest>(body, Json); } catch (JsonException) { }
-        if (request == null || string.IsNullOrWhiteSpace(request.Provider)) { await MiniHttp.WriteJson(s, 400, "Bad Request", "{\"error\":\"provider and cwd are required\"}"); return; }
+        if (request == null || string.IsNullOrWhiteSpace(request.Provider)) { await MiniHttp.WriteJson(s, 400, "Bad Request", "{\"error\":\"provider and cwd are required\"}", listenerCt); return; }
         string? hostId = StartSession(request);
-        if (hostId == null) { await MiniHttp.WriteJson(s, 400, "Bad Request", "{\"error\":\"unknown provider or folder\"}"); return; }
-        await MiniHttp.WriteJson(s, 201, "Created", JsonSerializer.Serialize(new { hostId }, Json));
+        if (hostId == null) { await MiniHttp.WriteJson(s, 400, "Bad Request", "{\"error\":\"unknown provider or folder\"}", listenerCt); return; }
+        await MiniHttp.WriteJson(s, 201, "Created", JsonSerializer.Serialize(new { hostId }, Json), listenerCt);
     }
 
     /// <summary><c>POST /read {"sessionId": "..."}</c>: the phone opened that session, so it is read on every screen.</summary>
-    async Task Read(NetworkStream s, MiniHttp.Request r)
+    async Task Read(NetworkStream s, MiniHttp.Request r, CancellationToken listenerCt)
     {
-        if (MarkRead == null) { await MiniHttp.WriteStatus(s, 501, "Not Implemented"); return; }
-        var body = await MiniHttp.ReadBody(s, r, MaxBody);
+        if (MarkRead == null) { await MiniHttp.WriteStatus(s, 501, "Not Implemented", "", listenerCt); return; }
+        var body = await MiniHttp.ReadBody(s, r, MaxBody, listenerCt);
         string sessionId = "";
         try
         {
@@ -579,26 +693,26 @@ internal sealed class GatewayServer : IAsyncDisposable
                 sessionId = id.GetString() ?? "";
         }
         catch (JsonException) { }
-        if (sessionId.Length == 0 || sessionId.Length > 128) { await MiniHttp.WriteStatus(s, 400, "Bad Request"); return; }
+        if (sessionId.Length == 0 || sessionId.Length > 128) { await MiniHttp.WriteStatus(s, 400, "Bad Request", "", listenerCt); return; }
         MarkRead(sessionId);
-        await MiniHttp.WriteStatus(s, 204, "No Content");
+        await MiniHttp.WriteStatus(s, 204, "No Content", "", listenerCt);
     }
 
     /// <summary><c>POST /share</c>: stages shared files/text from an iOS Share Extension so the main app can attach them to the most recent chat.</summary>
-    async Task StageShare(NetworkStream s, MiniHttp.Request r)
+    async Task StageShare(NetworkStream s, MiniHttp.Request r, CancellationToken listenerCt)
     {
         if (long.TryParse(r.Header("Content-Length"), out var contentLen) && contentLen > MaxShareBody)
         {
-            await MiniHttp.WriteJson(s, 413, "Payload Too Large", "{\"error\":\"share payload too large\"}");
+            await MiniHttp.WriteJson(s, 413, "Payload Too Large", "{\"error\":\"share payload too large\"}", listenerCt);
             return;
         }
-        var body = await MiniHttp.ReadBody(s, r, MaxShareBody);
+        var body = await MiniHttp.ReadBody(s, r, MaxShareBody, listenerCt);
         string text = "";
         var files = new List<StagedShareFile>();
         try
         {
             using var doc = JsonDocument.Parse(body);
-            if (doc.RootElement.ValueKind != JsonValueKind.Object) { await MiniHttp.WriteStatus(s, 400, "Bad Request"); return; }
+            if (doc.RootElement.ValueKind != JsonValueKind.Object) { await MiniHttp.WriteStatus(s, 400, "Bad Request", "", listenerCt); return; }
             if (doc.RootElement.TryGetProperty("text", out var t) && t.ValueKind == JsonValueKind.String) text = (t.GetString() ?? "").Trim();
             if (doc.RootElement.TryGetProperty("files", out var list) && list.ValueKind == JsonValueKind.Array)
                 foreach (var item in list.EnumerateArray())
@@ -610,11 +724,11 @@ internal sealed class GatewayServer : IAsyncDisposable
                     if (mediaType.Length > 0 && data.Length > 0) files.Add(new StagedShareFile(name, mediaType, data));
                 }
         }
-        catch (JsonException) { await MiniHttp.WriteStatus(s, 400, "Bad Request"); return; }
+        catch (JsonException) { await MiniHttp.WriteStatus(s, 400, "Bad Request", "", listenerCt); return; }
 
         if (text.Length == 0 && files.Count == 0)
         {
-            await MiniHttp.WriteJson(s, 400, "Bad Request", "{\"error\":\"nothing to share\"}");
+            await MiniHttp.WriteJson(s, 400, "Bad Request", "{\"error\":\"nothing to share\"}", listenerCt);
             return;
         }
 
@@ -626,10 +740,10 @@ internal sealed class GatewayServer : IAsyncDisposable
             while (_shares.Count >= MaxStagedShares) _shares.RemoveAt(0);
             _shares.Add(new StagedShare(id, now, text, files));
         }
-        await MiniHttp.WriteJson(s, 201, "Created", JsonSerializer.Serialize(new { id }, Json));
+        await MiniHttp.WriteJson(s, 201, "Created", JsonSerializer.Serialize(new { id }, Json), listenerCt);
     }
 
-    async Task TakeShare(NetworkStream s, string? id)
+    async Task TakeShare(NetworkStream s, string? id, CancellationToken listenerCt)
     {
         StagedShare? found = null;
         var now = DateTime.UtcNow;
@@ -647,7 +761,7 @@ internal sealed class GatewayServer : IAsyncDisposable
         }
         if (found == null)
         {
-            await MiniHttp.WriteStatus(s, id == null ? 204 : 404, id == null ? "No Content" : "Not Found");
+            await MiniHttp.WriteStatus(s, id == null ? 204 : 404, id == null ? "No Content" : "Not Found", "", listenerCt);
             return;
         }
         await MiniHttp.WriteJson(s, 200, "OK", JsonSerializer.Serialize(new
@@ -655,12 +769,12 @@ internal sealed class GatewayServer : IAsyncDisposable
             id = found.Id,
             text = found.Text,
             files = found.Files.Select(f => new { name = f.Name, mediaType = f.MediaType, data = f.Data }).ToArray(),
-        }, Json));
+        }, Json), listenerCt);
     }
 
-    async Task Pair(NetworkStream s, MiniHttp.Request r, DateTime now)
+    async Task Pair(NetworkStream s, MiniHttp.Request r, DateTime now, CancellationToken listenerCt)
     {
-        var body = await MiniHttp.ReadBody(s, r, MaxBody);
+        var body = await MiniHttp.ReadBody(s, r, MaxBody, listenerCt);
         string code = "", name = "";
         try
         {
@@ -670,26 +784,26 @@ internal sealed class GatewayServer : IAsyncDisposable
         }
         catch (JsonException) { }
         var paired = _devices.Redeem(code, name, now);
-        if (paired == null) { await MiniHttp.WriteJson(s, 403, "Forbidden", "{\"error\":\"bad code\"}"); return; }
+        if (paired == null) { await MiniHttp.WriteJson(s, 403, "Forbidden", "{\"error\":\"bad code\"}", listenerCt); return; }
         DevicesChanged();
-        await MiniHttp.WriteJson(s, 200, "OK", JsonSerializer.Serialize(new { token = paired.Value.Token, deviceId = paired.Value.Device.Id }, Json));
+        await MiniHttp.WriteJson(s, 200, "OK", JsonSerializer.Serialize(new { token = paired.Value.Token, deviceId = paired.Value.Device.Id }, Json), listenerCt);
     }
 
-    async Task Static(NetworkStream s, MiniHttp.Request r, string file)
+    async Task Static(NetworkStream s, MiniHttp.Request r, string file, CancellationToken listenerCt)
     {
-        if (!SafeFile.IsMatch(file)) { await MiniHttp.WriteStatus(s, 404, "Not Found"); return; }
+        if (!SafeFile.IsMatch(file)) { await MiniHttp.WriteStatus(s, 404, "Not Found", "", listenerCt); return; }
         var asset = await GetStaticAsset(file);
-        if (asset == null) { await MiniHttp.WriteStatus(s, 404, "Not Found"); return; }
+        if (asset == null) { await MiniHttp.WriteStatus(s, 404, "Not Found", "", listenerCt); return; }
         string common = $"ETag: {asset.ETag}\r\nCache-Control: no-cache\r\nVary: Accept-Encoding\r\n";
         if (ETagMatches(r.Header("If-None-Match"), asset.ETag))
         {
-            await MiniHttp.WriteStatus(s, 304, "Not Modified", common);
+            await MiniHttp.WriteStatus(s, 304, "Not Modified", common, listenerCt);
             return;
         }
         bool gzip = AcceptsGzip(r.Header("Accept-Encoding")) && asset.Gzip.Length < asset.Raw.Length;
         byte[] payload = gzip ? asset.Gzip : asset.Raw;
         string extra = gzip ? common + "Content-Encoding: gzip\r\n" : common;
-        await MiniHttp.WriteBody(s, 200, "OK", asset.ContentType, payload, extra);
+        await MiniHttp.WriteBody(s, 200, "OK", asset.ContentType, payload, extra, listenerCt);
     }
 
     async Task<StaticAsset?> GetStaticAsset(string file)
@@ -752,16 +866,19 @@ internal sealed class GatewayServer : IAsyncDisposable
         return false;
     }
 
-    async Task Events(NetworkStream s, MiniHttp.Request r, PairedDevice device)
+    async Task Events(NetworkStream s, MiniHttp.Request r, PairedDevice device, string? presentedRelayKey, CancellationToken listenerCt)
     {
-        await MiniHttp.WriteUpgrade(s, r.WebSocketKey);
+        if (listenerCt.IsCancellationRequested) return;
+        await MiniHttp.WriteUpgrade(s, r.WebSocketKey, listenerCt);
         using var ws = WebSocket.CreateFromStream(s, new WebSocketCreationOptions { IsServer = true, KeepAliveInterval = TimeSpan.FromSeconds(30) });
-        var conn = new Connection { DeviceId = device.Id, Socket = ws, Cancel = new CancellationTokenSource(), Events = Channel.CreateUnbounded<string>() };
+        using var cancel = CancellationTokenSource.CreateLinkedTokenSource(listenerCt, _stop.Token);
+        var conn = new Connection { DeviceId = device.Id, Socket = ws, Cancel = cancel, Events = Channel.CreateUnbounded<string>() };
+        using var stopCloseReg = listenerCt.Register(() => conn.SetClose(WebSocketCloseStatus.EndpointUnavailable, "gateway moving"));
         if (BeforeRegisterForTests != null) await BeforeRegisterForTests();
         _connections[conn] = 0;
         try
         {
-            if (!await StillPaired(conn)) return;
+            if (!await StillPaired(conn, listenerCt, presentedRelayKey)) return;
             conn.Events.Writer.TryWrite(EventsFrame());
             SubscriberConnected?.Invoke();
             await Pump(ws, conn);
@@ -769,22 +886,35 @@ internal sealed class GatewayServer : IAsyncDisposable
         finally { _connections.TryRemove(conn, out _); }
     }
 
-    async Task Attach(NetworkStream s, MiniHttp.Request r, PairedDevice device, string hostId)
+    async Task Attach(NetworkStream s, MiniHttp.Request r, PairedDevice device, string? presentedRelayKey, string hostId, CancellationToken listenerCt)
     {
         var host = _hostById(hostId);
-        if (host == null || host.HasExited) { await MiniHttp.WriteStatus(s, 404, "Not Found"); return; }
-        if (host.Protocol < 4) { await MiniHttp.WriteJson(s, 409, "Conflict", "{\"error\":\"restart from the desktop to open here\"}"); return; }
+        if (host == null || host.HasExited) { await MiniHttp.WriteStatus(s, 404, "Not Found", "", listenerCt); return; }
+        if (host.Protocol < 4) { await MiniHttp.WriteJson(s, 409, "Conflict", "{\"error\":\"restart from the desktop to open here\"}", listenerCt); return; }
+        if (listenerCt.IsCancellationRequested) return;
         long after = r.Query.TryGetValue("after", out var a) && long.TryParse(a, out var parsed) ? parsed : 0;
-        await MiniHttp.WriteUpgrade(s, r.WebSocketKey);
+        await MiniHttp.WriteUpgrade(s, r.WebSocketKey, listenerCt);
         using var ws = WebSocket.CreateFromStream(s, new WebSocketCreationOptions { IsServer = true, KeepAliveInterval = TimeSpan.FromSeconds(30) });
-        var conn = new Connection { DeviceId = device.Id, Socket = ws, Cancel = new CancellationTokenSource() };
+        using var cancel = CancellationTokenSource.CreateLinkedTokenSource(listenerCt, _stop.Token);
+        var conn = new Connection { DeviceId = device.Id, Socket = ws, Cancel = cancel };
+        using var stopCloseReg = listenerCt.Register(() => conn.SetClose(WebSocketCloseStatus.EndpointUnavailable, "gateway moving"));
         if (BeforeRegisterForTests != null) await BeforeRegisterForTests();
         _connections[conn] = 0;
         try
         {
-            if (!await StillPaired(conn)) return;
-            using var linked = CancellationTokenSource.CreateLinkedTokenSource(conn.Cancel.Token, _stop.Token);
-            await AttachRelay.RunAsync(ws, host, after, linked.Token);
+            if (!await StillPaired(conn, listenerCt, presentedRelayKey)) return;
+            await AttachRelay.RunAsync(ws, host, after, conn.Cancel.Token, () =>
+            {
+                var fallback = _stop.IsCancellationRequested
+                    ? (WebSocketCloseStatus.EndpointUnavailable, "gateway stopping")
+                    : (WebSocketCloseStatus.NormalClosure, "relay ended");
+                return conn.CloseReasonOr(fallback.Item1, fallback.Item2);
+            });
+        }
+        catch (OperationCanceledException)
+        {
+            var (status, reason) = conn.CloseReasonOr(WebSocketCloseStatus.EndpointUnavailable, "gateway moving");
+            await CloseAsync(ws, status, reason);
         }
         catch (WebSocketException) { await CloseAsync(ws, WebSocketCloseStatus.EndpointUnavailable, "host unreachable"); }
         finally { _connections.TryRemove(conn, out _); }
@@ -793,13 +923,24 @@ internal sealed class GatewayServer : IAsyncDisposable
     /// <summary>Test seam: runs after a socket is authenticated and before it is registered, where a revoke used to slip through.</summary>
     internal Func<Task>? BeforeRegisterForTests;
 
-    /// <summary>A revoke between authentication and registration would miss this socket; checked again once it is registered.</summary>
-    async Task<bool> StillPaired(Connection conn)
+    /// <summary>A revoke, relay-key rotation, or mobile-listener stop between authentication and registration would miss this socket; checked again once it is registered.</summary>
+    async Task<bool> StillPaired(Connection conn, CancellationToken listenerCt, string? presentedRelayKey)
     {
-        bool paired = conn.DeviceId == RelayDeviceId || _devices.Devices.Any(d => d.Id == conn.DeviceId);
-        if (paired && !conn.Cancel.IsCancellationRequested) return true;
-        await CloseAsync(conn.Socket, (WebSocketCloseStatus)RevokedClose, "revoked");
-        return false;
+        bool paired = conn.DeviceId == RelayDeviceId
+            ? KeyMatches(presentedRelayKey ?? "", _relayKey)
+            : _devices.Devices.Any(d => d.Id == conn.DeviceId);
+        if (!paired)
+        {
+            await CloseAsync(conn.Socket, (WebSocketCloseStatus)RevokedClose, "revoked");
+            return false;
+        }
+        if (listenerCt.IsCancellationRequested || conn.Cancel.IsCancellationRequested)
+        {
+            var (status, reason) = conn.CloseReasonOr(WebSocketCloseStatus.EndpointUnavailable, "gateway moving");
+            await CloseAsync(conn.Socket, status, reason);
+            return false;
+        }
+        return true;
     }
 
     IReadOnlyList<PhonePage> ConfiguredPages()
@@ -822,23 +963,15 @@ internal sealed class GatewayServer : IAsyncDisposable
         presented.Length > 0 && expected.Length > 0 &&
         CryptographicOperations.FixedTimeEquals(Encoding.UTF8.GetBytes(presented), Encoding.UTF8.GetBytes(expected));
 
+    static bool RemoteIsLoopback(EndPoint? remote)
+    {
+        if (remote is not IPEndPoint ep) return false;
+        var addr = ep.Address.IsIPv4MappedToIPv6 ? ep.Address.MapToIPv4() : ep.Address;
+        return IPAddress.IsLoopback(addr);
+    }
+
     /// <summary>Caddy on the relay adds this; nothing on the LAN does.</summary>
     internal static bool Forwarded(MiniHttp.Request r) => r.Header("X-Forwarded-For").Length > 0;
-
-    static readonly Regex Nonce = new(@"^[0-9a-fA-F]{16,64}$", RegexOptions.Compiled);
-
-    /// <summary>
-    /// Proves this gateway holds the relay key without being shown it: the phone sends a fresh nonce
-    /// and checks the HMAC itself, so on a strange network it never hands the key to whoever answers
-    /// at the address it remembers. 404 when no relay key is configured.
-    /// </summary>
-    async Task Identity(NetworkStream s, MiniHttp.Request r)
-    {
-        // Only the LAN side answers: through the relay this would be an oracle a hostile LAN peer could forward the phone's nonce to.
-        if (_relayKey.Length == 0 || Forwarded(r)) { await MiniHttp.WriteStatus(s, 404, "Not Found"); return; }
-        if (!r.Query.TryGetValue("nonce", out var nonce) || !Nonce.IsMatch(nonce)) { await MiniHttp.WriteStatus(s, 400, "Bad Request"); return; }
-        await MiniHttp.WriteJson(s, 200, "OK", JsonSerializer.Serialize(new { proof = Proof(nonce, _relayKey) }, Json));
-    }
 
     /// <summary>Lower-case hex HMAC-SHA256 of the nonce under the key; the phone computes the same.</summary>
     internal static string Proof(string nonce, string key) =>
@@ -862,12 +995,12 @@ internal sealed class GatewayServer : IAsyncDisposable
     }
 
     /// <summary>A page may only open sockets to the host it was served from; behind the relay that host speaks https, which the proxy says so in X-Forwarded-Proto.</summary>
-    internal static bool OriginAllowed(MiniHttp.Request r)
+    internal static bool OriginAllowed(MiniHttp.Request r, bool fromRelay = false)
     {
         string origin = r.Header("Origin");
         if (origin.Length == 0) return true;
         string proto = r.Header("X-Forwarded-Proto");
-        string scheme = proto.Length > 0 ? proto : "http";
+        string scheme = proto.Length > 0 ? proto : (fromRelay ? "https" : "http");
         return string.Equals(origin, scheme + "://" + r.Header("Host"), StringComparison.OrdinalIgnoreCase);
     }
 
@@ -883,11 +1016,20 @@ internal sealed class GatewayServer : IAsyncDisposable
 
     public async ValueTask DisposeAsync()
     {
+        foreach (var c in _connections.Keys)
+        {
+            c.SetClose(WebSocketCloseStatus.EndpointUnavailable, "gateway stopping");
+            try { c.Cancel.Cancel(); } catch (ObjectDisposedException) { }
+        }
+        _mobileStop?.Cancel();
         _stop.Cancel();
         try { _listener?.Stop(); } catch { }
+        try { _relayListener?.Stop(); } catch { }
         try { _desktopListener?.Stop(); } catch { }
-        foreach (var c in _connections.Keys) { c.Cancel.Cancel(); await CloseAsync(c.Socket, WebSocketCloseStatus.EndpointUnavailable, "gateway stopping"); }
         if (_accept != null) { try { await _accept; } catch { } }
+        if (_relayAccept != null) { try { await _relayAccept; } catch { } }
         if (_desktopAccept != null) { try { await _desktopAccept; } catch { } }
+        Port = 0;
+        RelayPort = 0;
     }
 }

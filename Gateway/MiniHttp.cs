@@ -12,6 +12,12 @@ namespace SessionDeck.Gateway;
 internal static class MiniHttp
 {
     const string WebSocketGuid = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+    const int MaxHead = 65536;
+    const int HeadChunk = 4096;
+    const int BodyChunk = 16 * 1024;
+    public static readonly TimeSpan HeadTimeout = TimeSpan.FromSeconds(10);
+    public static readonly TimeSpan BodyTimeout = TimeSpan.FromSeconds(15);
+    public static readonly TimeSpan WriteTimeout = TimeSpan.FromSeconds(15);
 
     public sealed record Request(string Method, string Path, string Target, Dictionary<string, string> Headers, Dictionary<string, string> Query, byte[] Leftover)
     {
@@ -20,24 +26,34 @@ internal static class MiniHttp
         public bool IsWebSocketUpgrade => WebSocketKey.Length > 0;
     }
 
-    public static async Task<(string? Head, byte[] Leftover)> ReadHead(NetworkStream s)
+    public static async Task<(string? Head, byte[] Leftover)> ReadHead(NetworkStream s, CancellationToken ct = default, TimeSpan? timeout = null)
     {
-        var buf = new byte[65536];
-        int len = 0;
-        while (len < buf.Length)
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        deadline.CancelAfter(timeout ?? HeadTimeout);
+        using var ms = new System.IO.MemoryStream(HeadChunk);
+        var chunk = new byte[HeadChunk];
+        while (ms.Length < MaxHead)
         {
-            int n = await s.ReadAsync(buf.AsMemory(len));
+            int want = Math.Min(chunk.Length, MaxHead - (int)ms.Length);
+            int n = await s.ReadAsync(chunk.AsMemory(0, want), deadline.Token);
             if (n <= 0) return (null, Array.Empty<byte>());
-            len += n;
-            int at = buf.AsSpan(0, len).IndexOf("\r\n\r\n"u8);
-            if (at >= 0) return (Encoding.ASCII.GetString(buf, 0, at), buf.AsSpan(at + 4, len - at - 4).ToArray());
+            int scanFrom = Math.Max(0, (int)ms.Length - 3);
+            ms.Write(chunk, 0, n);
+            var buf = ms.GetBuffer();
+            int len = (int)ms.Length;
+            int rel = buf.AsSpan(scanFrom, len - scanFrom).IndexOf("\r\n\r\n"u8);
+            if (rel >= 0)
+            {
+                int at = scanFrom + rel;
+                return (Encoding.ASCII.GetString(buf, 0, at), buf.AsSpan(at + 4, len - at - 4).ToArray());
+            }
         }
         return (null, Array.Empty<byte>());
     }
 
-    public static async Task<Request?> ReadRequest(NetworkStream s)
+    public static async Task<Request?> ReadRequest(NetworkStream s, CancellationToken ct = default, TimeSpan? timeout = null)
     {
-        var (head, leftover) = await ReadHead(s);
+        var (head, leftover) = await ReadHead(s, ct, timeout);
         if (head == null) return null;
         return Parse(head, leftover);
     }
@@ -73,41 +89,56 @@ internal static class MiniHttp
         return d;
     }
 
-    /// <summary>The body of a request whose head has been read: what came with the head plus the rest of Content-Length, capped.</summary>
-    public static async Task<byte[]> ReadBody(NetworkStream s, Request r, int maxBytes)
+    /// <summary>The body of a request whose head has been read: what came with the head plus the rest of Content-Length, capped and read incrementally.</summary>
+    public static async Task<byte[]> ReadBody(NetworkStream s, Request r, int maxBytes, CancellationToken ct = default, TimeSpan? timeout = null)
     {
-        int length = int.TryParse(r.Header("Content-Length"), out var l) ? Math.Clamp(l, 0, maxBytes) : 0;
-        var body = new byte[length];
+        int length = long.TryParse(r.Header("Content-Length").Trim(), out var l) ? (int)Math.Clamp(l, 0, maxBytes) : 0;
+        if (length == 0) return Array.Empty<byte>();
         int have = Math.Min(r.Leftover.Length, length);
-        Array.Copy(r.Leftover, body, have);
-        while (have < length)
+        using var ms = new System.IO.MemoryStream(Math.Min(length, BodyChunk));
+        if (have > 0) ms.Write(r.Leftover, 0, have);
+        if (ms.Length < length)
         {
-            int n = await s.ReadAsync(body.AsMemory(have));
-            if (n <= 0) break;
-            have += n;
+            using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            deadline.CancelAfter(timeout ?? BodyTimeout);
+            var chunk = new byte[Math.Min(BodyChunk, length - (int)ms.Length)];
+            while (ms.Length < length)
+            {
+                int want = Math.Min(chunk.Length, length - (int)ms.Length);
+                int n = await s.ReadAsync(chunk.AsMemory(0, want), deadline.Token);
+                if (n <= 0) throw new System.IO.EndOfStreamException("truncated request body");
+                ms.Write(chunk, 0, n);
+            }
         }
-        return have == length ? body : body[..have];
+        return ms.ToArray();
     }
 
     public static string AcceptKey(string key) =>
         Convert.ToBase64String(SHA1.HashData(Encoding.ASCII.GetBytes(key + WebSocketGuid)));
 
-    public static Task WriteAscii(NetworkStream s, string text) => s.WriteAsync(Encoding.ASCII.GetBytes(text)).AsTask();
-
-    public static Task WriteStatus(NetworkStream s, int status, string reason, string extraHeaders = "") =>
-        WriteAscii(s, status == 304
-            ? $"HTTP/1.1 {status} {reason}\r\n{extraHeaders}Connection: close\r\n\r\n"
-            : $"HTTP/1.1 {status} {reason}\r\n{extraHeaders}Content-Length: 0\r\nConnection: close\r\n\r\n");
-
-    public static async Task WriteBody(NetworkStream s, int status, string reason, string contentType, byte[] body, string extraHeaders = "")
+    public static async Task WriteAscii(NetworkStream s, string text, CancellationToken ct = default)
     {
-        await WriteAscii(s, $"HTTP/1.1 {status} {reason}\r\nContent-Type: {contentType}\r\n{extraHeaders}Content-Length: {body.Length}\r\nConnection: close\r\n\r\n");
-        await s.WriteAsync(body);
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        deadline.CancelAfter(WriteTimeout);
+        await s.WriteAsync(Encoding.ASCII.GetBytes(text), deadline.Token);
     }
 
-    public static Task WriteJson(NetworkStream s, int status, string reason, string json) =>
-        WriteBody(s, status, reason, "application/json", Encoding.UTF8.GetBytes(json));
+    public static Task WriteStatus(NetworkStream s, int status, string reason, string extraHeaders = "", CancellationToken ct = default) =>
+        WriteAscii(s, status == 304
+            ? $"HTTP/1.1 {status} {reason}\r\n{extraHeaders}Connection: close\r\n\r\n"
+            : $"HTTP/1.1 {status} {reason}\r\n{extraHeaders}Content-Length: 0\r\nConnection: close\r\n\r\n", ct);
 
-    public static Task WriteUpgrade(NetworkStream s, string key) =>
-        WriteAscii(s, $"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {AcceptKey(key)}\r\n\r\n");
+    public static async Task WriteBody(NetworkStream s, int status, string reason, string contentType, byte[] body, string extraHeaders = "", CancellationToken ct = default)
+    {
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        deadline.CancelAfter(WriteTimeout);
+        await s.WriteAsync(Encoding.ASCII.GetBytes($"HTTP/1.1 {status} {reason}\r\nContent-Type: {contentType}\r\n{extraHeaders}Content-Length: {body.Length}\r\nConnection: close\r\n\r\n"), deadline.Token);
+        await s.WriteAsync(body, deadline.Token);
+    }
+
+    public static Task WriteJson(NetworkStream s, int status, string reason, string json, CancellationToken ct = default) =>
+        WriteBody(s, status, reason, "application/json", Encoding.UTF8.GetBytes(json), "", ct);
+
+    public static Task WriteUpgrade(NetworkStream s, string key, CancellationToken ct = default) =>
+        WriteAscii(s, $"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {AcceptKey(key)}\r\n\r\n", ct);
 }

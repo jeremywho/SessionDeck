@@ -23,21 +23,50 @@ internal static class AttachRelay
     public static Uri HostUri(HostRecord host, long after) =>
         new($"ws://127.0.0.1:{host.Port}/attach?token={Uri.EscapeDataString(host.Token)}&after={Math.Max(0, after)}&passive=1");
 
-    public static Task RunAsync(WebSocket phone, HostRecord host, long after, CancellationToken ct) =>
-        RunAsync(phone, host, after, ct, DefaultMaxChatSnapshotBytes);
+    public static Task RunAsync(WebSocket phone, HostRecord host, long after, CancellationToken ct, Func<(WebSocketCloseStatus Status, string Reason)>? closeReason = null) =>
+        RunAsync(phone, host, after, ct, DefaultMaxChatSnapshotBytes, closeReason);
 
-    internal static async Task RunAsync(WebSocket phone, HostRecord host, long after, CancellationToken ct, int maxChatSnapshotBytes)
+    internal static async Task RunAsync(WebSocket phone, HostRecord host, long after, CancellationToken ct, int maxChatSnapshotBytes, Func<(WebSocketCloseStatus Status, string Reason)>? closeReason = null)
     {
         using var hostWs = new ClientWebSocket();
         await hostWs.ConnectAsync(HostUri(host, after), ct);
-        var toPhone = PumpHostToPhone(hostWs, phone, Math.Max(0, after), maxChatSnapshotBytes, ct);
-        var toHost = Pump(phone, hostWs, forwardAll: false, ct);
-        await Task.WhenAny(toPhone, toHost);
+        using var pumpCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        var phoneWrite = new SemaphoreSlim(1, 1);
+        var hostWrite = new SemaphoreSlim(1, 1);
+        var cancelTcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var cancelReg = ct.Register(() => cancelTcs.TrySetResult());
+        var toPhone = PumpHostToPhone(hostWs, phone, Math.Max(0, after), maxChatSnapshotBytes, phoneWrite, pumpCts.Token);
+        var toHost = Pump(phone, hostWs, forwardAll: false, hostWrite, pumpCts.Token);
+        await Task.WhenAny(toPhone, toHost, cancelTcs.Task);
+        pumpCts.Cancel();
+        var (phoneStatus, phoneReason) = closeReason?.Invoke() ?? (WebSocketCloseStatus.NormalClosure, "relay ended");
         // Closing our side makes the peer answer with its own Close, which ends the other pump's
         // receive; cancelling that receive instead would abort the socket before the frame went out.
-        await CloseQuietly(phone, "relay ended");
-        await CloseQuietly(hostWs, "relay ended");
-        await Task.WhenAny(Task.WhenAll(toPhone, toHost), Task.Delay(TimeSpan.FromSeconds(2), CancellationToken.None));
+        if (await phoneWrite.WaitAsync(TimeSpan.FromSeconds(2)))
+        {
+            try { await CloseQuietly(phone, phoneStatus, phoneReason); }
+            finally { phoneWrite.Release(); }
+        }
+        else
+        {
+            try { phone.Abort(); } catch { }
+        }
+        if (await hostWrite.WaitAsync(TimeSpan.FromSeconds(2)))
+        {
+            try { await CloseQuietly(hostWs, WebSocketCloseStatus.NormalClosure, "relay ended"); }
+            finally { hostWrite.Release(); }
+        }
+        else
+        {
+            try { hostWs.Abort(); } catch { }
+        }
+        var drained = Task.WhenAll(toPhone, toHost);
+        if (await Task.WhenAny(drained, Task.Delay(TimeSpan.FromSeconds(2), CancellationToken.None)) != drained)
+        {
+            try { phone.Abort(); } catch { }
+            try { hostWs.Abort(); } catch { }
+            await Task.WhenAny(drained, Task.Delay(TimeSpan.FromSeconds(1), CancellationToken.None));
+        }
     }
 
     /// <summary>Whether a message from the phone may reach the host: a well-formed <c>input</c> or a chat request; never <c>resize</c> or <c>kill</c>.</summary>
@@ -58,7 +87,19 @@ internal static class AttachRelay
         catch (JsonException) { return false; }
     }
 
-    static async Task PumpHostToPhone(WebSocket from, WebSocket to, long requestedAfter, int maxChatSnapshotBytes, CancellationToken ct)
+    static async Task SendGuarded(WebSocket to, ReadOnlyMemory<byte> payload, WebSocketMessageType type, SemaphoreSlim gate, CancellationToken ct)
+    {
+        await gate.WaitAsync(ct);
+        try
+        {
+            if (ct.IsCancellationRequested || to.State != WebSocketState.Open) return;
+            using var writeTimeout = new CancellationTokenSource(MiniHttp.WriteTimeout);
+            await to.SendAsync(payload, type, true, writeTimeout.Token);
+        }
+        finally { gate.Release(); }
+    }
+
+    static async Task PumpHostToPhone(WebSocket from, WebSocket to, long requestedAfter, int maxChatSnapshotBytes, SemaphoreSlim phoneWrite, CancellationToken ct)
     {
         var buf = new byte[32 * 1024];
         var msg = new MemoryStream();
@@ -71,10 +112,11 @@ internal static class AttachRelay
                 msg.SetLength(0);
                 do
                 {
-                    r = await from.ReceiveAsync(buf, ct);
+                    r = await from.ReceiveAsync(buf, CancellationToken.None);
                     if (r.MessageType == WebSocketMessageType.Close) return;
                     msg.Write(buf, 0, r.Count);
                 } while (!r.EndOfMessage);
+                if (ct.IsCancellationRequested) return;
                 var bytes = msg.ToArray();
                 if (to.State != WebSocketState.Open) return;
 
@@ -84,12 +126,12 @@ internal static class AttachRelay
                     {
                         var (header, body) = TrimChatSnapshot(pending.HeaderBytes, pending.Start, pending.End, bytes, maxChatSnapshotBytes);
                         pending = null;
-                        await to.SendAsync(header, WebSocketMessageType.Text, true, ct);
+                        await SendGuarded(to, header, WebSocketMessageType.Text, phoneWrite, ct);
                         if (to.State != WebSocketState.Open) return;
-                        await to.SendAsync(body, WebSocketMessageType.Binary, true, ct);
+                        await SendGuarded(to, body, WebSocketMessageType.Binary, phoneWrite, ct);
                         continue;
                     }
-                    await to.SendAsync(pending.HeaderBytes, WebSocketMessageType.Text, true, ct);
+                    await SendGuarded(to, pending.HeaderBytes, WebSocketMessageType.Text, phoneWrite, ct);
                     pending = null;
                     if (to.State != WebSocketState.Open) return;
                 }
@@ -101,17 +143,18 @@ internal static class AttachRelay
                     continue;
                 }
 
-                await to.SendAsync(bytes, r.MessageType, true, ct);
+                await SendGuarded(to, bytes, r.MessageType, phoneWrite, ct);
             }
         }
         catch (OperationCanceledException) { }
         catch (WebSocketException) { }
         catch (IOException) { }
+        catch (ObjectDisposedException) { }
         finally
         {
             if (pending != null && to.State == WebSocketState.Open && !ct.IsCancellationRequested)
             {
-                try { await to.SendAsync(pending.HeaderBytes, WebSocketMessageType.Text, true, ct); } catch { }
+                try { await SendGuarded(to, pending.HeaderBytes, WebSocketMessageType.Text, phoneWrite, ct); } catch { }
             }
         }
     }
@@ -226,7 +269,7 @@ internal static class AttachRelay
         catch (JsonException) { return false; }
     }
 
-    static async Task Pump(WebSocket from, WebSocket to, bool forwardAll, CancellationToken ct)
+    static async Task Pump(WebSocket from, WebSocket to, bool forwardAll, SemaphoreSlim toWrite, CancellationToken ct)
     {
         var buf = new byte[32 * 1024];
         var msg = new MemoryStream();
@@ -238,27 +281,29 @@ internal static class AttachRelay
                 msg.SetLength(0);
                 do
                 {
-                    r = await from.ReceiveAsync(buf, ct);
+                    r = await from.ReceiveAsync(buf, CancellationToken.None);
                     if (r.MessageType == WebSocketMessageType.Close) return;
                     msg.Write(buf, 0, r.Count);
                 } while (!r.EndOfMessage);
+                if (ct.IsCancellationRequested) return;
                 var bytes = msg.ToArray();
                 if (!forwardAll && !AllowedTowardHost(bytes, r.MessageType)) continue;
                 if (to.State != WebSocketState.Open) return;
-                await to.SendAsync(bytes, r.MessageType, true, ct);
+                await SendGuarded(to, bytes, r.MessageType, toWrite, ct);
             }
         }
         catch (OperationCanceledException) { }
         catch (WebSocketException) { }
         catch (IOException) { }
+        catch (ObjectDisposedException) { }
     }
 
-    static async Task CloseQuietly(WebSocket ws, string reason)
+    static async Task CloseQuietly(WebSocket ws, WebSocketCloseStatus status, string reason)
     {
         try
         {
             if (ws.State is WebSocketState.Open or WebSocketState.CloseReceived)
-                await ws.CloseOutputAsync(WebSocketCloseStatus.NormalClosure, reason, new CancellationTokenSource(TimeSpan.FromSeconds(2)).Token);
+                await ws.CloseOutputAsync(status, reason, new CancellationTokenSource(TimeSpan.FromSeconds(2)).Token);
         }
         catch { }
     }

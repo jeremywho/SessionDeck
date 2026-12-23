@@ -269,7 +269,7 @@ pub fn start_relay(settings: &Settings, gateway_port: u16, data_dir: &Path, on_s
         gateway_port,
         data_dir,
         Arc::new(relay_tunnel::start_ssh),
-        relay_tunnel::http_probe(&relay.public_url, &relay.key),
+        relay_tunnel::http_probe(&relay.public_url),
         publish,
     ))
 }
@@ -318,7 +318,8 @@ impl MobileSide {
         }
         let port = self.server.port();
         (self.write_record)(port, self.server.desktop_port());
-        if port == 0 {
+        let relay_port = self.server.relay_port();
+        if port == 0 || relay_port == 0 {
             return;
         }
         let (status, server) = (self.status.clone(), Arc::downgrade(&self.server));
@@ -328,7 +329,7 @@ impl MobileSide {
                 server.relay_changed(Some(&s));
             }
         });
-        if let Some(relay) = (self.start_relay)(settings, port, publish) {
+        if let Some(relay) = (self.start_relay)(settings, relay_port, publish) {
             let stop = Cancel::new();
             let (r, c) = (relay.clone(), stop.clone());
             let task = tokio::spawn(async move { r.run(&c).await });

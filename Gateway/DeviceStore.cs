@@ -16,6 +16,7 @@ internal sealed record PairedDevice(string Id, string Name, string TokenHash, Da
 internal sealed class DeviceStore
 {
     const string CodeAlphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+    const int MaxPairAttempts = 5;
     static readonly TimeSpan CodeLifetime = TimeSpan.FromMinutes(5);
     static readonly TimeSpan LastSeenWriteInterval = TimeSpan.FromMinutes(1);
     static readonly JsonSerializerOptions Json = new() { WriteIndented = true };
@@ -25,6 +26,7 @@ internal sealed class DeviceStore
     List<PairedDevice> _devices;
     string? _code;
     DateTime _codeIssuedUtc;
+    int _failedAttempts;
 
     public DeviceStore(string path)
     {
@@ -44,6 +46,7 @@ internal sealed class DeviceStore
         {
             _code = new string(chars);
             _codeIssuedUtc = nowUtc;
+            _failedAttempts = 0;
             return _code;
         }
     }
@@ -54,7 +57,25 @@ internal sealed class DeviceStore
     {
         lock (_gate)
         {
-            if (_code == null || nowUtc - _codeIssuedUtc > CodeLifetime || !string.Equals(code.Trim(), _code, StringComparison.OrdinalIgnoreCase)) return null;
+            if (_code == null) return null;
+            if (nowUtc - _codeIssuedUtc > CodeLifetime)
+            {
+                _code = null;
+                _failedAttempts = 0;
+                return null;
+            }
+            byte[] candidate = Encoding.UTF8.GetBytes(code.Trim().ToUpperInvariant());
+            byte[] expected = Encoding.ASCII.GetBytes(_code);
+            if (!CryptographicOperations.FixedTimeEquals(candidate, expected))
+            {
+                if (++_failedAttempts >= MaxPairAttempts)
+                {
+                    _code = null;
+                    _failedAttempts = 0;
+                }
+                return null;
+            }
+            _failedAttempts = 0;
             string token = Convert.ToHexString(RandomNumberGenerator.GetBytes(32)).ToLowerInvariant();
             var device = new PairedDevice(Guid.NewGuid().ToString("N")[..12], string.IsNullOrWhiteSpace(deviceName) ? "Phone" : deviceName.Trim(), Hash(token), nowUtc, nowUtc);
             _devices.Add(device);

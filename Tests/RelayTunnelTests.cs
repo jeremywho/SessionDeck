@@ -14,6 +14,7 @@ public class RelayTunnelTests : IDisposable
     {
         Directory.CreateDirectory(_dir);
         File.WriteAllText(Path.Combine(_dir, RelayTunnel.KeyFileName), "");
+        File.WriteAllText(Path.Combine(_dir, RelayTunnel.KnownHostsFileName), "[0a.gg]:2222 ssh-ed25519 AAAA\n");
     }
 
     public void Dispose() { try { Directory.Delete(_dir, true); } catch { } }
@@ -53,7 +54,7 @@ public class RelayTunnelTests : IDisposable
         Assert.Equal(new[]
         {
             "-F", "none", "-N", "-T", "-C", "-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes", "-o", "ExitOnForwardFailure=yes",
-            "-o", "ServerAliveInterval=20", "-o", "ServerAliveCountMax=3", "-o", "StrictHostKeyChecking=accept-new",
+            "-o", "ServerAliveInterval=20", "-o", "ServerAliveCountMax=3", "-o", "StrictHostKeyChecking=yes",
             "-o", @"UserKnownHostsFile=C:\d\relay_known_hosts", "-i", @"C:\d\relay_ed25519", "-p", "2222",
             "-R", "127.0.0.1:8103:127.0.0.1:7420", "sdtunnel@0a.gg",
         }, args);
@@ -106,7 +107,11 @@ public class RelayTunnelTests : IDisposable
         string? trouble = "503 from caddy";
         var child = new FakeChild();
         using var cts = new CancellationTokenSource();
-        var tunnel = Tunnel(_ => child, probe: _ => Task.FromResult<string?>(Volatile.Read(ref trouble)), probeEvery: TimeSpan.FromMilliseconds(10));
+        var tunnel = new RelayTunnel(new RelaySettings(), 7420, _dir,
+            args => { _starts.Add(args); return child; },
+            _ => Task.FromResult<string?>(Volatile.Read(ref trouble)),
+            s => { lock (_statuses) _statuses.Add(s); },
+            probeEvery: TimeSpan.FromMilliseconds(10), maxProbeFailures: 100);
         var run = tunnel.RunAsync(cts.Token);
         await Until(() => Last.State == "down" && Last.Reason == "503 from caddy");
         Assert.Single(_starts);
@@ -127,6 +132,38 @@ public class RelayTunnelTests : IDisposable
         await tunnel.RunAsync(CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(5));
         Assert.Empty(_starts);
         Assert.Equal(("down", "no key file"), (Last.State, Last.Reason));
+    }
+
+    [Fact]
+    public async Task A_missing_known_hosts_file_is_terminal_before_any_child()
+    {
+        File.Delete(Path.Combine(_dir, RelayTunnel.KnownHostsFileName));
+        var tunnel = Tunnel(_ => new FakeChild());
+        await tunnel.RunAsync(CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Empty(_starts);
+        Assert.Equal(("down", "no known_hosts file"), (Last.State, Last.Reason));
+    }
+
+    [Fact]
+    public async Task Repeated_probe_failures_kill_and_restart_the_tunnel()
+    {
+        var first = new FakeChild();
+        var second = new FakeChild();
+        var children = new Queue<FakeChild>(new[] { first, second });
+        string? trouble = "502 from caddy";
+        using var cts = new CancellationTokenSource();
+        var tunnel = new RelayTunnel(new RelaySettings(), 7420, _dir,
+            args => { _starts.Add(args); return children.Count > 0 ? children.Dequeue() : new FakeChild(); },
+            _ => Task.FromResult<string?>(Volatile.Read(ref trouble)),
+            s => { lock (_statuses) _statuses.Add(s); },
+            backoff: _ => TimeSpan.FromMilliseconds(5), probeEvery: TimeSpan.FromMilliseconds(10), retryEvery: TimeSpan.FromMilliseconds(10), maxProbeFailures: 3);
+        var run = tunnel.RunAsync(cts.Token);
+        await Until(() => _starts.Count >= 2);
+        Assert.True(first.Killed);
+        Volatile.Write(ref trouble, null);
+        await Until(() => Last.State == "connected");
+        cts.Cancel();
+        await run.WaitAsync(TimeSpan.FromSeconds(5));
     }
 
     [Fact]
@@ -167,7 +204,7 @@ public class RelayTunnelTests : IDisposable
         var tunnel = new RelayTunnel(new RelaySettings(), 7420, _dir, _ => child,
             _ => { Interlocked.Increment(ref probes); return Task.FromResult<string?>(Volatile.Read(ref trouble)); },
             s => { lock (_statuses) _statuses.Add(s); },
-            probeEvery: TimeSpan.FromSeconds(10), retryEvery: TimeSpan.FromMilliseconds(20));
+            probeEvery: TimeSpan.FromSeconds(10), retryEvery: TimeSpan.FromMilliseconds(20), maxProbeFailures: 100);
         var run = tunnel.RunAsync(cts.Token);
         await Until(() => Volatile.Read(ref probes) >= 4);
         Volatile.Write(ref trouble, null);
@@ -180,11 +217,68 @@ public class RelayTunnelTests : IDisposable
     }
 
     [Fact]
-    public async Task A_bad_public_url_is_a_probe_failure_not_an_exception()
+    public async Task A_bad_or_non_https_public_url_is_a_probe_failure_not_an_exception()
     {
-        var probe = RelayTunnel.HttpProbe("sessiondeck.0a.gg", "k");
+        var probe = RelayTunnel.HttpProbe("sessiondeck.0a.gg");
         Assert.Contains("sessiondeck.0a.gg", await probe(CancellationToken.None));
-        Assert.Contains("not an http(s) address", await RelayTunnel.HttpProbe("ftp://x", "k")(CancellationToken.None));
+        Assert.Contains("must use https", await RelayTunnel.HttpProbe("http://sessiondeck.0a.gg")(CancellationToken.None));
+        Assert.Contains("must use https", await RelayTunnel.HttpProbe("ftp://x")(CancellationToken.None));
+        Assert.Contains("must use https", await RelayTunnel.HttpProbe("https://user:pass@sessiondeck.0a.gg")(CancellationToken.None));
+        Assert.Contains("must use https", await RelayTunnel.HttpProbe("https://")(CancellationToken.None));
+        Assert.Contains("must use https", await RelayTunnel.HttpProbe("https:")(CancellationToken.None));
+        Assert.Contains("must use https", await RelayTunnel.HttpProbe("https://sessiondeck.0a.gg?q=1")(CancellationToken.None));
+        Assert.Contains("must use https", await RelayTunnel.HttpProbe("https://sessiondeck.0a.gg#frag")(CancellationToken.None));
+
+        var badSettings = new RelaySettings { PublicUrl = "http://sessiondeck.0a.gg" };
+        var tunnel = new RelayTunnel(badSettings, 7420, _dir, args => { _starts.Add(args); return new FakeChild(); },
+            _ => Task.FromResult<string?>(null), s => { lock (_statuses) _statuses.Add(s); });
+        await tunnel.RunAsync(CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Empty(_starts);
+        Assert.Equal("down", Last.State);
+        Assert.Contains("must use https", Last.Reason);
+    }
+
+    [Fact]
+    public async Task The_probe_asks_health_without_auth_never_follows_redirects_and_only_204_is_up()
+    {
+        using var listener = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0);
+        listener.Start();
+        int port = ((System.Net.IPEndPoint)listener.LocalEndpoint).Port;
+
+        using var redirectTarget = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0);
+        redirectTarget.Start();
+        int redirectPort = ((System.Net.IPEndPoint)redirectTarget.LocalEndpoint).Port;
+        bool targetHit = false;
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                using var tcp = await redirectTarget.AcceptTcpClientAsync();
+                Volatile.Write(ref targetHit, true);
+                await MiniHttp.WriteStatus(tcp.GetStream(), 204, "No Content");
+            }
+            catch { }
+        });
+
+        var seen = new List<(string Path, string Auth)>();
+        var serverTask = Task.Run(async () =>
+        {
+            foreach (var (status, extra) in new[] { (204, ""), (503, ""), (308, $"Location: http://127.0.0.1:{redirectPort}/health\r\n") })
+            {
+                using var tcp = await listener.AcceptTcpClientAsync();
+                var r = (await MiniHttp.ReadRequest(tcp.GetStream()))!;
+                seen.Add((r.Path, r.Header("Authorization")));
+                await MiniHttp.WriteStatus(tcp.GetStream(), status, "X", extra);
+            }
+        });
+
+        var probe = RelayTunnel.ProbeUri(new Uri($"http://127.0.0.1:{port}/health"));
+        Assert.Null(await probe(CancellationToken.None));
+        Assert.Equal("503 from 127.0.0.1", await probe(CancellationToken.None));
+        Assert.Equal("308 from 127.0.0.1", await probe(CancellationToken.None));
+        await serverTask.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(("/health", ""), seen[0]);
+        Assert.False(Volatile.Read(ref targetHit));
     }
 
     [Fact]

@@ -1370,12 +1370,16 @@ async fn mobile_side_writes_where_both_listeners_are_and_turns_phones_on_and_off
     on.gateway.port = free_port();
     side.apply(&on).await;
     let desktop_port = rig.d.server.desktop_port();
+    let relay_port = rig.d.server.relay_port();
+    assert_ne!(0, relay_port);
+    assert_ne!(on.gateway.port, relay_port);
     assert_eq!(Some(&(on.gateway.port, desktop_port)), records.lock().unwrap().last());
-    assert_eq!(vec![on.gateway.port], *relay_asked.lock().unwrap());
+    assert_eq!(vec![relay_port], *relay_asked.lock().unwrap());
 
     let mut off = Settings::default();
     off.gateway.enabled = false;
     side.apply(&off).await;
+    assert_eq!(0, rig.d.server.relay_port());
     assert_eq!(Some(&(0, desktop_port)), records.lock().unwrap().last());
     assert_eq!(1, relay_asked.lock().unwrap().len());
     assert!(side.relay_status().is_none());

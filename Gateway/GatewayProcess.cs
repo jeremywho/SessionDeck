@@ -363,7 +363,7 @@ internal static class GatewayProcess
         string last = "";
         try
         {
-            return new RelayTunnel(relay, gatewayPort, dataDir, RelayTunnel.StartSsh, RelayTunnel.HttpProbe(relay.PublicUrl, relay.Key), status =>
+            return new RelayTunnel(relay, gatewayPort, dataDir, RelayTunnel.StartSsh, RelayTunnel.HttpProbe(relay.PublicUrl), status =>
             {
                 try { RelayTunnel.WriteStatus(dataDir, status); } catch (Exception ex) { App.LogError(ex); }
                 string line = status.Reason == null ? status.State : $"{status.State}: {status.Reason}";
@@ -419,7 +419,7 @@ internal sealed class MobileSide
             try { await _server.SetMobileListenerAsync(gateway.Enabled, gateway.Port, gateway.Relay.Key); }
             catch (Exception ex) when (ex is SocketException or IOException) { GatewayProcess.Log($"listen failed on port {gateway.Port}: {ex.Message}"); }
             _writeRecord(_server.Port, _server.DesktopPort);
-            if (_server.Port > 0 && _startRelay(settings, _server.Port, Publish) is { } relay)
+            if (_server.Port > 0 && _server.RelayPort > 0 && _startRelay(settings, _server.RelayPort, Publish) is { } relay)
             {
                 var stop = new CancellationTokenSource();
                 _relay = relay;
