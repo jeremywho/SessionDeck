@@ -188,6 +188,7 @@ pub static CLAUDE_EXE_LOCATOR: LocatorSeam = LocatorSeam::new();
 pub static CODEX_EXE_LOCATOR: LocatorSeam = LocatorSeam::new();
 pub static AGY_EXE_LOCATOR: LocatorSeam = LocatorSeam::new();
 pub static OPENCODE_EXE_LOCATOR: LocatorSeam = LocatorSeam::new();
+pub static AEH_EXE_LOCATOR: LocatorSeam = LocatorSeam::new();
 
 fn env_path() -> String {
     std::env::var("PATH").unwrap_or_default()
@@ -218,6 +219,13 @@ pub fn agy_exe_path() -> Option<String> {
 
 pub fn opencode_exe_path() -> Option<String> {
     OPENCODE_EXE_LOCATOR.find(|| find_opencode_exe(&env_path(), &file_exists))
+}
+
+pub fn aeh_exe_path() -> Option<String> {
+    AEH_EXE_LOCATOR.find(|| {
+        let own = crate::paths::user_home().join(".local").join("bin").to_string_lossy().into_owned();
+        find_on_path("aeh.exe", &env_path(), &file_exists, &[own])
+    })
 }
 
 /// A chat host starts the CLI with no shell to find it, so the binary is named in full; only a
@@ -326,12 +334,20 @@ pub fn opencode_chat_command() -> Result<String, String> {
         .ok_or_else(|| "OpenCode chat sessions need opencode on PATH".into())
 }
 
+/// An AEH (Agentic Elemental Harness) chat: its Agent Client Protocol server on plain pipes.
+pub fn aeh_chat_command() -> Result<String, String> {
+    aeh_exe_path()
+        .map(|exe| format!("\"{exe}\" acp"))
+        .ok_or_else(|| "AEH chat sessions need aeh.exe on PATH".into())
+}
+
 /// The command that runs a chat whose agent the host translates for.
 pub fn translated_chat_command(provider: SessionProvider) -> Result<String, String> {
     match provider {
         SessionProvider::Codex => codex_chat_command(),
         SessionProvider::Agy => agy_chat_command(AGY_DEFAULT_FLAGS),
         SessionProvider::OpenCode => opencode_chat_command(),
+        SessionProvider::Aeh => aeh_chat_command(),
         SessionProvider::Claude => Err(format!("{provider} has no translated chat")),
     }
 }
@@ -705,6 +721,7 @@ pub(crate) fn reset_locators() {
     CODEX_EXE_LOCATOR.set(None);
     AGY_EXE_LOCATOR.set(None);
     OPENCODE_EXE_LOCATOR.set(None);
+    AEH_EXE_LOCATOR.set(None);
 }
 
 #[cfg(test)]

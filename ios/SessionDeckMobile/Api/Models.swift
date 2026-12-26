@@ -48,6 +48,7 @@ struct CatalogEntry: Codable, Identifiable, Hashable {
         case "Codex": return "◆"
         case "Agy": return "◈"
         case "OpenCode": return "◇"
+        case "Aeh": return "✦"
         case "Shell": return ">"
         default: return "✳\u{FE0E}"
         }

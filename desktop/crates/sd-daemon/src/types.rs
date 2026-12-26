@@ -18,6 +18,7 @@ pub enum SessionProvider {
     Codex,
     Agy,
     OpenCode,
+    Aeh,
 }
 
 impl SessionProvider {
@@ -27,6 +28,7 @@ impl SessionProvider {
             Self::Codex => "Codex",
             Self::Agy => "Agy",
             Self::OpenCode => "OpenCode",
+            Self::Aeh => "Aeh",
         }
     }
 
@@ -36,6 +38,7 @@ impl SessionProvider {
             "codex" => Some(Self::Codex),
             "agy" => Some(Self::Agy),
             "opencode" => Some(Self::OpenCode),
+            "aeh" => Some(Self::Aeh),
             _ => None,
         }
     }

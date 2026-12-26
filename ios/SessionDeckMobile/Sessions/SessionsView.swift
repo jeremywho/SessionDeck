@@ -147,6 +147,7 @@ struct SessionsView: View {
                             Button { start("Codex", chat: true) } label: { Label("New Codex chat", systemImage: "bubble.left") }
                             Button { start("Agy", chat: true) } label: { Label("New AGY chat", systemImage: "bubble.left") }
                             Button { start("OpenCode", chat: true) } label: { Label("New OpenCode chat", systemImage: "bubble.left") }
+                            Button { start("Aeh", chat: true) } label: { Label("New AEH chat", systemImage: "bubble.left") }
                         }
                         Section {
                             Button { start("Claude") } label: { Label("New Claude session", systemImage: "sparkle") }

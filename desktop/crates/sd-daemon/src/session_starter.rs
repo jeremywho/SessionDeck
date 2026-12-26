@@ -11,7 +11,7 @@ use crate::claude_profiles::{self, HERETIC};
 use crate::host_manager;
 use crate::types::{ChatRestore, StartPlan, StartRequest};
 
-pub const PROVIDERS: [&str; 6] = ["Claude", "Heretic", "Codex", "Agy", "OpenCode", "Shell"];
+pub const PROVIDERS: [&str; 7] = ["Claude", "Heretic", "Codex", "Agy", "OpenCode", "Aeh", "Shell"];
 
 fn home() -> String {
     crate::paths::user_home().to_string_lossy().into_owned()
@@ -98,6 +98,13 @@ pub fn plan(r: &StartRequest, settings: &Settings) -> Result<Option<StartPlan>, 
         "opencode" => StartPlan {
             provider: "OpenCode".into(),
             command: host_manager::opencode_chat_command()?,
+            kind: CHAT_KIND.into(),
+            restore: Some(ChatRestore { mode: String::new(), effort: r.effort.trim().into(), model: r.model.trim().into() }),
+            ..base
+        },
+        "aeh" => StartPlan {
+            provider: "Aeh".into(),
+            command: host_manager::aeh_chat_command()?,
             kind: CHAT_KIND.into(),
             restore: Some(ChatRestore { mode: String::new(), effort: r.effort.trim().into(), model: r.model.trim().into() }),
             ..base
@@ -233,6 +240,33 @@ mod tests {
         assert!(plan(&req("opencode", &home), &settings()).is_err());
         assert!(plan(&StartRequest { chat: true, ..req("agy", &home) }, &settings()).is_err());
         assert!(planned(&req("agy", &home), &settings()).command.starts_with("agy "));
+        host_manager::reset_locators();
+    }
+
+    #[test]
+    fn aeh_runs_its_acp_server_and_is_only_a_chat() {
+        const AEH: &str = r"C:\Users\x\.local\bin\aeh.exe";
+        let _seams = crate::native::seams();
+        let home = home();
+        host_manager::AEH_EXE_LOCATOR.set(Some(std::sync::Arc::new(|| Some(AEH.to_string()))));
+        assert!(PROVIDERS.contains(&"Aeh"));
+
+        for chat in [false, true] {
+            let aeh = planned(
+                &StartRequest { prompt: "hi".into(), model: "anthropic/claude-opus-5-6".into(), effort: "high".into(), chat, ..req("Aeh", &home) },
+                &settings(),
+            );
+            assert_eq!(
+                (aeh.kind.as_str(), aeh.provider.as_str(), aeh.session_id.as_str(), aeh.command.clone(), aeh.prompt.as_str()),
+                (CHAT_KIND, "Aeh", "", format!("\"{AEH}\" acp"), "hi")
+            );
+            assert_eq!(aeh.restore, Some(ChatRestore { mode: String::new(), effort: "high".into(), model: "anthropic/claude-opus-5-6".into() }));
+        }
+        assert_eq!(host_manager::translated_chat_command(crate::types::SessionProvider::Aeh).unwrap(), format!("\"{AEH}\" acp"));
+
+        host_manager::AEH_EXE_LOCATOR.set(Some(std::sync::Arc::new(|| None)));
+        assert!(host_manager::aeh_chat_command().unwrap_err().contains("aeh.exe"));
+        assert!(plan(&req("aeh", &home), &settings()).is_err());
         host_manager::reset_locators();
     }
 

@@ -151,6 +151,7 @@ internal partial class SessionsWindow : Wpf.Ui.Controls.FluentWindow
                 case "codex-chat": NewCodexChatSession(); break;
                 case "agy-chat": NewTranslatedChat(SessionProvider.Agy); break;
                 case "opencode-chat": NewTranslatedChat(SessionProvider.OpenCode); break;
+                case "aeh-chat": NewTranslatedChat(SessionProvider.Aeh); break;
                 case "heretic-chat": NewWrapperSession(ClaudeProfiles.Heretic, chat: true); break;
                 case "heretic": NewWrapperSession(ClaudeProfiles.Heretic, chat: false); break;
                 case var p when p.StartsWith("profile:", StringComparison.Ordinal): NewProfileSession(p["profile:".Length..]); break;

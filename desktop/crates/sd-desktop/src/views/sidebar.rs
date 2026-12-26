@@ -301,6 +301,7 @@ pub fn provider_glyph(provider: &str) -> &'static str {
         "Codex" => "◆",
         "Agy" => "◈",
         "OpenCode" => "◇",
+        "Aeh" => "✦",
         _ => "✳",
     }
 }
@@ -1420,6 +1421,7 @@ mod tests {
         assert_eq!(provider_glyph("Codex"), "◆");
         assert_eq!(provider_glyph("Agy"), "◈");
         assert_eq!(provider_glyph("OpenCode"), "◇");
+        assert_eq!(provider_glyph("Aeh"), "✦");
     }
 
     #[test]

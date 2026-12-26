@@ -210,12 +210,19 @@ internal static class HostManager
             ? $"\"{exe}\" acp"
             : throw new InvalidOperationException("OpenCode chat sessions need opencode on PATH");
 
+    /// <summary>An AEH (Agentic Elemental Harness) chat: its Agent Client Protocol server on plain pipes (<see cref="AcpChat"/>).</summary>
+    public static string AehChatCommand() =>
+        AehExeLocator() is { } exe
+            ? $"\"{exe}\" acp"
+            : throw new InvalidOperationException("AEH chat sessions need aeh.exe on PATH");
+
     /// <summary>The command that runs a chat whose agent the host translates for (<see cref="IChatAgent"/>): the same one starts a conversation and comes back to one.</summary>
     public static string TranslatedChatCommand(SessionProvider provider) => provider switch
     {
         SessionProvider.Codex => CodexChatCommand(),
         SessionProvider.Agy => AgyChatCommand(AgyDefaultFlags),
         SessionProvider.OpenCode => OpenCodeChatCommand(),
+        SessionProvider.Aeh => AehChatCommand(),
         _ => throw new InvalidOperationException($"{provider} has no translated chat"),
     };
 
@@ -225,6 +232,9 @@ internal static class HostManager
 
     internal static Func<string?> OpenCodeExeLocator { get; set; } = () =>
         FindOpenCodeExe(Environment.GetEnvironmentVariable("PATH") ?? "", File.Exists);
+
+    internal static Func<string?> AehExeLocator { get; set; } = () =>
+        FindOnPath("aeh.exe", Environment.GetEnvironmentVariable("PATH") ?? "", File.Exists, Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".local", "bin"));
 
     /// <summary>The first folder on the path (then any given after it) that holds the file.</summary>
     internal static string? FindOnPath(string file, string path, Func<string, bool> exists, params string[] alsoIn)

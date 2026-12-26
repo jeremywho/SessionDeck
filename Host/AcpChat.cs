@@ -23,10 +23,10 @@ namespace SessionDeck.Host;
 internal sealed class AcpChat : IChatAgent
 {
     /// <summary>The providers whose chat is this translator, by the name the host record carries.</summary>
-    public static bool Speaks(string provider) => provider is "Agy" or "OpenCode";
+    public static bool Speaks(string provider) => provider is "Agy" or "OpenCode" or "Aeh";
 
     /// <summary>What the pane calls the agent ("Message …").</summary>
-    public static string NameOf(string provider) => provider == "Agy" ? "Antigravity" : provider;
+    public static string NameOf(string provider) => provider switch { "Agy" => "Antigravity", "Aeh" => "AEH", _ => provider };
 
     const string RequestPrefix = "acp-";
     const string ElicitPrefix = "acp-e-";

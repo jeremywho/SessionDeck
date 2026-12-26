@@ -61,6 +61,7 @@ pub fn resume_command(s: &SavedSession, extra_flags: &str) -> String {
         SessionProvider::Codex => format!("codex resume {}", s.id),
         SessionProvider::Agy => format!("agy --conversation {}", s.id),
         SessionProvider::OpenCode => format!("opencode --session {}", s.id),
+        SessionProvider::Aeh => format!("aeh run -s {}", s.id),
         SessionProvider::Claude => claude_resume_command(s),
     };
     if !extra_flags.trim().is_empty() {

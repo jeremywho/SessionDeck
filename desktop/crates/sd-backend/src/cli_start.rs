@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 use sd_daemon::types::StartRequest;
 use sd_protocol::GatewayRecord;
 
-pub const USAGE: &str = "Usage: SessionDeck --start [--provider Agy|Claude|Codex|Heretic|OpenCode|Shell] [--cwd <dir>] [--title <name>] [--prompt <text> | --prompt-file <path> | --prompt-stdin] [--model <id>] [--effort <level>] [--terminal]";
+pub const USAGE: &str = "Usage: SessionDeck --start [--provider Agy|Claude|Codex|Heretic|OpenCode|Aeh|Shell] [--cwd <dir>] [--title <name>] [--prompt <text> | --prompt-file <path> | --prompt-stdin] [--model <id>] [--effort <level>] [--terminal]";
 
 const POST_TIMEOUT: Duration = Duration::from_secs(15);
 

@@ -136,6 +136,7 @@
                 <MenuItem Header="New Codex" Click="NewCodexChatMenu_Click" Tag="{Binding}"/>
                 <MenuItem Header="New AGY" Click="NewAgyChatMenu_Click" Tag="{Binding}"/>
                 <MenuItem Header="New OpenCode" Click="NewOpenCodeChatMenu_Click" Tag="{Binding}"/>
+                <MenuItem Header="New AEH" Click="NewAehChatMenu_Click" Tag="{Binding}"/>
                 <Separator/>
                 <MenuItem Header="Terminal" IsHitTestVisible="False" Focusable="False" FontWeight="SemiBold" Foreground="{DynamicResource Fg2Brush}"
                           AutomationProperties.AutomationId="TerminalHeading"/>

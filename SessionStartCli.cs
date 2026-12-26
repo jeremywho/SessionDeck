@@ -20,7 +20,7 @@ internal static class SessionStartCli
 
         if (args.Any(a => a is "-h" or "--help"))
         {
-            Console.Out.WriteLine("Usage: SessionDeck --start [--provider Agy|Claude|Codex|Heretic|OpenCode|Shell] [--cwd <dir>] [--title <name>] [--prompt <text> | --prompt-file <path> | --prompt-stdin] [--model <id>] [--effort <level>] [--terminal]");
+            Console.Out.WriteLine("Usage: SessionDeck --start [--provider Agy|Claude|Codex|Heretic|OpenCode|Aeh|Shell] [--cwd <dir>] [--title <name>] [--prompt <text> | --prompt-file <path> | --prompt-stdin] [--model <id>] [--effort <level>] [--terminal]");
             return 0;
         }
 

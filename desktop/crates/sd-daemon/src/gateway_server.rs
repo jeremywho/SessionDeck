@@ -60,7 +60,7 @@ enum ListenerKind {
 pub const RELAY_DEVICE_ID: &str = "relay";
 
 /// What a phone may start, in the order the app lists them (`SessionStarter.Providers`).
-pub const PROVIDERS: [&str; 6] = ["Claude", "Heretic", "Codex", "Agy", "OpenCode", "Shell"];
+pub const PROVIDERS: [&str; 7] = ["Claude", "Heretic", "Codex", "Agy", "OpenCode", "Aeh", "Shell"];
 
 /// The paired phones (`Gateway/DeviceStore.cs`).
 pub trait DeviceRegistry: Send + Sync {

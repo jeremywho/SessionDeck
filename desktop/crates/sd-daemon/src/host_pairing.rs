@@ -72,6 +72,7 @@ pub fn pair(
 pub fn can_descend(s: &SessionInfo, h: &HostRecord) -> bool {
     !h.provider.eq_ignore_ascii_case("Agy")
         && !h.provider.eq_ignore_ascii_case("OpenCode")
+        && !h.provider.eq_ignore_ascii_case("Aeh")
         && !(s.provider == SessionProvider::Codex && !matches!(s.kind.as_str(), "tui" | "chat"))
 }
 
@@ -97,6 +98,8 @@ pub(crate) fn provider_of(host_provider: &str) -> SessionProvider {
         SessionProvider::Agy
     } else if host_provider.eq_ignore_ascii_case("OpenCode") {
         SessionProvider::OpenCode
+    } else if host_provider.eq_ignore_ascii_case("Aeh") {
+        SessionProvider::Aeh
     } else {
         SessionProvider::Claude
     }

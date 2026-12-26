@@ -222,7 +222,7 @@ internal sealed class DesktopActionService
         if (!Guid.TryParseExact(sessionId, "D", out _)) throw new ArgumentException("Not a session id.", nameof(req));
         var provider = ParseProvider(req.Provider);
         bool chat = req.Chat, translated = chat && provider != SessionProvider.Claude;
-        if (provider == SessionProvider.OpenCode && !chat) throw new InvalidOperationException("OpenCode is a chat only.");
+        if (provider is SessionProvider.OpenCode or SessionProvider.Aeh && !chat) throw new InvalidOperationException($"{provider} is a chat only.");
         string cwd = string.IsNullOrWhiteSpace(req.Cwd) ? HomeDir : req.Cwd.Trim();
         string name = (req.Name ?? "").Trim();
         string profile = (req.Profile ?? "").Trim();

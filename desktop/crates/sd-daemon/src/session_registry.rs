@@ -264,6 +264,7 @@ fn provider_number(p: SessionProvider) -> i32 {
         SessionProvider::Codex => 1,
         SessionProvider::Agy => 2,
         SessionProvider::OpenCode => 3,
+        SessionProvider::Aeh => 4,
     }
 }
 

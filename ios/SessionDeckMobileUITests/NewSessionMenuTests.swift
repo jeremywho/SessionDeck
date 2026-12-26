@@ -31,7 +31,7 @@ final class NewSessionMenuTests: XCTestCase {
         print("PROBE menu=\(items)")
         XCTAssertEqual(items.count, 10, "the menu does not offer what it did")
         let chats = items.prefix { $0.hasSuffix(" chat") }
-        XCTAssertEqual(Array(chats), ["New Claude chat", "New Claude Heretic chat", "New Codex chat", "New AGY chat", "New OpenCode chat"])
+        XCTAssertEqual(Array(chats), ["New Claude chat", "New Claude Heretic chat", "New Codex chat", "New AGY chat", "New OpenCode chat", "New AEH chat"])
         XCTAssertEqual(Array(items.dropFirst(chats.count)), ["New Claude session", "New Claude Heretic session", "New Codex session", "New AGY session", "New terminal"])
         sleep(4)
 

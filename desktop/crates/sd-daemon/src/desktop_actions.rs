@@ -535,8 +535,8 @@ impl DesktopActions {
         let provider = parse_provider(&req.provider)?;
         let chat = req.chat;
         let translated = chat && provider != SessionProvider::Claude;
-        if provider == SessionProvider::OpenCode && !chat {
-            return Err(refused("OpenCode is a chat only."));
+        if matches!(provider, SessionProvider::OpenCode | SessionProvider::Aeh) && !chat {
+            return Err(refused(&format!("{provider} is a chat only.")));
         }
         let cwd = if req.cwd.trim().is_empty() { self.hooks.home_dir.clone() } else { req.cwd.trim().to_string() };
         let name = req.name.trim().to_string();

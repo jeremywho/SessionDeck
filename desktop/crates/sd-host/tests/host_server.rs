@@ -1521,3 +1521,26 @@ fn an_antigravity_chat_host_shows_the_swarm_its_conversation_coordinates_and_eac
     viewer.exited();
     assert_eq!(host.ended(Duration::from_secs(15)), Some(0), "host did not exit after it was told to end");
 }
+
+#[test]
+fn an_aeh_chat_host_exposes_aeh_agent_name_and_completes_a_turn() {
+    let dir = Host::dir();
+    let fake = script(&dir, "fake-acp.ps1", FAKE_ACP);
+    let spec = acp_chat(&dir, "Aeh", &fake);
+    let mut host = Host::start(dir, spec);
+    let record = host.record_when(|r| r.session_id == ACP_SESSION && r.model == "fake-model");
+    assert_eq!((record.kind.as_str(), record.provider.as_str(), record.effort.as_str()), (CHAT, "Aeh", "low"));
+
+    let mut viewer = host.attach(0);
+    viewer.pump(|v| v.catalog.is_some() && !v.settings.is_empty());
+    let catalog = viewer.catalog.clone().unwrap();
+    assert_eq!((catalog["agent"].as_str(), catalog["models"][0]["value"].as_str()), (Some("AEH"), Some("fake-model")));
+
+    viewer.send(&chat_stream::user_line("hello aeh"));
+    let turn = viewer.until(|l| ty(l) == "result");
+    assert_eq!((said(&turn[0]), said(&turn[1])), ("hello aeh".to_string(), format!("echo: hello aeh in {ACP_SESSION}")));
+
+    viewer.send_frame(r#"{"type":"kill"}"#);
+    viewer.exited();
+    assert_eq!(host.ended(Duration::from_secs(15)), Some(0), "host did not exit after it was told to end");
+}

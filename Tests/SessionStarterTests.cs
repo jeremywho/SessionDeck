@@ -40,14 +40,17 @@ public class SessionStarterTests
     [Fact]
     public void Agy_and_OpenCode_chats_run_their_acp_servers_and_OpenCode_is_only_a_chat()
     {
-        const string Agy = @"C:\Users\x\AppData\Local\agy\bin\agy.exe", OpenCode = @"C:\nvm4w\nodejs\node_modules\@opencode\cli\bin\opencode.exe";
+        const string Agy = @"C:\Users\x\AppData\Local\agy\bin\agy.exe", OpenCode = @"C:\nvm4w\nodejs\node_modules\@opencode\cli\bin\opencode.exe", Aeh = @"C:\Users\x\.local\bin\aeh.exe";
         var agyFound = HostManager.AgyExeLocator;
         var openCodeFound = HostManager.OpenCodeExeLocator;
+        var aehFound = HostManager.AehExeLocator;
         try
         {
             HostManager.AgyExeLocator = () => Agy;
             HostManager.OpenCodeExeLocator = () => OpenCode;
+            HostManager.AehExeLocator = () => Aeh;
             Assert.Contains("OpenCode", SessionStarter.Providers);
+            Assert.Contains("Aeh", SessionStarter.Providers);
 
             var agyDefault = SessionStarter.Plan(new StartRequest("agy", Home, Chat: true), Settings)!;
             Assert.Equal(new HostManager.ChatRestore("", HostManager.AgyDefaultEffort, HostManager.AgyDefaultModel), agyDefault.Restore);
@@ -61,19 +64,27 @@ public class SessionStarterTests
                 var openCode = SessionStarter.Plan(new StartRequest("OpenCode", Home, Prompt: "hi", Model: "opencode/big-pickle", Effort: "max", Chat: chat), Settings)!;
                 Assert.Equal((ChatStream.Kind, "OpenCode", "", $"\"{OpenCode}\" acp", "hi"), (openCode.Kind, openCode.Provider, openCode.SessionId, openCode.Command, openCode.Prompt));
                 Assert.Equal(new HostManager.ChatRestore("", "max", "opencode/big-pickle"), openCode.Restore);
+
+                var aeh = SessionStarter.Plan(new StartRequest("Aeh", Home, Prompt: "yo", Model: "anthropic/claude-opus-5-6", Effort: "high", Chat: chat), Settings)!;
+                Assert.Equal((ChatStream.Kind, "Aeh", "", $"\"{Aeh}\" acp", "yo"), (aeh.Kind, aeh.Provider, aeh.SessionId, aeh.Command, aeh.Prompt));
+                Assert.Equal(new HostManager.ChatRestore("", "high", "anthropic/claude-opus-5-6"), aeh.Restore);
             }
 
             Assert.Equal($"\"{Agy}\" acp", HostManager.AgyChatCommand("  "));
             Assert.Equal($"\"{Agy}\" acp --yolo", HostManager.AgyChatCommand(" --yolo "));
             Assert.Equal($"\"{Agy}\" acp --dangerously-skip-permissions", HostManager.TranslatedChatCommand(SessionProvider.Agy));
             Assert.Equal($"\"{OpenCode}\" acp", HostManager.TranslatedChatCommand(SessionProvider.OpenCode));
+            Assert.Equal($"\"{Aeh}\" acp", HostManager.TranslatedChatCommand(SessionProvider.Aeh));
             Assert.Throws<InvalidOperationException>(() => HostManager.TranslatedChatCommand(SessionProvider.Claude));
 
             HostManager.AgyExeLocator = () => null;
             HostManager.OpenCodeExeLocator = () => null;
+            HostManager.AehExeLocator = () => null;
             Assert.Contains("agy.exe", Assert.Throws<InvalidOperationException>(() => HostManager.AgyChatCommand("")).Message);
             Assert.Contains("opencode", Assert.Throws<InvalidOperationException>(() => HostManager.OpenCodeChatCommand()).Message);
+            Assert.Contains("aeh.exe", Assert.Throws<InvalidOperationException>(() => HostManager.AehChatCommand()).Message);
             Assert.Throws<InvalidOperationException>(() => SessionStarter.Plan(new StartRequest("opencode", Home), Settings));
+            Assert.Throws<InvalidOperationException>(() => SessionStarter.Plan(new StartRequest("aeh", Home), Settings));
             Assert.Throws<InvalidOperationException>(() => SessionStarter.Plan(new StartRequest("agy", Home, Chat: true), Settings));
             Assert.StartsWith("agy ", SessionStarter.Plan(new StartRequest("agy", Home), Settings)!.Command);
         }
@@ -81,6 +92,7 @@ public class SessionStarterTests
         {
             HostManager.AgyExeLocator = agyFound;
             HostManager.OpenCodeExeLocator = openCodeFound;
+            HostManager.AehExeLocator = aehFound;
         }
     }
 

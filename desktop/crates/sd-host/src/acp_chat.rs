@@ -30,12 +30,16 @@ use crate::spec::HostRecord;
 
 /// The providers whose chat is this translator, by the name the host record carries.
 pub fn speaks(provider: &str) -> bool {
-    provider == "Agy" || provider == "OpenCode"
+    provider == "Agy" || provider == "OpenCode" || provider == "Aeh"
 }
 
 /// What the pane calls the agent ("Message …").
 pub fn name_of(provider: &str) -> &str {
-    if provider == "Agy" { "Antigravity" } else { provider }
+    match provider {
+        "Agy" => "Antigravity",
+        "Aeh" => "AEH",
+        _ => provider,
+    }
 }
 
 const REQUEST_PREFIX: &str = "acp-";

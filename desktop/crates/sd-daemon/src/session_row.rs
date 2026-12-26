@@ -611,6 +611,7 @@ impl SessionRow {
             SessionProvider::Codex => "Codex",
             SessionProvider::Agy => "Antigravity",
             SessionProvider::OpenCode => "OpenCode",
+            SessionProvider::Aeh => "AEH",
             SessionProvider::Claude => "Claude Code",
         }
     }
@@ -621,6 +622,7 @@ impl SessionRow {
             SessionProvider::Codex => "◆",
             SessionProvider::Agy => "◈",
             SessionProvider::OpenCode => "◇",
+            SessionProvider::Aeh => "✦",
             SessionProvider::Claude => "✳",
         }
     }
@@ -722,6 +724,7 @@ pub fn provider_of(host_provider: &str) -> SessionProvider {
         "codex" => SessionProvider::Codex,
         "agy" => SessionProvider::Agy,
         "opencode" => SessionProvider::OpenCode,
+        "aeh" => SessionProvider::Aeh,
         _ => SessionProvider::Claude,
     }
 }

@@ -50,6 +50,7 @@ pub fn provider_mark(provider: &str) -> (&'static str, MarkTone) {
         "Codex" => ("◆", MarkTone::Codex),
         "Agy" => ("◈", MarkTone::Accent),
         "OpenCode" => ("◇", MarkTone::Muted),
+        "Aeh" => ("✦", MarkTone::Accent),
         "Shell" => (">", MarkTone::Muted),
         _ => ("✳", MarkTone::Claude),
     }
@@ -357,6 +358,7 @@ pub fn launcher_menu(m: &LaunchMenu<'_>) -> Vec<MenuEntry> {
     entries.push(item("New Codex", start("Codex", true, "")));
     entries.push(item("New AGY", start("Agy", true, "")));
     entries.push(item("New OpenCode", start("OpenCode", true, "")));
+    entries.push(item("New AEH", start("Aeh", true, "")));
     entries.push(MenuEntry::Separator);
     entries.push(MenuEntry::Heading("Terminal"));
     entries.push(item("New Claude", start("Claude", false, "")));
@@ -1654,6 +1656,7 @@ mod tests {
         assert_eq!(provider_mark("Codex"), ("◆", MarkTone::Codex));
         assert_eq!(provider_mark("Agy"), ("◈", MarkTone::Accent));
         assert_eq!(provider_mark("OpenCode"), ("◇", MarkTone::Muted));
+        assert_eq!(provider_mark("Aeh"), ("✦", MarkTone::Accent));
         assert_eq!(provider_mark("Shell"), (">", MarkTone::Muted));
         assert_eq!(provider_mark(""), ("✳", MarkTone::Claude), "anything unknown is a Claude session");
         assert_eq!(provider_mark("Heretic"), ("✳", MarkTone::Claude));
@@ -1714,7 +1717,7 @@ mod tests {
         assert_eq!(
             labels(&plain),
             vec![
-                "# Chat", "New Claude", "New Codex", "New AGY", "New OpenCode", "-", "# Terminal", "New Claude",
+                "# Chat", "New Claude", "New Codex", "New AGY", "New OpenCode", "New AEH", "-", "# Terminal", "New Claude",
                 "New Codex", "New AGY", "New shell", "-", "# Layout", "Add spacer column to the left",
                 "Add spacer column to the right", "-", "Unpin this column",
             ]

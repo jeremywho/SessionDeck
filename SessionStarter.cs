@@ -11,7 +11,7 @@ internal sealed record StartPlan(string SessionId, string Provider, string Comma
 
 internal static class SessionStarter
 {
-    public static readonly string[] Providers = { "Claude", "Heretic", "Codex", "Agy", "OpenCode", "Shell" };
+    public static readonly string[] Providers = { "Claude", "Heretic", "Codex", "Agy", "OpenCode", "Aeh", "Shell" };
 
     public static StartPlan? Plan(StartRequest r, Settings settings)
     {
@@ -47,6 +47,8 @@ internal static class SessionStarter
             case "opencode":
                 // The deck has OpenCode as a chat only: there is no terminal session of it to start.
                 return new StartPlan("", "OpenCode", HostManager.OpenCodeChatCommand(), cwd, name.Length > 0 ? name : null, r.Prompt, ChatStream.Kind, new HostManager.ChatRestore("", r.Effort.Trim(), r.Model.Trim()));
+            case "aeh":
+                return new StartPlan("", "Aeh", HostManager.AehChatCommand(), cwd, name.Length > 0 ? name : null, r.Prompt, ChatStream.Kind, new HostManager.ChatRestore("", r.Effort.Trim(), r.Model.Trim()));
             case "shell":
             case "terminal":
                 return new StartPlan("", "Shell", "", cwd, "Terminal", "");
