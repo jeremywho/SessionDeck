@@ -50,6 +50,37 @@ public class SessionSendCliTests
     }
 
     [Fact]
+    public void ParseRename_and_RenameAsked_validate_arguments_and_slash_commands()
+    {
+        var (r1, e1) = SessionSendCli.ParseRename(new[] { "--host", "abc", "--title", "  New\nName  " });
+        Assert.Null(e1);
+        Assert.Equal(("abc", "New Name"), (r1!.HostId, r1.Name));
+
+        var (r2, e2) = SessionSendCli.ParseRename(new[] { "--session", "sid-1", "--to", "Ship it" });
+        Assert.Null(e2);
+        Assert.Equal(("sid-1", "Ship it"), (r2!.SessionId, r2.Name));
+
+        var (r3, e3) = SessionSendCli.ParseRename(new[] { "--match", "old", "Positional Name" });
+        Assert.Null(e3);
+        Assert.Equal(("old", "Positional Name"), (r3!.MatchTitle, r3.Name));
+
+        Assert.Contains("specify one of --host", SessionSendCli.ParseRename(new[] { "--title", "x" }).Error);
+        Assert.Contains("only one of --host", SessionSendCli.ParseRename(new[] { "--host", "a", "--session", "b", "--title", "x" }).Error);
+        Assert.Contains("specify a new name", SessionSendCli.ParseRename(new[] { "--host", "a" }).Error);
+        Assert.Contains("only one new name", SessionSendCli.ParseRename(new[] { "--host", "a", "--title", "x", "--to", "y" }).Error);
+        Assert.Contains("cannot be empty", SessionSendCli.ParseRename(new[] { "--host", "a", "--title", "   " }).Error);
+        Assert.Contains("cannot be empty", SessionSendCli.ParseRename(new[] { "--host", "", "--title", "x" }).Error);
+        Assert.Contains("cannot be empty", SessionSendCli.ParseRename(new[] { "--session", "  ", "--title", "x" }).Error);
+        Assert.Contains("cannot be empty", SessionSendCli.ParseRename(new[] { "--match", " ", "--title", "x" }).Error);
+
+        Assert.Equal("ship the thing", SessionSendCli.RenameAsked("/rename ship the thing"));
+        Assert.Equal("ship the thing", SessionSendCli.RenameAsked("  /rename   ship \n  the\tthing  "));
+        Assert.Equal("", SessionSendCli.RenameAsked("/rename"));
+        Assert.Null(SessionSendCli.RenameAsked("/renamed it"));
+        Assert.Null(SessionSendCli.RenameAsked("please /rename this"));
+    }
+
+    [Fact]
     public void ResolveTarget_matches_host_session_and_unambiguous_title_and_refuses_ambiguity()
     {
         var hosts = new[]
@@ -140,6 +171,96 @@ public class SessionSendCliTests
             Assert.Equal("\r", JsonDocument.Parse(frames[1]).RootElement.GetProperty("data").GetString());
         }
         finally { ptyServer.Stop(); }
+    }
+
+    [Fact]
+    public async Task RenameHostAsync_sends_rename_frame_and_reads_host_confirmation_or_error()
+    {
+        var (okPort, okReceived, okServer) = StartWsRenameHost("tok-ren", accept: true, replyName: "My Tab", error: "");
+        try
+        {
+            var chatHost = Host("h-ren", "Old", chat: true);
+            chatHost.Port = okPort;
+            chatHost.Token = "tok-ren";
+            string actual = await SessionSendCli.RenameHostAsync(chatHost, "My Tab", CancellationToken.None);
+            Assert.Equal("My Tab", actual);
+            var frame = Assert.Single(await okReceived);
+            using var doc = JsonDocument.Parse(frame);
+            Assert.Equal("rename", doc.RootElement.GetProperty("type").GetString());
+            Assert.Equal("cli-rename", doc.RootElement.GetProperty("request").GetString());
+            Assert.Equal("My Tab", doc.RootElement.GetProperty("name").GetString());
+        }
+        finally { okServer.Stop(); }
+
+        var (errPort, _, errServer) = StartWsRenameHost("tok-err", accept: false, replyName: "", error: "There is no conversation to name yet.");
+        try
+        {
+            var chatHost = Host("h-err", "Old", chat: true);
+            chatHost.Port = errPort;
+            chatHost.Token = "tok-err";
+            var ex = await Assert.ThrowsAsync<InvalidOperationException>(() => SessionSendCli.RenameHostAsync(chatHost, "Too Soon", CancellationToken.None));
+            Assert.Contains("There is no conversation to name yet.", ex.Message);
+        }
+        finally { errServer.Stop(); }
+    }
+
+    static (int Port, Task<List<string>> Received, TcpListener Listener) StartWsRenameHost(string expectedToken, bool accept, string replyName, string error)
+    {
+        var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        int port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        var received = Task.Run(async () =>
+        {
+            var list = new List<string>();
+            using var tcp = await listener.AcceptTcpClientAsync();
+            using var stream = tcp.GetStream();
+            var headerBytes = new MemoryStream();
+            var b = new byte[1];
+            while (await stream.ReadAsync(b) == 1)
+            {
+                headerBytes.WriteByte(b[0]);
+                var buf = headerBytes.GetBuffer();
+                int len = (int)headerBytes.Length;
+                if (len >= 4 && buf[len - 4] == '\r' && buf[len - 3] == '\n' && buf[len - 2] == '\r' && buf[len - 1] == '\n') break;
+            }
+            string req = Encoding.ASCII.GetString(headerBytes.ToArray());
+            var lines = req.Split("\r\n");
+            string path = lines[0].Split(' ')[1];
+            var query = MiniHttp.ParseQuery(path);
+            Assert.Equal(expectedToken, query["token"]);
+            string key = lines.First(l => l.StartsWith("Sec-WebSocket-Key:", StringComparison.OrdinalIgnoreCase))[18..].Trim();
+            string acceptKey = MiniHttp.AcceptKey(key);
+            await MiniHttp.WriteAscii(stream, $"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {acceptKey}\r\n\r\n");
+            using var ws = WebSocket.CreateFromStream(stream, new WebSocketCreationOptions { IsServer = true });
+            await ws.SendAsync(Encoding.UTF8.GetBytes("""{"type":null,"request":1}"""), WebSocketMessageType.Text, true, CancellationToken.None);
+            var inbuf = new byte[8192];
+            var ms = new MemoryStream();
+            while (ws.State == WebSocketState.Open)
+            {
+                var r = await ws.ReceiveAsync(inbuf, CancellationToken.None);
+                if (r.MessageType == WebSocketMessageType.Close)
+                {
+                    await ws.CloseOutputAsync(WebSocketCloseStatus.NormalClosure, "ok", CancellationToken.None);
+                    break;
+                }
+                ms.Write(inbuf, 0, r.Count);
+                if (!r.EndOfMessage) continue;
+                string frame = Encoding.UTF8.GetString(ms.ToArray());
+                ms.SetLength(0);
+                list.Add(frame);
+                using var doc = JsonDocument.Parse(frame);
+                if (doc.RootElement.TryGetProperty("type", out var t) && t.GetString() == "rename")
+                {
+                    string reqId = doc.RootElement.GetProperty("request").GetString() ?? "";
+                    string reply = accept
+                        ? JsonSerializer.Serialize(new { type = "renamed", request = reqId, ok = true, name = replyName })
+                        : JsonSerializer.Serialize(new { type = "renamed", request = reqId, ok = false, error });
+                    await ws.SendAsync(Encoding.UTF8.GetBytes(reply), WebSocketMessageType.Text, true, CancellationToken.None);
+                }
+            }
+            return list;
+        });
+        return (port, received, listener);
     }
 
     static (int Port, Task<List<string>> Received, TcpListener Listener) StartWsEchoHost(string expectedToken)

@@ -7,23 +7,27 @@ use std::io::Write;
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
-use serde_json::json;
+use serde_json::{Value, json};
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::protocol::CloseFrame;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 
 use sd_daemon::mini_http::{escape, utc_text};
 use sd_host::HostRecord;
-use sd_host::chat_stream;
+use sd_host::{chat_names, chat_stream};
 
 use crate::cli_start::{Sources, attach_parent_console, write_error};
 
 pub const LIST_USAGE: &str = "Usage: SessionDeck --sessions [--provider <name>] [--cwd <substring>] [--title <substring>] [--all]";
 pub const SEND_USAGE: &str =
     "Usage: SessionDeck --send (--host <id> | --session <uuid> | --title <text>) (--message <text> | --message-file <path> | --message-stdin) [--no-enter]";
+pub const RENAME_USAGE: &str =
+    "Usage: SessionDeck --rename (--host <id> | --session <uuid> | --match <text>) (--title <name> | --name <name> | --to <name>)";
 
 const SEND_TIMEOUT: Duration = Duration::from_secs(15);
 const ENTER_DELAY: Duration = Duration::from_millis(350);
+const RENAME_REQUEST_ID: &str = "cli-rename";
+const MIN_RENAME_CHAT_REVISION: i32 = 5;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ListQuery {
@@ -40,6 +44,14 @@ pub struct SendRequest {
     pub title: String,
     pub message: String,
     pub press_enter: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RenameRequest {
+    pub host_id: String,
+    pub session_id: String,
+    pub match_title: String,
+    pub name: String,
 }
 
 /// Runs `--sessions` over the hosts the deck has recorded, exited ones included.
@@ -105,6 +117,34 @@ pub fn run_send_with(
         Ok(h) => h,
         Err(e) => return write_error(err, &e),
     };
+    if host.is_chat()
+        && host.chat_revision >= MIN_RENAME_CHAT_REVISION
+        && let Some(new_name) = rename_asked(&request.message)
+    {
+        if new_name.is_empty() {
+            return write_error(err, "Give the session a name: /rename <name>");
+        }
+        let renamed = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| e.to_string())
+            .and_then(|rt| rt.block_on(rename_host_async(&host, &new_name)));
+        let actual_name = match renamed {
+            Ok(name) => name,
+            Err(e) => return write_error(err, &format!("failed to rename host {}: {e}", host.id)),
+        };
+        let line = json!({
+            "sent": true,
+            "renamed": true,
+            "hostId": host.id,
+            "sessionId": host.session_id,
+            "provider": host.provider,
+            "title": actual_name,
+            "kind": kind_of(&host),
+        });
+        let _ = writeln!(out, "{line}");
+        return 0;
+    }
     let sent = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -114,6 +154,53 @@ pub fn run_send_with(
         return write_error(err, &format!("failed to send to host {}: {e}", host.id));
     }
     let line = json!({ "sent": true, "hostId": host.id, "sessionId": host.session_id, "provider": host.provider, "title": host.title, "kind": kind_of(&host) });
+    let _ = writeln!(out, "{line}");
+    0
+}
+
+/// Runs `--rename` over the hosts the deck has recorded.
+pub fn run_rename(args: &[String], hosts: &dyn Fn() -> Vec<HostRecord>) -> i32 {
+    attach_parent_console();
+    run_rename_with(args, hosts, &mut std::io::stdout(), &mut std::io::stderr())
+}
+
+pub fn run_rename_with(args: &[String], hosts: &dyn Fn() -> Vec<HostRecord>, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+    if args.iter().any(|a| a == "-h" || a == "--help") {
+        let _ = writeln!(out, "{RENAME_USAGE}");
+        return 0;
+    }
+    let request = match parse_rename(args) {
+        Ok(r) => r,
+        Err(e) => return write_error(err, &e),
+    };
+    let lookup = SendRequest { host_id: request.host_id, session_id: request.session_id, title: request.match_title, ..Default::default() };
+    let host = match resolve_target(&hosts(), &lookup) {
+        Ok(h) => h,
+        Err(e) => return write_error(err, &e),
+    };
+    if !host.is_chat() {
+        return write_error(err, &format!("host {} is a terminal session; --rename is supported on chat sessions", host.id));
+    }
+    if host.chat_revision < MIN_RENAME_CHAT_REVISION {
+        return write_error(err, &format!("host {} is on chat revision {} and does not support live rename", host.id, host.chat_revision));
+    }
+    let renamed = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| e.to_string())
+        .and_then(|rt| rt.block_on(rename_host_async(&host, &request.name)));
+    let actual_name = match renamed {
+        Ok(name) => name,
+        Err(e) => return write_error(err, &format!("failed to rename host {}: {e}", host.id)),
+    };
+    let line = json!({
+        "renamed": true,
+        "hostId": host.id,
+        "sessionId": host.session_id,
+        "provider": host.provider,
+        "title": actual_name,
+        "kind": kind_of(&host),
+    });
     let _ = writeln!(out, "{line}");
     0
 }
@@ -204,6 +291,84 @@ pub fn parse_send(args: &[String], sources: &Sources) -> Result<SendRequest, Str
         return Err("message cannot be empty".into());
     }
     Ok(SendRequest { host_id: host_id.trim().into(), session_id: session_id.trim().into(), title: title.trim().into(), message: message.into(), press_enter })
+}
+
+pub fn parse_rename(args: &[String]) -> Result<RenameRequest, String> {
+    let (mut host_id, mut session_id, mut match_title, mut name) = (String::new(), String::new(), String::new(), String::new());
+    let (mut targets, mut names) = (0, 0);
+    let mut i = 0;
+    while i < args.len() {
+        let flag = args[i].as_str();
+        let mut next = || -> Result<String, String> {
+            i += 1;
+            args.get(i).cloned().ok_or_else(|| format!("missing value for {flag}"))
+        };
+        match flag {
+            "--host" | "--id" => {
+                let v = next()?;
+                if v.trim().is_empty() {
+                    return Err(format!("{flag} cannot be empty"));
+                }
+                host_id = v;
+                targets += 1;
+            }
+            "--session" => {
+                let v = next()?;
+                if v.trim().is_empty() {
+                    return Err(format!("{flag} cannot be empty"));
+                }
+                session_id = v;
+                targets += 1;
+            }
+            "--match" | "--from" => {
+                let v = next()?;
+                if v.trim().is_empty() {
+                    return Err(format!("{flag} cannot be empty"));
+                }
+                match_title = v;
+                targets += 1;
+            }
+            "--title" | "--name" | "--to" | "--new-title" | "-t" | "-n" => {
+                name = next()?;
+                names += 1;
+            }
+            "--json" => {}
+            other if other.starts_with('-') => return Err(format!("unknown option: {other}")),
+            positional => {
+                name = positional.to_string();
+                names += 1;
+            }
+        }
+        i += 1;
+    }
+    if targets == 0 {
+        return Err("specify one of --host, --session, or --match".into());
+    }
+    if targets > 1 {
+        return Err("specify only one of --host, --session, or --match".into());
+    }
+    if names == 0 {
+        return Err("specify a new name with --title, --name, or --to".into());
+    }
+    if names > 1 {
+        return Err("specify only one new name".into());
+    }
+    let cleaned = chat_names::clean(&name);
+    if cleaned.is_empty() {
+        return Err("name cannot be empty".into());
+    }
+    Ok(RenameRequest { host_id: host_id.trim().into(), session_id: session_id.trim().into(), match_title: match_title.trim().into(), name: cleaned })
+}
+
+/// If `message` is a `/rename …` slash command (matching the chat pane), returns the cleaned name
+/// (possibly empty for bare `/rename`); `None` for any other message.
+pub fn rename_asked(message: &str) -> Option<String> {
+    let trimmed = message.trim();
+    let rest = trimmed.strip_prefix("/rename")?;
+    if rest.is_empty() {
+        return Some(String::new());
+    }
+    rest.starts_with(char::is_whitespace).then(|| chat_names::clean(rest))
 }
 
 fn contains_ci(haystack: &str, needle: &str) -> bool {
@@ -304,6 +469,56 @@ async fn send_frames(host: &HostRecord, message: &str, press_enter: bool, enter_
         }
     }
     Ok(())
+}
+
+/// Sends a host `rename` control frame over the attach WebSocket and waits for the host's `renamed` answer.
+pub async fn rename_host_async(host: &HostRecord, name: &str) -> Result<String, String> {
+    match tokio::time::timeout(SEND_TIMEOUT, rename_frame_exchange(host, name)).await {
+        Ok(r) => r,
+        Err(_) => Err("The operation was canceled.".into()),
+    }
+}
+
+async fn rename_frame_exchange(host: &HostRecord, name: &str) -> Result<String, String> {
+    if host.port == 0 || host.token.is_empty() {
+        return Err("host record has no reachable port or token".into());
+    }
+    let (mut ws, _) = tokio_tungstenite::connect_async(attach_url(host)).await.map_err(|e| e.to_string())?;
+    let payload = json!({ "type": "rename", "request": RENAME_REQUEST_ID, "name": name }).to_string();
+    ws.send(Message::text(payload)).await.map_err(|e| e.to_string())?;
+    let mut result: Option<Result<String, String>> = None;
+    while let Some(next) = ws.next().await {
+        let msg = next.map_err(|e| e.to_string())?;
+        match msg {
+            Message::Text(text) => {
+                let Ok(doc) = serde_json::from_str::<Value>(&text) else { continue };
+                if doc.get("type").and_then(Value::as_str) != Some("renamed") {
+                    continue;
+                }
+                if doc.get("request").and_then(Value::as_str) != Some(RENAME_REQUEST_ID) {
+                    continue;
+                }
+                let ok = doc.get("ok").and_then(Value::as_bool).unwrap_or(false);
+                result = Some(if ok {
+                    let actual = doc.get("name").and_then(Value::as_str).unwrap_or("");
+                    Ok(if actual.is_empty() { name.to_string() } else { actual.to_string() })
+                } else {
+                    let why = doc.get("error").and_then(Value::as_str).unwrap_or("");
+                    Err(if why.is_empty() { "The session was not renamed.".into() } else { why.to_string() })
+                });
+                break;
+            }
+            Message::Close(_) => break,
+            _ => {}
+        }
+    }
+    let _ = ws.close(Some(CloseFrame { code: CloseCode::Normal, reason: "renamed".into() })).await;
+    while let Some(Ok(message)) = ws.next().await {
+        if message.is_close() {
+            break;
+        }
+    }
+    result.unwrap_or_else(|| Err("host closed connection before confirming rename".into()))
 }
 
 #[cfg(test)]
@@ -530,5 +745,137 @@ mod tests {
         let (mut out, mut err) = (Vec::new(), Vec::new());
         assert_eq!(run_send_with(&args(&["--host", "zz", "-m", "go"]), &plain(), &list, Duration::ZERO, &mut out, &mut err), 1);
         assert_eq!(String::from_utf8(err).unwrap().trim(), r#"{"error":"no live session with hostId 'zz'"}"#);
+    }
+
+    #[test]
+    fn parse_rename_and_rename_asked_cover_valid_and_invalid_forms() {
+        let r1 = parse_rename(&args(&["--host", "abc", "--title", "  New\nName  "])).unwrap();
+        assert_eq!((r1.host_id.as_str(), r1.name.as_str()), ("abc", "New Name"));
+
+        let r2 = parse_rename(&args(&["--session", "sid-1", "--to", "Ship it"])).unwrap();
+        assert_eq!((r2.session_id.as_str(), r2.name.as_str()), ("sid-1", "Ship it"));
+
+        let r3 = parse_rename(&args(&["--match", "old", "Positional Name"])).unwrap();
+        assert_eq!((r3.match_title.as_str(), r3.name.as_str()), ("old", "Positional Name"));
+
+        assert!(parse_rename(&args(&["--title", "x"])).unwrap_err().contains("specify one of --host"));
+        assert!(parse_rename(&args(&["--host", "a", "--session", "b", "--title", "x"])).unwrap_err().contains("only one of --host"));
+        assert!(parse_rename(&args(&["--host", "a"])).unwrap_err().contains("specify a new name"));
+        assert!(parse_rename(&args(&["--host", "a", "--title", "x", "--to", "y"])).unwrap_err().contains("only one new name"));
+        assert!(parse_rename(&args(&["--host", "a", "--title", "   "])).unwrap_err().contains("cannot be empty"));
+        assert!(parse_rename(&args(&["--host", "", "--title", "x"])).unwrap_err().contains("cannot be empty"));
+        assert!(parse_rename(&args(&["--session", "   ", "--title", "x"])).unwrap_err().contains("cannot be empty"));
+        assert!(parse_rename(&args(&["--match", " ", "--title", "x"])).unwrap_err().contains("cannot be empty"));
+        assert!(parse_rename(&args(&["--host", "a", "--bogus", "x"])).unwrap_err().contains("unknown option"));
+
+        assert_eq!(rename_asked("/rename ship the thing"), Some("ship the thing".into()));
+        assert_eq!(rename_asked("  /rename   ship \n  the\tthing  "), Some("ship the thing".into()));
+        assert_eq!(rename_asked("/rename"), Some(String::new()));
+        assert_eq!(rename_asked("/rename   "), Some(String::new()));
+        for other in ["/renamed it", "/renameship", "please /rename this", "/resume", "rename this", "/Rename x", ""] {
+            assert_eq!(rename_asked(other), None, "{other}");
+        }
+    }
+
+    async fn ws_rename_host(expected_token: &'static str, accept: bool, reply_name: &'static str, error: &'static str) -> (u16, tokio::task::JoinHandle<Vec<String>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let task = tokio::spawn(async move {
+            let (mut tcp, _) = listener.accept().await.unwrap();
+            let r = sd_daemon::mini_http::read_request(&mut tcp).await.unwrap();
+            assert_eq!(r.query_value("token"), Some(expected_token));
+            sd_daemon::mini_http::write_upgrade(&mut tcp, r.websocket_key()).await.unwrap();
+            let mut ws = WebSocketStream::from_partially_read(tcp, r.leftover, Role::Server, None).await;
+            ws.send(Message::text(r#"{"type":"snapshot","title":"Old"}"#)).await.unwrap();
+            let mut list = Vec::new();
+            while let Some(Ok(m)) = ws.next().await {
+                match m {
+                    Message::Text(t) => {
+                        let txt = t.to_string();
+                        list.push(txt.clone());
+                        if let Ok(doc) = serde_json::from_str::<Value>(&txt)
+                            && doc["type"] == "rename"
+                        {
+                            let req_id = doc["request"].as_str().unwrap_or("");
+                            let answer = if accept {
+                                json!({ "type": "renamed", "request": req_id, "ok": true, "name": reply_name })
+                            } else {
+                                json!({ "type": "renamed", "request": req_id, "ok": false, "error": error })
+                            };
+                            ws.send(Message::text(json!({ "type": "title", "title": reply_name }).to_string())).await.unwrap();
+                            ws.send(Message::text(answer.to_string())).await.unwrap();
+                        }
+                    }
+                    Message::Close(_) => {
+                        let _ = ws.close(None).await;
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            list
+        });
+        (port, task)
+    }
+
+    #[test]
+    fn run_rename_and_slash_rename_via_send_use_the_host_rename_frame() {
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
+
+        let (port, received) = rt.block_on(ws_rename_host("t-ren", true, "My Desired Name", ""));
+        let mut target = host("h-agy", "Old Name", "Agy", "conv-1", "", false, true);
+        target.port = port;
+        target.token = "t-ren".into();
+        target.chat_revision = 11;
+        let hosts = vec![target.clone()];
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        assert_eq!(run_rename_with(&args(&["--host", "h-agy", "--title", "My Desired Name"]), &|| hosts.clone(), &mut out, &mut err), 0, "{}", String::from_utf8_lossy(&err));
+        assert_eq!(
+            serde_json::from_slice::<Value>(&out).unwrap(),
+            json!({ "renamed": true, "hostId": "h-agy", "sessionId": "conv-1", "provider": "Agy", "title": "My Desired Name", "kind": "chat" })
+        );
+        let frames = rt.block_on(received).unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&frames[0]).unwrap(), json!({ "type": "rename", "request": "cli-rename", "name": "My Desired Name" }));
+
+        // Sending "/rename ..." via --send on a chat host routes to the rename frame instead of burning a turn.
+        let (port2, received2) = rt.block_on(ws_rename_host("t-ren2", true, "Via Send", ""));
+        let mut target2 = target.clone();
+        target2.port = port2;
+        target2.token = "t-ren2".into();
+        let hosts2 = vec![target2];
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        assert_eq!(run_send_with(&args(&["--host", "h-agy", "-m", "/rename   Via  Send"]), &plain(), &|| hosts2.clone(), Duration::ZERO, &mut out, &mut err), 0, "{}", String::from_utf8_lossy(&err));
+        assert_eq!(
+            serde_json::from_slice::<Value>(&out).unwrap(),
+            json!({ "sent": true, "renamed": true, "hostId": "h-agy", "sessionId": "conv-1", "provider": "Agy", "title": "Via Send", "kind": "chat" })
+        );
+        let frames2 = rt.block_on(received2).unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&frames2[0]).unwrap()["type"], "rename");
+
+        // Bare "/rename" via --send fails cleanly without calling the host.
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        assert_eq!(run_send_with(&args(&["--host", "h-agy", "-m", "/rename"]), &plain(), &|| hosts2.clone(), Duration::ZERO, &mut out, &mut err), 1);
+        assert!(String::from_utf8(err).unwrap().contains("Give the session a name"));
+
+        // Host refusal propagates cleanly.
+        let (port3, _r3) = rt.block_on(ws_rename_host("t-refuse", false, "", "There is no conversation to name yet."));
+        let mut target3 = target.clone();
+        target3.port = port3;
+        target3.token = "t-refuse".into();
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        assert_eq!(run_rename_with(&args(&["--host", "h-agy", "--to", "Too Soon"]), &|| vec![target3.clone()], &mut out, &mut err), 1);
+        assert!(String::from_utf8(err).unwrap().contains("There is no conversation to name yet."));
+
+        // Terminal host and old chat revision are refused cleanly.
+        let term = host("h-term", "Term", "Agy", "", "", false, false);
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        assert_eq!(run_rename_with(&args(&["--host", "h-term", "--to", "Nope"]), &|| vec![term.clone()], &mut out, &mut err), 1);
+        assert!(String::from_utf8(err).unwrap().contains("terminal session"));
+
+        let mut old = target;
+        old.chat_revision = 4;
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        assert_eq!(run_rename_with(&args(&["--host", "h-agy", "--to", "Nope"]), &|| vec![old.clone()], &mut out, &mut err), 1);
+        assert!(String::from_utf8(err).unwrap().contains("chat revision 4"));
     }
 }

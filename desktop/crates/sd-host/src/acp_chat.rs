@@ -1263,6 +1263,7 @@ pub struct AcpChat {
     names: Box<dyn ChatNameStore>,
     /// The name given to the conversation open now, or empty: nothing the agent calls it replaces one.
     given: String,
+    initial_title: String,
     disk: Box<dyn AgentDisk>,
     /// The open conversation's calls, while another conversation is being read to move to.
     held: Option<Tools>,
@@ -1341,6 +1342,7 @@ impl AcpChat {
             turn_ended: NEVER,
             names: Box::new(MemoryChatNames::default()),
             given: String::new(),
+            initial_title: String::new(),
             disk: Box::new(NoAgentDisk),
             held: None,
             tailing: false,
@@ -1387,6 +1389,14 @@ impl AcpChat {
     /// Where a PDF is saved for an agent that cannot take one inline.
     pub fn with_attachments_dir(mut self, dir: impl Into<PathBuf>) -> Self {
         self.attachments_dir = Some(dir.into());
+        self
+    }
+
+    /// Name given when starting a brand-new conversation (ignored when resuming an existing one).
+    pub fn with_initial_title(mut self, title: impl Into<String>) -> Self {
+        if self.resume_id.is_empty() {
+            self.initial_title = crate::chat_names::clean(&title.into());
+        }
         self
     }
 
@@ -2660,6 +2670,13 @@ impl AcpChat {
                 self.session = text(&result, "sessionId").to_string();
                 self.opened(&result, record, effects);
                 record.session_id = self.session.clone();
+                if !self.session.is_empty() && !self.initial_title.is_empty() {
+                    let name = std::mem::take(&mut self.initial_title);
+                    let _ = self.names.set(&self.session, &name);
+                    self.given = name.clone();
+                    self.titled = true;
+                    self.title(&name, record, effects);
+                }
                 self.next_prompt(record, now, effects);
             }
             "fork" => {
@@ -4068,6 +4085,53 @@ mod tests_part_a {
     #[test]
     fn a_rename_is_kept_here_and_nothing_is_said_to_the_agent_open_code() {
         a_rename_is_kept_here_and_nothing_is_said_to_the_agent("OpenCode");
+    }
+
+    #[test]
+    fn an_initial_title_on_a_new_conversation_is_persisted_and_survives_prompt_and_auto_title() {
+        let names = SharedNames::default();
+        let mut chat = AcpChat::new("Agy", CWD, "", "", "", "")
+            .with_names(Box::new(names.clone()))
+            .with_initial_title("  My\nCustom   Tab  ");
+        let mut record = HostRecord { title: "My Custom Tab".into(), ..Default::default() };
+        let hello = single(sent(&chat.start()));
+        // Initial prompt arrives before session/new completes, just as HostProgram queues spec.initial_prompt.
+        assert!(chat.from_viewer(&j(r#"{"type":"user","message":{"role":"user","content":"Investigate the whole pipeline"}}"#), &mut record, t0()).is_empty());
+        let create = single(sent(&chat.from_cli(&j(&response(id(&hello), init_of("Agy"))), &mut record, t0())));
+        let opened = chat.from_cli(&j(&response(id(&create), &new_of("Agy"))), &mut record, t0());
+        let session = session_of("Agy");
+
+        assert_eq!(record.title, "My Custom Tab");
+        assert_eq!(names.of(session), "My Custom Tab");
+        assert!(sent(&opened).iter().any(|m| s(m, "method") == "session/prompt"), "initial prompt should run without clobbering title");
+
+        // Agent's auto-generated title must not replace the explicit initial title.
+        let info = chat.from_cli(&j(&update(session, r#"{"sessionUpdate":"session_info_update","title":"Investigate Pipeline Summary"}"#)), &mut record, t0());
+        assert!(!has_kind(&info, ChatEffectKind::Frame));
+        assert_eq!(record.title, "My Custom Tab");
+
+        // Reopening the conversation restores the persisted name, and with_initial_title on a resumed session does not overwrite ChatNames.
+        let mut reopened = AcpChat::new("Agy", CWD, session, "", "", "")
+            .with_names(Box::new(names.clone()))
+            .with_initial_title("Should Be Ignored On Resume");
+        let mut re_record = HostRecord::default();
+        let hello2 = single(sent(&reopened.start()));
+        let load = single(sent(&reopened.from_cli(&j(&response(id(&hello2), init_of("Agy"))), &mut re_record, t0())));
+        let loaded = reopened.from_cli(&j(&response(id(&load), &agy_loaded())), &mut re_record, t0());
+        assert_eq!(only_of(&loaded, ChatEffectKind::Reset).seed.as_ref().unwrap().title, "My Custom Tab");
+        assert_eq!(re_record.title, "My Custom Tab");
+        assert_eq!(names.of(session), "My Custom Tab");
+
+        // Resuming an un-renamed conversation with a carried host title must NOT lock it into ChatNames.
+        let other_names = SharedNames::default();
+        let mut resumed_plain = AcpChat::new("Agy", CWD, session, "", "", "")
+            .with_names(Box::new(other_names.clone()))
+            .with_initial_title("Auto Title Carried On Restart");
+        let mut plain_record = HostRecord::default();
+        let hello3 = single(sent(&resumed_plain.start()));
+        let load3 = single(sent(&resumed_plain.from_cli(&j(&response(id(&hello3), init_of("Agy"))), &mut plain_record, t0())));
+        resumed_plain.from_cli(&j(&response(id(&load3), &agy_loaded())), &mut plain_record, t0());
+        assert_eq!(other_names.of(session), "");
     }
 
     #[test]

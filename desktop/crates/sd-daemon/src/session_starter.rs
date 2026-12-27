@@ -54,11 +54,12 @@ pub fn plan(r: &StartRequest, settings: &Settings) -> Result<Option<StartPlan>, 
             // wrapper there is nothing to start, never plain claude instead.
             let wrapper = claude_profiles::require(HERETIC)?;
             let id = uuid::Uuid::new_v4().to_string();
+            let safe_title = title.clone().filter(|t| host_manager::cmd_safe(t));
             StartPlan {
-                command: host_manager::wrapper_command(&wrapper, &id, false, r.chat, None)?,
+                command: host_manager::wrapper_command(&wrapper, &id, false, r.chat, safe_title.as_deref())?,
                 session_id: id,
                 provider: "Claude".into(),
-                title: None,
+                title: safe_title,
                 kind: if r.chat { CHAT_KIND.into() } else { String::new() },
                 profile: HERETIC.into(),
                 ..base
@@ -343,8 +344,13 @@ mod tests {
         assert!(uuid::Uuid::try_parse(&chat.session_id).is_ok());
         let wrapper = claude_profiles::ClaudeWrapper::new("heretic", &script, &config);
         assert_eq!(chat.command, host_manager::wrapper_command(&wrapper, &chat.session_id, false, true, None).unwrap());
+        assert_eq!(chat.title, None);
         assert!(!chat.command.contains("opus"));
         assert!(!chat.command.contains("typed"));
+
+        let named = planned(&StartRequest { name: "Auth fix".into(), chat: true, ..req("Heretic", &dir_s) }, &s);
+        assert_eq!(named.title.as_deref(), Some("Auth fix"));
+        assert!(named.command.contains("--name \"Auth fix\""), "{}", named.command);
 
         let terminal = planned(&req("heretic", &dir_s), &s);
         assert_eq!((terminal.provider.as_str(), terminal.profile.as_str(), terminal.kind.as_str()), ("Claude", "heretic", ""));

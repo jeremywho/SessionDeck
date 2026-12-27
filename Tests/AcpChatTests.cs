@@ -256,6 +256,35 @@ public class AcpChatTests
     }
 
     [Fact]
+    public void An_initial_title_on_a_new_conversation_is_persisted_and_survives_prompt_and_auto_title()
+    {
+        var names = new MemoryChatNames();
+        var chat = new AcpChat("Agy", Cwd, "", "", "", "", names: names, initialTitle: "  My\nCustom   Tab  ");
+        var record = new HostRecord { Title = "My Custom Tab" };
+        var hello = Sent(chat.Start()).Single();
+        Assert.Empty(chat.FromViewer(J("""{"type":"user","message":{"role":"user","content":"Investigate the whole pipeline"}}"""), record, T0));
+        var create = Sent(chat.FromCli(J(Response(Id(hello), AgyInit)), record, T0)).Single();
+        var opened = chat.FromCli(J(Response(Id(create), AgyNew)), record, T0);
+        string session = SessionOf("Agy");
+
+        Assert.Equal("My Custom Tab", record.Title);
+        Assert.Equal("My Custom Tab", names.Of(session));
+        Assert.Contains(Sent(opened), m => Str(m, "method") == "session/prompt");
+
+        Assert.DoesNotContain(chat.FromCli(J(Update(session, """{"sessionUpdate":"session_info_update","title":"Auto Summary"}""")), record, T0), e => e.Kind == ChatEffectKind.Frame);
+        Assert.Equal("My Custom Tab", record.Title);
+
+        // Resuming an un-renamed conversation with a carried host title must NOT lock it into ChatNames.
+        var otherNames = new MemoryChatNames();
+        var resumed = new AcpChat("Agy", Cwd, session, "", "", "", names: otherNames, initialTitle: "Auto Title Carried On Restart");
+        var plainRecord = new HostRecord();
+        var hello2 = Sent(resumed.Start()).Single();
+        var load = Sent(resumed.FromCli(J(Response(Id(hello2), AgyInit)), plainRecord, T0)).Single();
+        resumed.FromCli(J(Response(Id(load), AgyLoaded)), plainRecord, T0);
+        Assert.Equal("", otherNames.Of(session));
+    }
+
+    [Fact]
     public void A_rename_with_no_conversation_or_nowhere_to_keep_it_is_refused_and_changes_nothing()
     {
         var early = new AcpChat("OpenCode", Cwd, "", "", "", "");

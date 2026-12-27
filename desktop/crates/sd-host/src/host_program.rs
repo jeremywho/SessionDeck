@@ -667,14 +667,18 @@ impl Host {
             pipe = Some((Arc::new(child), out, err));
         }
         let agent = if chat && spec.provider == "Codex" {
-            Some(Agent::Codex(Box::new(CodexChat::new(
+            let mut codex = CodexChat::new(
                 spec.cwd.clone(),
                 spec.session_id.clone(),
                 spec.restore_model.clone(),
                 spec.restore_effort.clone(),
                 spec.restore_mode.clone(),
                 seed_bytes,
-            ))))
+            );
+            if spec.session_id.is_empty() && !spec.title.is_empty() {
+                codex = codex.with_initial_title(&spec.title);
+            }
+            Some(Agent::Codex(Box::new(codex)))
         } else if chat && AcpChat::speaks(&spec.provider) {
             let mut acp = AcpChat::new(
                 &spec.provider,
@@ -686,6 +690,9 @@ impl Host {
             )
             .with_budget(seed_bytes)
             .with_names(Box::new(FileChatNames::new(&data_dir, spec.provider.clone())));
+            if spec.session_id.is_empty() && !spec.title.is_empty() {
+                acp = acp.with_initial_title(&spec.title);
+            }
             if spec.provider == "Agy" {
                 acp = acp.with_disk(Box::new(AgyDisk::new(
                     (!spec.agy_brain.is_empty()).then(|| PathBuf::from(&spec.agy_brain)),
@@ -736,7 +743,7 @@ impl Host {
             port,
             token: token.clone(),
             started_at,
-            title: spec.title.clone(),
+            title: if chat && spec.session_id.is_empty() && !spec.title.is_empty() { clean(&spec.title) } else { spec.title.clone() },
             ..HostRecord::default()
         };
         // A resumed agy conversation fires no SessionStart; it sits at its prompt until spoken to.

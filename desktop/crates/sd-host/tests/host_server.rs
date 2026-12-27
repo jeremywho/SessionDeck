@@ -1371,6 +1371,30 @@ fn an_acp_chat_host_sends_what_a_viewer_types_as_a_prompt_and_the_agents_reply_r
 }
 
 #[test]
+fn an_acp_chat_host_keeps_its_initial_title_past_its_initial_prompt_and_persists_it() {
+    let dir = Host::dir();
+    let fake = script(&dir, "fake-acp.ps1", FAKE_ACP);
+    let spec = HostSpec {
+        title: "  My Spawned\nTab  ".into(),
+        initial_prompt: "A very long initial prompt that should never replace the explicit tab title".into(),
+        ..acp_chat(&dir, "Agy", &fake)
+    };
+    let mut host = Host::start(dir, spec);
+    let settled = host.record_when(|r| r.session_id == ACP_SESSION && r.agent_status == "idle" && r.last_event == "Stop");
+    assert_eq!(settled.title, "My Spawned Tab");
+    assert_eq!(FileChatNames::new(host.path(), "Agy").of(ACP_SESSION), "My Spawned Tab");
+
+    let mut viewer = host.attach(0);
+    viewer.pump(|v| v.lines.len() >= 3);
+    assert_eq!(viewer.snapshot["title"], "My Spawned Tab");
+    assert!(viewer.titles.is_empty());
+
+    viewer.send_frame(r#"{"type":"kill"}"#);
+    viewer.exited();
+    assert_eq!(host.ended(Duration::from_secs(15)), Some(0), "host did not exit after it was told to end");
+}
+
+#[test]
 fn what_an_agent_says_after_its_turn_is_kept_for_a_viewer_that_was_not_watching() {
     let dir = Host::dir();
     let fake = script(&dir, "fake-acp.ps1", FAKE_ACP);

@@ -62,6 +62,7 @@ public class NativeDesktopHandoffTests
     [InlineData("--start")]
     [InlineData("--sessions")]
     [InlineData("--send")]
+    [InlineData("--rename")]
     [InlineData("--hook")]
     [InlineData("--list")]
     [InlineData("--prs")]

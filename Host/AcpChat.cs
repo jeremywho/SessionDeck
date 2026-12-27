@@ -229,6 +229,7 @@ internal sealed class AcpChat : IChatAgent
     readonly IChatNames _names;
     /// <summary>The name given to the conversation open now, or empty: nothing the agent calls it replaces one.</summary>
     string _given = "";
+    string _initialTitle = "";
 
     /// <summary>What the agent keeps on disk about a conversation, where its protocol does not say it.</summary>
     readonly IAgentDisk _disk;
@@ -295,7 +296,7 @@ internal sealed class AcpChat : IChatAgent
     internal long LogMost = 64L * 1024 * 1024;
     internal const int PageBytes = 256 * 1024, PageLines = 400;
 
-    public AcpChat(string provider, string cwd, string session, string model, string effort, string mode, int budget = 2 * 1024 * 1024, IChatNames? names = null, IAgentDisk? disk = null, string? attachmentsDir = null)
+    public AcpChat(string provider, string cwd, string session, string model, string effort, string mode, int budget = 2 * 1024 * 1024, IChatNames? names = null, IAgentDisk? disk = null, string? attachmentsDir = null, string initialTitle = "")
     {
         _names = names ?? new MemoryChatNames();
         _disk = disk ?? new NoAgentDisk();
@@ -307,6 +308,7 @@ internal sealed class AcpChat : IChatAgent
         _wantEffort = effort;
         _wantMode = mode;
         _budget = budget;
+        if (session.Length == 0 && initialTitle.Length > 0) _initialTitle = ChatNames.Clean(initialTitle);
     }
 
     public string CatalogFrame() => _catalog;
@@ -1899,6 +1901,15 @@ internal sealed class AcpChat : IChatAgent
                 _session = Text(result, "sessionId");
                 Opened(result, record, effects);
                 record.SessionId = _session;
+                if (_session.Length > 0 && _initialTitle.Length > 0)
+                {
+                    string initial = _initialTitle;
+                    _initialTitle = "";
+                    _names.Set(_session, initial);
+                    _given = initial;
+                    _titled = true;
+                    Title(initial, record, effects);
+                }
                 Next(record, now, effects);
                 break;
             case "fork":

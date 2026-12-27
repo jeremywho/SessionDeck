@@ -16,6 +16,10 @@ internal static class SessionSendCli
 
     internal sealed record ListQuery(string Provider, string Cwd, string Title, bool IncludeExited);
     internal sealed record SendRequest(string HostId, string SessionId, string Title, string Message, bool PressEnter);
+    internal sealed record RenameRequest(string HostId, string SessionId, string MatchTitle, string Name);
+
+    const string RenameRequestId = "cli-rename";
+    const int MinRenameChatRevision = 5;
 
     public static int RunList(string[] args)
     {
@@ -78,6 +82,37 @@ internal static class SessionSendCli
             return 1;
         }
 
+        if (host.IsChat && host.ChatRevision >= MinRenameChatRevision && RenameAsked(request.Message) is { } newName)
+        {
+            if (newName.Length == 0)
+            {
+                WriteError("Give the session a name: /rename <name>");
+                return 1;
+            }
+            string actualName;
+            try
+            {
+                using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+                actualName = RenameHostAsync(host, newName, cts.Token).GetAwaiter().GetResult();
+            }
+            catch (Exception ex)
+            {
+                WriteError($"failed to rename host {host.Id}: {ex.Message}");
+                return 1;
+            }
+            Console.Out.WriteLine(JsonSerializer.Serialize(new
+            {
+                sent = true,
+                renamed = true,
+                hostId = host.Id,
+                sessionId = host.SessionId,
+                provider = host.Provider,
+                title = actualName,
+                kind = ChatStream.Kind,
+            }, Json));
+            return 0;
+        }
+
         try
         {
             using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
@@ -97,6 +132,64 @@ internal static class SessionSendCli
             provider = host.Provider,
             title = host.Title,
             kind = host.IsChat ? ChatStream.Kind : "terminal",
+        }, Json));
+        return 0;
+    }
+
+    public static int RunRename(string[] args)
+    {
+        if (!Console.IsOutputRedirected && !Console.IsErrorRedirected) AttachConsole(-1);
+
+        if (args.Any(a => a is "-h" or "--help"))
+        {
+            Console.Out.WriteLine("Usage: SessionDeck --rename (--host <id> | --session <uuid> | --match <text>) (--title <name> | --name <name> | --to <name>)");
+            return 0;
+        }
+
+        var (request, error) = ParseRename(args);
+        if (request == null)
+        {
+            WriteError(error ?? "invalid arguments");
+            return 1;
+        }
+
+        var (host, resolveError) = ResolveTarget(HostManager.Discover(prune: false), new SendRequest(request.HostId, request.SessionId, request.MatchTitle, "", true));
+        if (host == null)
+        {
+            WriteError(resolveError ?? "session not found");
+            return 1;
+        }
+        if (!host.IsChat)
+        {
+            WriteError($"host {host.Id} is a terminal session; --rename is supported on chat sessions");
+            return 1;
+        }
+        if (host.ChatRevision < MinRenameChatRevision)
+        {
+            WriteError($"host {host.Id} is on chat revision {host.ChatRevision} and does not support live rename");
+            return 1;
+        }
+
+        string actualName;
+        try
+        {
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+            actualName = RenameHostAsync(host, request.Name, cts.Token).GetAwaiter().GetResult();
+        }
+        catch (Exception ex)
+        {
+            WriteError($"failed to rename host {host.Id}: {ex.Message}");
+            return 1;
+        }
+
+        Console.Out.WriteLine(JsonSerializer.Serialize(new
+        {
+            renamed = true,
+            hostId = host.Id,
+            sessionId = host.SessionId,
+            provider = host.Provider,
+            title = actualName,
+            kind = ChatStream.Kind,
         }, Json));
         return 0;
     }
@@ -228,6 +321,84 @@ internal static class SessionSendCli
         return (new SendRequest(hostId.Trim(), sessionId.Trim(), title.Trim(), trimmed, pressEnter), null);
     }
 
+    internal static (RenameRequest? Request, string? Error) ParseRename(string[] args)
+    {
+        string hostId = "", sessionId = "", matchTitle = "", name = "";
+        int targets = 0, names = 0;
+
+        for (int i = 0; i < args.Length; i++)
+        {
+            string a = args[i];
+            string NextValue(string flag)
+            {
+                if (i + 1 >= args.Length) throw new ArgumentException($"missing value for {flag}");
+                return args[++i];
+            }
+            try
+            {
+                switch (a)
+                {
+                    case "--host":
+                    case "--id":
+                        hostId = NextValue(a);
+                        if (string.IsNullOrWhiteSpace(hostId)) return (null, $"{a} cannot be empty");
+                        targets++;
+                        break;
+                    case "--session":
+                        sessionId = NextValue(a);
+                        if (string.IsNullOrWhiteSpace(sessionId)) return (null, $"{a} cannot be empty");
+                        targets++;
+                        break;
+                    case "--match":
+                    case "--from":
+                        matchTitle = NextValue(a);
+                        if (string.IsNullOrWhiteSpace(matchTitle)) return (null, $"{a} cannot be empty");
+                        targets++;
+                        break;
+                    case "--title":
+                    case "--name":
+                    case "--to":
+                    case "--new-title":
+                    case "-t":
+                    case "-n":
+                        name = NextValue(a);
+                        names++;
+                        break;
+                    case "--json":
+                        break;
+                    default:
+                        if (a.StartsWith('-')) return (null, $"unknown option: {a}");
+                        name = a;
+                        names++;
+                        break;
+                }
+            }
+            catch (ArgumentException ex)
+            {
+                return (null, ex.Message);
+            }
+        }
+
+        if (targets == 0) return (null, "specify one of --host, --session, or --match");
+        if (targets > 1) return (null, "specify only one of --host, --session, or --match");
+        if (names == 0) return (null, "specify a new name with --title, --name, or --to");
+        if (names > 1) return (null, "specify only one new name");
+
+        string cleaned = ChatNames.Clean(name);
+        if (cleaned.Length == 0) return (null, "name cannot be empty");
+
+        return (new RenameRequest(hostId.Trim(), sessionId.Trim(), matchTitle.Trim(), cleaned), null);
+    }
+
+    internal static string? RenameAsked(string message)
+    {
+        string trimmed = message.Trim();
+        if (!trimmed.StartsWith("/rename", StringComparison.Ordinal)) return null;
+        string rest = trimmed["/rename".Length..];
+        if (rest.Length == 0) return "";
+        return char.IsWhiteSpace(rest[0]) ? ChatNames.Clean(rest) : null;
+    }
+
     internal static List<HostRecord> FilterHosts(IEnumerable<HostRecord> hosts, ListQuery query) =>
         hosts
             .Where(h => query.IncludeExited || !h.HasExited)
@@ -301,6 +472,65 @@ internal static class SessionSendCli
             try { await ws.CloseAsync(WebSocketCloseStatus.NormalClosure, "sent", ct).ConfigureAwait(false); }
             catch (WebSocketException) { }
         }
+    }
+
+    internal static async Task<string> RenameHostAsync(HostRecord host, string name, CancellationToken ct)
+    {
+        if (host.Port <= 0 || string.IsNullOrEmpty(host.Token))
+            throw new InvalidOperationException("host record has no reachable port or token");
+
+        using var ws = new ClientWebSocket();
+        var uri = new Uri($"ws://127.0.0.1:{host.Port}/attach?token={Uri.EscapeDataString(host.Token)}&after={long.MaxValue}&passive=1");
+        await ws.ConnectAsync(uri, ct).ConfigureAwait(false);
+
+        string payload = JsonSerializer.Serialize(new { type = "rename", request = RenameRequestId, name });
+        await ws.SendAsync(Encoding.UTF8.GetBytes(payload), WebSocketMessageType.Text, true, ct).ConfigureAwait(false);
+
+        var buf = new byte[8192];
+        var ms = new MemoryStream();
+        string? result = null;
+        string? error = null;
+        while (ws.State == WebSocketState.Open)
+        {
+            var r = await ws.ReceiveAsync(buf, ct).ConfigureAwait(false);
+            if (r.MessageType == WebSocketMessageType.Close) break;
+            if (r.MessageType != WebSocketMessageType.Text) continue;
+            ms.Write(buf, 0, r.Count);
+            if (!r.EndOfMessage) continue;
+            string text = Encoding.UTF8.GetString(ms.GetBuffer(), 0, (int)ms.Length);
+            ms.SetLength(0);
+            try
+            {
+                using var doc = JsonDocument.Parse(text);
+                var root = doc.RootElement;
+                if (root.ValueKind != JsonValueKind.Object) continue;
+                if (!root.TryGetProperty("type", out var t) || t.ValueKind != JsonValueKind.String || t.GetString() != "renamed") continue;
+                if (!root.TryGetProperty("request", out var req) || req.ValueKind != JsonValueKind.String || req.GetString() != RenameRequestId) continue;
+                bool ok = root.TryGetProperty("ok", out var o) && o.ValueKind == JsonValueKind.True;
+                if (ok)
+                {
+                    string actual = root.TryGetProperty("name", out var n) && n.ValueKind == JsonValueKind.String ? n.GetString() ?? "" : "";
+                    result = actual.Length > 0 ? actual : name;
+                }
+                else
+                {
+                    string why = root.TryGetProperty("error", out var e) && e.ValueKind == JsonValueKind.String ? e.GetString() ?? "" : "";
+                    error = why.Length > 0 ? why : "The session was not renamed.";
+                }
+                break;
+            }
+            catch (JsonException) { }
+        }
+
+        if (ws.State == WebSocketState.Open)
+        {
+            try { await ws.CloseAsync(WebSocketCloseStatus.NormalClosure, "renamed", ct).ConfigureAwait(false); }
+            catch (WebSocketException) { }
+        }
+
+        if (error != null) throw new InvalidOperationException(error);
+        if (result == null) throw new InvalidOperationException("host closed connection before confirming rename");
+        return result;
     }
 
     static void WriteError(string message) =>

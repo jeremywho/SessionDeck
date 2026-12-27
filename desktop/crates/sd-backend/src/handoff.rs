@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 pub const USE_WPF_VARIABLE: &str = "SD_USE_WPF";
 pub const NATIVE_DESKTOP_EXE: &str = "sessiondeck-desktop.exe";
 
-const HEADLESS_COMMANDS: [&str; 10] = ["--host", "--gateway", "--daemon", "--start", "--sessions", "--send", "--hook", "--list", "--prs", "--windows"];
+const HEADLESS_COMMANDS: [&str; 11] = ["--host", "--gateway", "--daemon", "--start", "--sessions", "--send", "--rename", "--hook", "--list", "--prs", "--windows"];
 
 /// The native deck beside this exe, when a bare launch should hand off to it; `None` keeps this process. A headless
 /// command, `--wpf` or `SD_USE_WPF` always stays here.

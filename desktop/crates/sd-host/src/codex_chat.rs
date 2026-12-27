@@ -120,6 +120,7 @@ pub struct CodexChat {
     goal: Option<GoalState>,
     turn_starting: bool,
     titled: bool,
+    initial_title: String,
     skills_requested: bool,
 }
 
@@ -161,12 +162,20 @@ impl CodexChat {
             goal: None,
             turn_starting: false,
             titled: false,
+            initial_title: String::new(),
             skills_requested: false,
         }
     }
 
     pub fn with_attachments_dir(mut self, dir: impl Into<PathBuf>) -> Self {
         self.attachments_dir = Some(dir.into());
+        self
+    }
+
+    pub fn with_initial_title(mut self, title: impl Into<String>) -> Self {
+        if self.resume.is_empty() {
+            self.initial_title = crate::chat_names::clean(&title.into());
+        }
         self
     }
 
@@ -1056,6 +1065,7 @@ impl CodexChat {
                 }
                 effects.push(ChatEffect::reply(tag, renamed_frame(request, &pending.name)));
             }
+            "initial_name" => {}
             "goal" => {
                 if ok {
                     let parsed = get(res, "goal").and_then(parse_goal);
@@ -1192,6 +1202,13 @@ impl CodexChat {
         } else {
             record.session_id = self.thread.clone();
             record.transcript_path = path.to_string();
+            if !self.thread.is_empty() && !self.initial_title.is_empty() {
+                let initial = std::mem::take(&mut self.initial_title);
+                self.titled = true;
+                retitle(&initial, record, effects);
+                let params = json!({ "threadId": self.thread, "name": initial });
+                effects.push(self.call("thread/name/set", params, Pending::new("initial_name").session(self.thread.clone()).name(initial)));
+            }
             self.flush(effects);
         }
     }
@@ -3092,6 +3109,42 @@ mod tests {
         let none = single(early.rename("n2", "too soon", "viewer-b", &mut HostRecord::default()));
         assert_eq!((none.kind, none.tag.as_str()), (ChatEffectKind::Reply, "viewer-b"));
         assert_eq!(raw(&none), r#"{"type":"renamed","request":"n2","ok":false,"error":"There is no conversation to name yet."}"#);
+    }
+
+    #[test]
+    fn an_initial_title_on_a_new_thread_sets_codex_thread_name_and_survives_initial_prompt() {
+        let mut chat = CodexChat::new(r"C:\work", "", "", "", FULL, DEFAULT_SEED_BYTES).with_initial_title("  Codex\nRefactor  ");
+        let mut record = HostRecord { title: "Codex Refactor".into(), ..Default::default() };
+        let hello = single(sent(&chat.start()));
+        chat.from_viewer(&j(r#"{"type":"user","message":{"role":"user","content":"Audit the whole repo"}}"#), &mut record, t0());
+        let next = sent(&chat.from_cli(&response(id(&hello), "{}"), &mut record, t0()));
+        let started = sent(&chat.from_cli(&response(id(&find(&next, "thread/start")), &thread_result(THREAD)), &mut record, t0()));
+
+        let set_pos = started.iter().position(|m| method(m) == "thread/name/set").expect("thread/name/set sent");
+        let turn_pos = started.iter().position(|m| method(m) == "turn/start").expect("turn/start sent");
+        assert!(set_pos < turn_pos, "thread/name/set should precede turn/start");
+        assert_eq!(started[set_pos]["params"]["threadId"], THREAD);
+        assert_eq!(started[set_pos]["params"]["name"], "Codex Refactor");
+        assert_eq!(record.title, "Codex Refactor");
+
+        // Completing the initial userMessage must not overwrite the explicit title.
+        assert!(frames(&chat.from_cli(&item("completed", &user_item("u1", "Audit the whole repo")), &mut record, t0())).is_empty());
+        assert_eq!(record.title, "Codex Refactor");
+
+        // A newer rename arriving while initial_name is still in flight must not be reverted when initial_name answers.
+        let newer = note("thread/name/updated", &on_thread(r#"{"threadId":"THREAD","threadName":"Newer Name"}"#));
+        chat.from_cli(&newer, &mut record, t0());
+        assert_eq!(record.title, "Newer Name");
+        assert!(chat.from_cli(&response(id(&started[set_pos]), "{}"), &mut record, t0()).is_empty());
+        assert_eq!(record.title, "Newer Name");
+
+        // Resuming an existing thread ignores with_initial_title and does not call thread/name/set.
+        let mut resumed = CodexChat::new(r"C:\work", THREAD, "", "", FULL, DEFAULT_SEED_BYTES).with_initial_title("Carried Preview");
+        let mut r_rec = HostRecord::default();
+        let h2 = single(sent(&resumed.start()));
+        let n2 = sent(&resumed.from_cli(&response(id(&h2), "{}"), &mut r_rec, t0()));
+        let r_out = sent(&resumed.from_cli(&response(id(&find(&n2, "thread/resume")), &thread_result(THREAD)), &mut r_rec, t0()));
+        assert!(!r_out.iter().any(|m| method(m) == "thread/name/set"));
     }
 
     #[test]

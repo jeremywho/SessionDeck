@@ -46,10 +46,11 @@ internal sealed class CodexChat : IChatAgent
     string _thread = "", _resume, _turn = "", _model, _effort, _mode, _catalog = "", _goalFrame = "", _usageFrame = "", _rateLimitsFrame = "", _diffFrame = "", _queueFrame = "";
     GoalState? _goal;
     bool _turnStarting, _titled, _skillsRequested;
+    string _initialTitle = "";
 
     /// <param name="session">The thread to resume, or empty to start one.</param>
     /// <param name="budget">How many bytes of earlier conversation the scrollback is started with.</param>
-    public CodexChat(string cwd, string session, string model, string effort, string mode, int budget = 2 * 1024 * 1024, string? attachmentsDir = null)
+    public CodexChat(string cwd, string session, string model, string effort, string mode, int budget = 2 * 1024 * 1024, string? attachmentsDir = null, string initialTitle = "")
     {
         _cwd = cwd;
         _attachmentsDir = attachmentsDir;
@@ -58,6 +59,7 @@ internal sealed class CodexChat : IChatAgent
         _effort = effort;
         _mode = mode is Ask or Plan ? mode : Full;
         _budget = budget;
+        if (session.Length == 0 && initialTitle.Length > 0) _initialTitle = ChatNames.Clean(initialTitle);
     }
 
     public string Thread => _thread;
@@ -954,6 +956,14 @@ internal sealed class CodexChat : IChatAgent
                 {
                     record.SessionId = _thread;
                     record.TranscriptPath = Text(thread, "path");
+                    if (_thread.Length > 0 && _initialTitle.Length > 0)
+                    {
+                        string initial = _initialTitle;
+                        _initialTitle = "";
+                        _titled = true;
+                        Title(initial, record, effects);
+                        effects.Add(Call("thread/name/set", new { threadId = _thread, name = initial }, new Pending("initial_name", Session: _thread, Name: initial)));
+                    }
                     Flush(effects);
                 }
                 break;
@@ -1019,6 +1029,8 @@ internal sealed class CodexChat : IChatAgent
                 // The thread may have been left meanwhile: the name is the one it was given for.
                 if (pending.Session == _thread) { _titled = true; Title(pending.Name, record, effects); }
                 effects.Add(new Effect(Kind.Reply, ChatSessions.RenamedFrame(pending.Request, pending.Name), pending.Tag));
+                break;
+            case "initial_name":
                 break;
             case "goal":
                 if (ok)

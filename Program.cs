@@ -14,7 +14,7 @@ internal static class Program
     internal const string UseWpfVariable = "SD_USE_WPF";
     internal const string NativeDesktopExe = "sessiondeck-desktop.exe";
 
-    static readonly string[] HeadlessCommands = ["--host", "--gateway", "--daemon", "--start", "--sessions", "--send", "--hook", "--list", "--prs", "--windows"];
+    static readonly string[] HeadlessCommands = ["--host", "--gateway", "--daemon", "--start", "--sessions", "--send", "--rename", "--hook", "--list", "--prs", "--windows"];
 
     /// <summary>
     /// The native deck beside this exe, when a bare launch should hand off to it; null keeps this process. A headless
@@ -62,6 +62,12 @@ internal static class Program
         if (args.Length > 0 && args[0] == "--send")
         {
             Environment.Exit(SessionSendCli.RunSend(args[1..]));
+            return;
+        }
+
+        if (args.Length > 0 && args[0] == "--rename")
+        {
+            Environment.Exit(SessionSendCli.RunRename(args[1..]));
             return;
         }
 

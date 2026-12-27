@@ -27,6 +27,7 @@ fn dispatch(args: &[String]) -> i32 {
         Some("--start") => cli_start::run(rest, &StartDeps { find_gateway: &find_gateway, start_direct: &start_direct }),
         Some("--sessions") => cli_send::run_list(rest, &all_hosts),
         Some("--send") => cli_send::run_send(rest, &all_hosts),
+        Some("--rename") => cli_send::run_rename(rest, &all_hosts),
         Some("--hook") => cli_hook::run(rest),
         Some("--list") => {
             cli_start::attach_parent_console();

@@ -33,7 +33,8 @@ internal static class SessionStarter
                 // Without the wrapper there is nothing to start (the caller is told so), never plain claude instead.
                 var wrapper = ClaudeProfiles.Require(ClaudeProfiles.Heretic);
                 string id = Guid.NewGuid().ToString();
-                return new StartPlan(id, "Claude", HostManager.WrapperCommand(wrapper, id, resume: false, r.Chat), cwd, null, r.Prompt, r.Chat ? ChatStream.Kind : "", Profile: ClaudeProfiles.Heretic);
+                string? safeTitle = name.Length > 0 && HostManager.CmdSafe(name) ? name : null;
+                return new StartPlan(id, "Claude", HostManager.WrapperCommand(wrapper, id, resume: false, r.Chat, safeTitle), cwd, safeTitle, r.Prompt, r.Chat ? ChatStream.Kind : "", Profile: ClaudeProfiles.Heretic);
             }
             case "codex":
                 // A chat has no thread until its app server starts one; the model and effort picked go with the first turn.

@@ -274,8 +274,8 @@ internal static class HostProgram
         bool chat = spec.Kind == ChatStream.Kind;
         if (chat) _pipe = new PipeChild(commandLine, spec.Cwd);
         int seedBytes = Math.Max(spec.RingBytes, 64 * 1024) / 2;
-        if (chat && spec.Provider == "Codex") _agent = new CodexChat(spec.Cwd, spec.SessionId, spec.RestoreModel, spec.RestoreEffort, spec.RestoreMode, seedBytes);
-        else if (chat && AcpChat.Speaks(spec.Provider)) _agent = new AcpChat(spec.Provider, spec.Cwd, spec.SessionId, spec.RestoreModel, spec.RestoreEffort, spec.RestoreMode, seedBytes, new ChatNames(Path.GetDirectoryName(spec.HostsDir)!, spec.Provider), spec.Provider == "Agy" ? new AgyDisk(spec.AgyBrain.Length > 0 ? spec.AgyBrain : null) : null);
+        if (chat && spec.Provider == "Codex") _agent = new CodexChat(spec.Cwd, spec.SessionId, spec.RestoreModel, spec.RestoreEffort, spec.RestoreMode, seedBytes, initialTitle: spec.SessionId.Length == 0 ? spec.Title : "");
+        else if (chat && AcpChat.Speaks(spec.Provider)) _agent = new AcpChat(spec.Provider, spec.Cwd, spec.SessionId, spec.RestoreModel, spec.RestoreEffort, spec.RestoreMode, seedBytes, new ChatNames(Path.GetDirectoryName(spec.HostsDir)!, spec.Provider), spec.Provider == "Agy" ? new AgyDisk(spec.AgyBrain.Length > 0 ? spec.AgyBrain : null) : null, initialTitle: spec.SessionId.Length == 0 ? spec.Title : "");
         // A terminal only: a chat's CLI is the one on the pipes, whoever speaks its protocol.
         if (!chat)
         {
@@ -303,7 +303,7 @@ internal static class HostProgram
             Port = port,
             Token = token,
             StartedAt = DateTime.UtcNow,
-            Title = spec.Title,
+            Title = chat && spec.SessionId.Length == 0 && spec.Title.Length > 0 ? ChatNames.Clean(spec.Title) : spec.Title,
         };
         // A resumed agy conversation fires no SessionStart; it sits at its prompt until spoken to.
         if (spec.Provider == "Agy" && spec.CommandLine.Contains(Hooks.AgyHooksDirPlaceholder))

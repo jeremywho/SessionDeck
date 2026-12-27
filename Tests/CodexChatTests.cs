@@ -561,6 +561,37 @@ public class CodexChatTests
     }
 
     [Fact]
+    public void An_initial_title_on_a_new_thread_sets_codex_thread_name_and_survives_initial_prompt()
+    {
+        var chat = new CodexChat(@"C:\work", "", "", "", CodexChat.Full, initialTitle: "  Codex\nRefactor  ");
+        var record = new HostRecord { Title = "Codex Refactor" };
+        var hello = Sent(chat.Start()).Single();
+        chat.FromViewer(J("""{"type":"user","message":{"role":"user","content":"Audit the whole repo"}}"""), record, T0);
+        var next = Sent(chat.FromCli(J(Response(Id(hello), "{}")), record, T0));
+        var started = Sent(chat.FromCli(J(Response(Id(next.Single(m => Method(m) == "thread/start")), ThreadResult.Replace("THREAD", Thread))), record, T0));
+
+        int setPos = started.FindIndex(m => Method(m) == "thread/name/set");
+        int turnPos = started.FindIndex(m => Method(m) == "turn/start");
+        Assert.True(setPos >= 0 && turnPos > setPos);
+        Assert.Equal(Thread, started[setPos].GetProperty("params").GetProperty("threadId").GetString());
+        Assert.Equal("Codex Refactor", started[setPos].GetProperty("params").GetProperty("name").GetString());
+        Assert.Equal("Codex Refactor", record.Title);
+        Assert.DoesNotContain(chat.FromCli(J(Item("completed", UserItem("u1", "Audit the whole repo"))), record, T0), e => e.Kind == ChatEffectKind.Frame);
+        Assert.Equal("Codex Refactor", record.Title);
+        chat.FromCli(J(Note("thread/name/updated", "{\"threadId\":\"" + Thread + "\",\"threadName\":\"Newer Name\"}")), record, T0);
+        Assert.Equal("Newer Name", record.Title);
+        Assert.Empty(chat.FromCli(J(Response(Id(started[setPos]), "{}")), record, T0));
+        Assert.Equal("Newer Name", record.Title);
+
+        var resumed = new CodexChat(@"C:\work", Thread, "", "", CodexChat.Full, initialTitle: "Carried Preview");
+        var rRec = new HostRecord();
+        var h2 = Sent(resumed.Start()).Single();
+        var n2 = Sent(resumed.FromCli(J(Response(Id(h2), "{}")), rRec, T0));
+        var rOut = Sent(resumed.FromCli(J(Response(Id(n2.Single(m => Method(m) == "thread/resume")), ThreadResult.Replace("THREAD", Thread))), rRec, T0));
+        Assert.DoesNotContain(rOut, m => Method(m) == "thread/name/set");
+    }
+
+    [Fact]
     public void A_name_given_to_the_thread_becomes_the_title_and_what_is_not_an_object_is_let_go()
     {
         var (chat, record) = Open();
