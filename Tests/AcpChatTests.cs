@@ -1104,6 +1104,11 @@ public class AcpChatTests
         Assert.Equal(("success", false, "The reply was cut off at the model's length limit."), (Str(cut[0], "subtype"), cut[0].GetProperty("is_error").GetBoolean(), Str(cut[0], "result")));
         Assert.Equal(("note", "The reply was cut off at the model's length limit."), (Str(cut[1], "subtype"), Str(cut[1], "text")));
 
+        var capped = End("two-b", Stopped("max_turn_requests"));
+        Assert.Equal(new[] { "result", "host" }, capped.Select(Type));
+        Assert.Equal(("success", false, "Reached the turn's tool-round limit. Send \"continue\" to keep going."), (Str(capped[0], "subtype"), capped[0].GetProperty("is_error").GetBoolean(), Str(capped[0], "result")));
+        Assert.Equal(("note", "Reached the turn's tool-round limit. Send \"continue\" to keep going."), (Str(capped[1], "subtype"), Str(capped[1], "text")));
+
         var failed = End("three", """{"code":-32603,"message":"Internal error: model unavailable"}""", error: true);
         Assert.Equal(("error", true, "Internal error: model unavailable"), (Str(failed.Single(), "subtype"), failed.Single().GetProperty("is_error").GetBoolean(), Str(failed.Single(), "result")));
         var mute = End("four", """{"code":-32603}""", error: true);

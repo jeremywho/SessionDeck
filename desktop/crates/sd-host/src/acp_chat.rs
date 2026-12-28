@@ -2751,6 +2751,8 @@ impl AcpChat {
                     "The model declined to answer.".to_string()
                 } else if stop == "max_tokens" {
                     "The reply was cut off at the model's length limit.".to_string()
+                } else if stop == "max_turn_requests" {
+                    "Reached the turn's tool-round limit. Send \"continue\" to keep going.".to_string()
                 } else {
                     String::new()
                 };
@@ -5129,6 +5131,17 @@ mod tests_part_a {
             (s(&cut[0], "subtype").as_str(), flag(&cut[0], "is_error"), s(&cut[0], "result").as_str())
         );
         assert_eq!(("note", "The reply was cut off at the model's length limit."), (s(&cut[1], "subtype").as_str(), s(&cut[1], "text").as_str()));
+
+        let capped = end(&mut chat, &mut record, "two-b", &stopped("max_turn_requests"), false);
+        assert_eq!(strings(&["result", "host"]), types(&capped));
+        assert_eq!(
+            ("success", false, "Reached the turn's tool-round limit. Send \"continue\" to keep going."),
+            (s(&capped[0], "subtype").as_str(), flag(&capped[0], "is_error"), s(&capped[0], "result").as_str())
+        );
+        assert_eq!(
+            ("note", "Reached the turn's tool-round limit. Send \"continue\" to keep going."),
+            (s(&capped[1], "subtype").as_str(), s(&capped[1], "text").as_str())
+        );
 
         let failed = end(&mut chat, &mut record, "three", r#"{"code":-32603,"message":"Internal error: model unavailable"}"#, true);
         assert_eq!(

@@ -2040,7 +2040,7 @@ internal sealed class AcpChat : IChatAgent
                 // A turn that was stopped or failed leaves nothing running: its calls were cut off.
                 if (failed || stop == "cancelled")
                     foreach (var tool in _tools.Values.Where(t => t.Live && !t.Done)) tool.Live = false;
-                string said = !ok ? (why.Length > 0 ? why : $"{NameOf(_provider)} did not finish the turn") : stop == "refusal" ? "The model declined to answer." : stop == "max_tokens" ? "The reply was cut off at the model's length limit." : "";
+                string said = !ok ? (why.Length > 0 ? why : $"{NameOf(_provider)} did not finish the turn") : stop == "refusal" ? "The model declined to answer." : stop == "max_tokens" ? "The reply was cut off at the model's length limit." : stop == "max_turn_requests" ? "Reached the turn's tool-round limit. Send \"continue\" to keep going." : "";
                 effects.Add(Durable(failed || stop == "cancelled" || said.Length > 0
                     ? new { type = "result", subtype = failed ? "error" : stop == "cancelled" ? "error_during_execution" : "success", is_error = failed, result = said }
                     : Over(now)));
