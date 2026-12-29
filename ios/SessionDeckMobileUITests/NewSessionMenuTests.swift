@@ -29,10 +29,10 @@ final class NewSessionMenuTests: XCTestCase {
             .sorted { $0.frame.minY < $1.frame.minY }
             .map { $0.label }
         print("PROBE menu=\(items)")
-        XCTAssertEqual(items.count, 10, "the menu does not offer what it did")
+        XCTAssertEqual(items.count, 6, "the menu does not offer what it did")
         let chats = items.prefix { $0.hasSuffix(" chat") }
-        XCTAssertEqual(Array(chats), ["New Claude chat", "New Claude Heretic chat", "New Codex chat", "New AGY chat", "New OpenCode chat", "New AEH chat"])
-        XCTAssertEqual(Array(items.dropFirst(chats.count)), ["New Claude session", "New Claude Heretic session", "New Codex session", "New AGY session", "New terminal"])
+        XCTAssertEqual(Array(chats), ["New Claude chat", "New Codex chat", "New AGY chat", "New OpenCode chat", "New AEH chat"])
+        XCTAssertEqual(Array(items.dropFirst(chats.count)), ["New terminal"])
         sleep(4)
 
         // Put away with a tap outside it: nothing was chosen.

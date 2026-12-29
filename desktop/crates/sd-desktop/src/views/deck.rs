@@ -13,7 +13,7 @@ use gpui_kit::{
     canvas, div, px, relative,
 };
 use sd_deck::{DividerDrag, DropColumn, DropSide, drop_target, tab_strip_widths};
-use sd_protocol::{ClaudeProfileDto, DesktopStartRequest};
+use sd_protocol::DesktopStartRequest;
 
 use super::pr_pane::PrPaneView;
 use crate::state::{AppActionSink, AppCommand, AppState, TabItem};
@@ -350,8 +350,6 @@ pub fn tab_menu(tab: &TabItem, group_idx: usize, info: &TabInfo) -> Vec<MenuEntr
 }
 
 pub struct LaunchMenu<'a> {
-    pub heretic_available: bool,
-    pub accounts: &'a [ClaudeProfileDto],
     pub folders: &'a [String],
     pub has_pr_pane: bool,
     /// The column the `+` belongs to (an index into the deck's groups); none on an empty deck.
@@ -363,27 +361,16 @@ pub fn launcher_menu(m: &LaunchMenu<'_>) -> Vec<MenuEntry> {
     let start = |provider: &str, chat: bool, profile: &str| {
         launch_commands(m.column_active, launch_request(provider, chat, profile, m.folders))
     };
-    let mut entries = vec![MenuEntry::Heading("Chat"), item("New Claude", start("Claude", true, ""))];
-    if m.heretic_available {
-        entries.push(item("New Claude Heretic", start("Heretic", true, "")));
-    }
-    entries.push(item("New Codex", start("Codex", true, "")));
-    entries.push(item("New AGY", start("Agy", true, "")));
-    entries.push(item("New OpenCode", start("OpenCode", true, "")));
-    entries.push(item("New AEH", start("Aeh", true, "")));
-    entries.push(MenuEntry::Separator);
-    entries.push(MenuEntry::Heading("Terminal"));
-    entries.push(item("New Claude", start("Claude", false, "")));
-    if m.heretic_available {
-        entries.push(item("New Claude Heretic", start("Heretic", false, "")));
-    }
-    entries.push(item("New Codex", start("Codex", false, "")));
-    entries.push(item("New AGY", start("Agy", false, "")));
-    entries.push(item("New shell", start("Shell", false, "")));
-    for account in m.accounts.iter().filter(|a| !a.name.is_empty()) {
-        let label = if account.label.is_empty() { &account.name } else { &account.label };
-        entries.push(item(format!("New Claude ({label})"), start("Claude", false, &account.name)));
-    }
+    let mut entries = vec![
+        MenuEntry::Heading("Chat"),
+        item("New Claude", start("Claude", true, "")),
+        item("New Codex", start("Codex", true, "")),
+        item("New AGY", start("Agy", true, "")),
+        item("New OpenCode", start("OpenCode", true, "")),
+        item("New AEH", start("Aeh", true, "")),
+        MenuEntry::Separator,
+        item("New terminal", start("Shell", false, "")),
+    ];
     let layout = match m.group_idx {
         Some(gi) => {
             let mut layout = vec![
@@ -602,8 +589,6 @@ struct DeckSnapshot {
     flyout: Option<usize>,
     has_pr_pane: bool,
     pr_total: i32,
-    heretic_available: bool,
-    accounts: Vec<ClaudeProfileDto>,
     folders: Vec<String>,
     sessions: HashMap<String, TabInfo>,
 }
@@ -642,8 +627,6 @@ impl DeckSnapshot {
             flyout: state.active_flyout,
             has_pr_pane: state.deck.pr_pane().is_some(),
             pr_total: state.prs.total,
-            heretic_available: state.profiles.heretic_available,
-            accounts: state.profiles.accounts.clone(),
             folders: state.folders.clone(),
             sessions,
         }
@@ -661,8 +644,6 @@ impl DeckSnapshot {
 
     fn launch_menu<'a>(&'a self, group_idx: Option<usize>, column_active: Option<&'a str>) -> LaunchMenu<'a> {
         LaunchMenu {
-            heretic_available: self.heretic_available,
-            accounts: &self.accounts,
             folders: &self.folders,
             has_pr_pane: self.has_pr_pane,
             group_idx,
@@ -1716,15 +1697,9 @@ mod tests {
     }
 
     #[test]
-    fn the_launcher_menu_offers_heretic_accounts_and_the_pr_column_only_when_they_apply() {
-        let accounts = vec![
-            ClaudeProfileDto { name: "work".into(), config_dir: "x".into(), label: "Work account".into() },
-            ClaudeProfileDto { name: "alt".into(), config_dir: "y".into(), label: String::new() },
-        ];
+    fn the_launcher_menu_offers_chats_terminal_and_the_pr_column_only_when_it_applies() {
         let folders = vec!["C:\\home".to_string()];
         let menu = LaunchMenu {
-            heretic_available: false,
-            accounts: &[],
             folders: &folders,
             has_pr_pane: true,
             group_idx: Some(2),
@@ -1736,34 +1711,25 @@ mod tests {
         assert_eq!(
             labels(&plain),
             vec![
-                "# Chat", "New Claude", "New Codex", "New AGY", "New OpenCode", "New AEH", "-", "# Terminal", "New Claude",
-                "New Codex", "New AGY", "New shell", "-", "# Layout", "Add spacer column to the left",
-                "Add spacer column to the right", "-", "Unpin this column",
+                "# Chat", "New Claude", "New Codex", "New AGY", "New OpenCode", "New AEH", "-", "New terminal", "-",
+                "# Layout", "Add spacer column to the left", "Add spacer column to the right", "-", "Unpin this column",
             ]
         );
 
-        let full = launcher_menu(&LaunchMenu { heretic_available: true, accounts: &accounts, has_pr_pane: false, ..menu });
-        let heretic = commands(&full, "New Claude Heretic");
-        assert_eq!(heretic.len(), 2, "one chat and one terminal");
-        assert!(matches!(&heretic[0][1], AppCommand::StartSession(r) if r.provider == "Heretic" && r.chat));
-        assert!(matches!(&heretic[1][1], AppCommand::StartSession(r) if r.provider == "Heretic" && !r.chat));
-        let work = commands(&full, "New Claude (Work account)");
-        assert!(matches!(&work[0][1], AppCommand::StartSession(r) if r.profile == "work" && !r.chat && r.cwd == "C:\\home"));
-        assert_eq!(commands(&full, "New Claude (alt)").len(), 1, "an unlabelled account is named");
+        let full = launcher_menu(&LaunchMenu { has_pr_pane: false, ..menu });
         assert_eq!(commands(&full, "Add pull requests column to the right"), vec![vec![AppCommand::AddPrPane { at: 3 }]]);
         assert_eq!(commands(&full, "Add spacer column to the left"), vec![vec![AppCommand::AddSpacer { at: 2 }]]);
         assert_eq!(commands(&full, "Unpin this column"), vec![vec![AppCommand::UnpinGroup(2)]]);
         let opencode = commands(&full, "New OpenCode");
         assert_eq!(opencode[0][0], AppCommand::ActivateTab("h1".into()));
         assert!(matches!(&opencode[0][1], AppCommand::StartSession(r) if r.provider == "OpenCode" && r.chat));
-        assert!(matches!(&commands(&full, "New shell")[0][1], AppCommand::StartSession(r) if r.provider == "Shell" && !r.chat));
+        assert!(matches!(&commands(&full, "New AEH")[0][1], AppCommand::StartSession(r) if r.provider == "Aeh" && r.chat));
+        assert!(matches!(&commands(&full, "New terminal")[0][1], AppCommand::StartSession(r) if r.provider == "Shell" && !r.chat));
     }
 
     #[test]
     fn an_empty_deck_launcher_has_no_column_actions() {
         let menu = LaunchMenu {
-            heretic_available: false,
-            accounts: &[],
             folders: &[],
             has_pr_pane: false,
             group_idx: None,
@@ -1773,7 +1739,7 @@ mod tests {
         assert_eq!(commands(&entries, "Add pull requests column"), vec![vec![AppCommand::AddPrPane { at: 0 }]]);
         assert!(!labels(&entries).iter().any(|l| l.contains("spacer") || l.contains("Unpin")));
         let with_pr = launcher_menu(&LaunchMenu { has_pr_pane: true, ..menu });
-        assert_eq!(labels(&with_pr).last().map(String::as_str), Some("New shell"), "no empty layout section");
+        assert_eq!(labels(&with_pr).last().map(String::as_str), Some("New terminal"), "no empty layout section");
     }
 
     fn info(session_id: &str, cwd: &str) -> TabInfo {

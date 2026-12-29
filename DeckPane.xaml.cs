@@ -102,22 +102,14 @@ internal partial class DeckPane : UserControl
         if (sender is FrameworkElement { ContextMenu: { } menu } fe)
         {
             ShowPrPaneItem(menu);
-            // The Heretic items are there only when claude-heretic is: its script on the path, saying where it keeps its files.
-            var heretic = ClaudeProfiles.Wrapper(ClaudeProfiles.Heretic) != null ? Visibility.Visible : Visibility.Collapsed;
-            foreach (var item in menu.Items.OfType<MenuItem>().Where(m => m.Uid == "Heretic")) item.Visibility = heretic;
             menu.PlacementTarget = fe;
             Dispatcher.BeginInvoke(() => menu.IsOpen = true);
         }
         e.Handled = true;
     }
-    void NewClaudeMenu_Click(object sender, RoutedEventArgs e) => RequestNew(sender, "claude");
     void NewChatMenu_Click(object sender, RoutedEventArgs e) => RequestNew(sender, "chat");
-    void NewHereticChatMenu_Click(object sender, RoutedEventArgs e) => RequestNew(sender, "heretic-chat");
-    void NewHereticMenu_Click(object sender, RoutedEventArgs e) => RequestNew(sender, "heretic");
-    void NewCodexMenu_Click(object sender, RoutedEventArgs e) => RequestNew(sender, "codex");
     void NewCodexChatMenu_Click(object sender, RoutedEventArgs e) => RequestNew(sender, "codex-chat");
     void NewShellMenu_Click(object sender, RoutedEventArgs e) => RequestNew(sender, "shell");
-    void NewAgyMenu_Click(object sender, RoutedEventArgs e) => RequestNew(sender, "agy");
     void NewAgyChatMenu_Click(object sender, RoutedEventArgs e) => RequestNew(sender, "agy-chat");
     void NewOpenCodeChatMenu_Click(object sender, RoutedEventArgs e) => RequestNew(sender, "opencode-chat");
     void NewAehChatMenu_Click(object sender, RoutedEventArgs e) => RequestNew(sender, "aeh-chat");
