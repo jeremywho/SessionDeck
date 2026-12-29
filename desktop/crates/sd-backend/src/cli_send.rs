@@ -14,9 +14,11 @@ use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 
 use sd_daemon::mini_http::{escape, utc_text};
 use sd_host::HostRecord;
-use sd_host::{chat_names, chat_stream};
+use sd_host::chat_names;
+use sd_host::chat_stream;
+use sd_protocol::{HostRestartResult, WakeRequest};
 
-use crate::cli_start::{Sources, attach_parent_console, write_error};
+use crate::cli_start::{Sources, attach_parent_console, read_gateway_record, write_error};
 
 pub const LIST_USAGE: &str = "Usage: SessionDeck --sessions [--provider <name>] [--cwd <substring>] [--title <substring>] [--all]";
 pub const SEND_USAGE: &str =
@@ -79,7 +81,14 @@ pub fn run_list_with(args: &[String], hosts: &dyn Fn() -> Vec<HostRecord>, out: 
                 "title": h.title,
                 "cwd": h.cwd,
                 "kind": kind_of(h),
-                "status": if h.has_exited() { "exited" } else { h.agent_status.as_str() },
+                "status": if h.has_exited() {
+                    "exited"
+                } else if h.hibernated {
+                    "hibernated"
+                } else {
+                    h.agent_status.as_str()
+                },
+                "hibernated": h.hibernated,
                 "model": h.model,
                 "effort": h.effort,
                 "chatRevision": h.chat_revision,
@@ -118,17 +127,21 @@ pub fn run_send_with(
         Err(e) => return write_error(err, &e),
     };
     if host.is_chat()
-        && host.chat_revision >= MIN_RENAME_CHAT_REVISION
+        && (host.chat_revision >= MIN_RENAME_CHAT_REVISION || host.hibernated)
         && let Some(new_name) = rename_asked(&request.message)
     {
         if new_name.is_empty() {
             return write_error(err, "Give the session a name: /rename <name>");
         }
-        let renamed = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .map_err(|e| e.to_string())
-            .and_then(|rt| rt.block_on(rename_host_async(&host, &new_name)));
+        let renamed = if host.hibernated {
+            rename_hibernated_host(&host, &new_name)
+        } else {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|e| e.to_string())
+                .and_then(|rt| rt.block_on(rename_host_async(&host, &new_name)))
+        };
         let actual_name = match renamed {
             Ok(name) => name,
             Err(e) => return write_error(err, &format!("failed to rename host {}: {e}", host.id)),
@@ -140,6 +153,28 @@ pub fn run_send_with(
             "sessionId": host.session_id,
             "provider": host.provider,
             "title": actual_name,
+            "kind": kind_of(&host),
+        });
+        let _ = writeln!(out, "{line}");
+        return 0;
+    }
+    if host.hibernated {
+        let woken = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| e.to_string())
+            .and_then(|rt| rt.block_on(wake_host_via_gateway(&host.id, &request.message)));
+        let res = match woken {
+            Ok(r) => r,
+            Err(e) => return write_error(err, &format!("failed to wake hibernated host {}: {e}", host.id)),
+        };
+        let line = json!({
+            "sent": true,
+            "woken": true,
+            "hostId": res.new_host_id,
+            "sessionId": host.session_id,
+            "provider": host.provider,
+            "title": host.title,
             "kind": kind_of(&host),
         });
         let _ = writeln!(out, "{line}");
@@ -181,14 +216,18 @@ pub fn run_rename_with(args: &[String], hosts: &dyn Fn() -> Vec<HostRecord>, out
     if !host.is_chat() {
         return write_error(err, &format!("host {} is a terminal session; --rename is supported on chat sessions", host.id));
     }
-    if host.chat_revision < MIN_RENAME_CHAT_REVISION {
+    if host.chat_revision < MIN_RENAME_CHAT_REVISION && !host.hibernated {
         return write_error(err, &format!("host {} is on chat revision {} and does not support live rename", host.id, host.chat_revision));
     }
-    let renamed = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|e| e.to_string())
-        .and_then(|rt| rt.block_on(rename_host_async(&host, &request.name)));
+    let renamed = if host.hibernated {
+        rename_hibernated_host(&host, &request.name)
+    } else {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| e.to_string())
+            .and_then(|rt| rt.block_on(rename_host_async(&host, &request.name)))
+    };
     let actual_name = match renamed {
         Ok(name) => name,
         Err(e) => return write_error(err, &format!("failed to rename host {}: {e}", host.id)),
@@ -471,6 +510,38 @@ async fn send_frames(host: &HostRecord, message: &str, press_enter: bool, enter_
     Ok(())
 }
 
+/// Wakes a hibernated host through the local daemon and queues `prompt` on startup.
+async fn wake_host_via_gateway(host_id: &str, prompt: &str) -> Result<HostRestartResult, String> {
+    let gw = read_gateway_record().ok_or_else(|| "SessionDeck daemon is not running (no gateway.json)".to_string())?;
+    let port = gw.admin_port();
+    if port == 0 {
+        return Err("SessionDeck daemon has no active admin port".into());
+    }
+    let client = reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(90)).build().map_err(|e| e.to_string())?;
+    let resp = client
+        .post(format!("http://127.0.0.1:{port}/desktop/sessions/{host_id}/wake"))
+        .header("X-Admin-Token", &gw.admin_token)
+        .json(&WakeRequest { prompt: prompt.to_string() })
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    let status = resp.status();
+    let text = resp.text().await.unwrap_or_default();
+    if !status.is_success() {
+        let msg = serde_json::from_str::<Value>(&text)
+            .ok()
+            .and_then(|v| v.get("error").and_then(Value::as_str).map(str::to_string))
+            .unwrap_or_else(|| format!("daemon returned {status}"));
+        return Err(msg);
+    }
+    serde_json::from_str::<HostRestartResult>(&text).map_err(|e| format!("invalid wake response: {e}"))
+}
+
+/// Renames a hibernated chat host in place without waking its agent process.
+fn rename_hibernated_host(host: &HostRecord, name: &str) -> Result<String, String> {
+    sd_daemon::host_manager::rename_hibernated_host(host, name)
+}
+
 /// Sends a host `rename` control frame over the attach WebSocket and waits for the host's `renamed` answer.
 pub async fn rename_host_async(host: &HostRecord, name: &str) -> Result<String, String> {
     match tokio::time::timeout(SEND_TIMEOUT, rename_frame_exchange(host, name)).await {
@@ -642,11 +713,24 @@ mod tests {
         assert_eq!((list[0]["kind"].as_str(), list[0]["status"].as_str()), (Some("chat"), Some("exited")));
         assert_eq!(
             list[1],
-            json!({ "hostId": "old", "sessionId": "s-old", "provider": "Claude", "title": "Old", "cwd": "C:/a", "kind": "terminal", "status": "busy", "model": "", "effort": "", "chatRevision": 0, "startedAt": "2023-11-14T22:13:20Z" })
+            json!({ "hostId": "old", "sessionId": "s-old", "provider": "Claude", "title": "Old", "cwd": "C:/a", "kind": "terminal", "status": "busy", "hibernated": false, "model": "", "effort": "", "chatRevision": 0, "startedAt": "2023-11-14T22:13:20Z" })
         );
         let (mut out, mut err) = (Vec::new(), Vec::new());
         assert_eq!(run_list_with(&[], &|| hosts.clone(), &mut out, &mut err), 0);
         assert_eq!(serde_json::from_slice::<Value>(&out).unwrap().as_array().unwrap().len(), 1);
+
+        let mut asleep = host("nap", "Sleeping", "Agy", "s-nap", "C:/c", false, true);
+        asleep.hibernated = true;
+        asleep.agent_status = "hibernated".into();
+        let with_asleep = vec![asleep.clone(), hosts[0].clone()];
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        assert_eq!(run_list_with(&[], &|| with_asleep.clone(), &mut out, &mut err), 0);
+        let listed: Value = serde_json::from_slice(&out).unwrap();
+        let nap = listed.as_array().unwrap().iter().find(|v| v["hostId"] == "nap").expect("hibernated session is listed by default");
+        assert_eq!((nap["status"].as_str(), nap["hibernated"].as_bool()), (Some("hibernated"), Some(true)));
+        let sleep_req = SendRequest { host_id: String::new(), session_id: String::new(), title: "Sleep".into(), message: "hi".into(), press_enter: true };
+        assert_eq!(resolve_target(&with_asleep, &sleep_req).unwrap().id, "nap");
+
         let (mut out, mut err) = (Vec::new(), Vec::new());
         assert_eq!(run_list_with(&args(&["--nope"]), &|| hosts.clone(), &mut out, &mut err), 1);
         assert_eq!(String::from_utf8(err).unwrap().trim(), r#"{"error":"unknown option: --nope"}"#);

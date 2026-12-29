@@ -25,6 +25,10 @@ pub fn hosts_dir() -> PathBuf {
     data_dir().join("hosts")
 }
 
+pub fn hibernated_chat_dir() -> PathBuf {
+    data_dir().join("hibernated-chat")
+}
+
 pub fn settings_path() -> PathBuf {
     data_dir().join("settings.json")
 }

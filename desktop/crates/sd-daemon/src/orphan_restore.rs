@@ -136,6 +136,77 @@ pub fn hosted_conversations(running: &[HostRecord], agy_conversation: &dyn Fn(&H
     ids
 }
 
+/// Whether an orphan chat session being brought back after a reboot/crash is already stale past the
+/// configured idle hibernation threshold and should be restored directly in the hibernated state
+/// (0 MB) instead of spawning an agent process on startup.
+pub fn should_restore_hibernated(
+    s: &SavedSession,
+    settings: &Settings,
+    now_ms: i64,
+    can_resume: &dyn Fn(&SavedSession) -> bool,
+) -> bool {
+    if settings.hibernate_idle_hours <= 0 || s.kind != CHAT_KIND || s.id.is_empty() {
+        return false;
+    }
+    let threshold_ms = i64::from(settings.hibernate_idle_hours.min(720)) * 3_600_000;
+    let last_activity = if s.last_changed > 0 { s.last_changed } else { s.last_seen };
+    let last_viewed = settings
+        .read_at
+        .as_ref()
+        .and_then(|m| crate::read_ledger::get_ci(m, &s.id))
+        .copied()
+        .unwrap_or(0);
+    let last_touched = last_activity.max(last_viewed);
+    if last_touched <= 0 || now_ms - last_touched < threshold_ms {
+        return false;
+    }
+    can_resume(s)
+}
+
+/// Builds a dormant `HostRecord` for a saved chat session restored directly into the hibernated
+/// state after a reboot or crash.
+pub fn hibernated_host_for(
+    s: &SavedSession,
+    settings: &Settings,
+    home_dir: &str,
+    commands: &dyn SessionCommands,
+    transcript_path: &str,
+    now: chrono::DateTime<chrono::Utc>,
+) -> HostRecord {
+    let id: String = uuid::Uuid::new_v4().simple().to_string().chars().take(12).collect();
+    let cwd = if s.cwd.trim().is_empty() { home_dir.to_string() } else { s.cwd.clone() };
+    let status_at = (s.last_changed > 0)
+        .then(|| chrono::DateTime::from_timestamp_millis(s.last_changed))
+        .flatten()
+        .or_else(|| (s.last_seen > 0).then(|| chrono::DateTime::from_timestamp_millis(s.last_seen)).flatten())
+        .unwrap_or(now);
+    let permission_mode = if s.provider == SessionProvider::Codex {
+        commands.codex_chat_mode(&settings.codex_flags)
+    } else {
+        String::new()
+    };
+    HostRecord {
+        id,
+        session_id: s.id.clone(),
+        provider: s.provider.to_string(),
+        cwd,
+        title: s.name.clone(),
+        started_at: status_at,
+        agent_status: "hibernated".into(),
+        status_at: Some(status_at),
+        transcript_path: transcript_path.to_string(),
+        model: s.model.clone(),
+        profile: s.profile.clone(),
+        kind: CHAT_KIND.into(),
+        chat_revision: sd_host::chat_stream::REVISION,
+        permission_mode,
+        protocol: HostRecord::CURRENT_PROTOCOL,
+        hibernated: true,
+        hibernated_at: Some(now),
+        ..Default::default()
+    }
+}
+
 /// The launch that brings a saved session back in a deck host: resumed when it has a transcript,
 /// started fresh under its own id when nothing was ever said, as a chat when that is what it was,
 /// and on its wrapper or not at all. `has_transcript(id, cwd, chat, config_dir)` is
@@ -850,5 +921,45 @@ mod tests {
             assert!(mutex_exists(&name));
         }
         assert!(!mutex_exists(&name));
+    }
+
+    #[test]
+    fn old_resumable_chats_restore_as_hibernated_while_recent_or_terminal_ones_restore_live() {
+        let now_dt = Utc.with_ymd_and_hms(2026, 12, 20, 9, 0, 0).unwrap();
+        let now_ms = now_dt.timestamp_millis();
+        let old_chat = SavedSession {
+            id: CHAT_ID.into(),
+            provider: SessionProvider::Agy,
+            name: "Old chat".into(),
+            cwd: r"C:\work".into(),
+            kind: CHAT_KIND.into(),
+            last_changed: now_ms - 30 * 3_600_000,
+            last_seen: now_ms - 60_000,
+            ..Default::default()
+        };
+        let mut settings = Settings { hibernate_idle_hours: 24, ..Default::default() };
+        assert!(should_restore_hibernated(&old_chat, &settings, now_ms, &|_| true));
+        let disabled = Settings { hibernate_idle_hours: 0, ..Default::default() };
+        assert!(!should_restore_hibernated(&old_chat, &disabled, now_ms, &|_| true), "0 disables auto-hibernation");
+        assert!(!should_restore_hibernated(&old_chat, &settings, now_ms, &|_| false), "unresumable chats cannot hibernate");
+
+        settings.read_at.get_or_insert_with(Default::default).insert(CHAT_ID.to_string(), now_ms - 2 * 3_600_000);
+        assert!(!should_restore_hibernated(&old_chat, &settings, now_ms, &|_| true), "a recent view keeps it live");
+
+        let old_terminal = SavedSession { kind: String::new(), ..old_chat.clone() };
+        let clean = Settings { hibernate_idle_hours: 24, ..Default::default() };
+        assert!(!should_restore_hibernated(&old_terminal, &clean, now_ms, &|_| true), "terminals are never hibernated");
+
+        let dormant = hibernated_host_for(&old_chat, &clean, r"C:\home", &FakeCommands::default(), r"C:\tx\chat.jsonl", now_dt);
+        assert!(dormant.hibernated);
+        assert_eq!(dormant.hibernated_at, Some(now_dt));
+        assert_eq!((dormant.host_pid, dormant.port, dormant.agent_status.as_str()), (0, 0, "hibernated"));
+        assert_eq!(dormant.transcript_path, r"C:\tx\chat.jsonl");
+        assert_eq!((dormant.session_id.as_str(), dormant.provider.as_str(), dormant.kind.as_str(), dormant.title.as_str()), (CHAT_ID, "Agy", CHAT_KIND, "Old chat"));
+
+        let ask_codex = SavedSession { provider: SessionProvider::Codex, ..old_chat.clone() };
+        let ask_settings = Settings { codex_flags: String::new(), hibernate_idle_hours: 24, ..Default::default() };
+        let dormant_codex = hibernated_host_for(&ask_codex, &ask_settings, r"C:\home", &FakeCommands::default(), "", now_dt);
+        assert_eq!(dormant_codex.permission_mode, "default", "ask-mode Codex must not escalate to bypassPermissions on wake");
     }
 }

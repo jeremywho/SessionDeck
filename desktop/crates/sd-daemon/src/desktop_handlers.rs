@@ -15,7 +15,8 @@ use sd_host::HostRecord;
 use sd_host::chat_stream;
 use sd_protocol::{
     AdoptRequest, Board, DeckLayout, DesktopSessionEntry, DesktopSessionsPayload, DesktopStartRequest, DeviceInfo, FirewallResult,
-    HostLaunchResult, HostRestartResult, MachineLoad, OpenLinkResult, ProfilesResult, RelayStatus, SessionGroup, Settings, UsageSnapshot,
+    HibernateIdleResponse, HibernatedTranscript, HostLaunchResult, HostRestartResult, MachineLoad, OpenLinkResult, ProfilesResult, RelayStatus,
+    SessionGroup, Settings, UsageSnapshot, WakeRequest,
 };
 
 use crate::gateway_server::GatewayServer;
@@ -27,11 +28,12 @@ use crate::types::{
 
 const MAX_SESSION_ID: usize = 128;
 
-const KNOWN: [&str; 19] = [
+const KNOWN: [&str; 20] = [
     "/desktop/snapshot",
     "/desktop/sessions",
     "/desktop/sessions/adopt",
     "/desktop/sessions/mcp-auth",
+    "/desktop/sessions/hibernate-idle",
     "/desktop/read",
     "/desktop/read-all",
     "/desktop/groups",
@@ -150,6 +152,9 @@ pub trait DesktopBackend: Send + Sync {
     fn external_session(&self, session_id: &str) -> Option<SessionInfo>;
     fn is_restorable(&self, session: &SessionInfo) -> bool;
     fn mark_read(&self, session_id: &str);
+    fn touch_viewed(&self, host_id: &str) {
+        let _ = host_id;
+    }
     fn mark_all_read(&self) -> i32;
     fn update_groups(&self, groups: Vec<SessionGroup>) -> Result<Vec<SessionGroup>, String>;
     fn update_layout(&self, layout: DeckLayout);
@@ -169,6 +174,25 @@ pub trait DesktopBackend: Send + Sync {
 
     /// Nothing when the daemon runs no upkeep.
     fn upkeep_set_desktop_focus(&self, active_host_id: Option<&str>, focused: bool);
+    fn upkeep_set_shown_hosts(&self, shown: &[String]) {
+        let _ = shown;
+    }
+    fn can_auto_resume(&self, provider: SessionProvider, session_id: &str, transcript_path: &str, is_chat: bool) -> bool {
+        let _ = (provider, session_id, transcript_path, is_chat);
+        true
+    }
+    fn reload_host_record(&self, host: &HostRecord) -> Option<HostRecord> {
+        let _ = host;
+        None
+    }
+    fn woken_at(&self, host_id: &str) -> Option<DateTime<Utc>> {
+        let _ = host_id;
+        None
+    }
+    fn rename_hibernated_session(&self, host: &HostRecord, name: &str) -> Result<String, String> {
+        let _ = (host, name);
+        Err("renaming hibernated sessions is not wired".into())
+    }
 
     fn devices(&self) -> Vec<PairedDevice>;
     fn issue_pairing_code(&self, now: DateTime<Utc>) -> String;
@@ -178,6 +202,23 @@ pub trait DesktopBackend: Send + Sync {
     /// `Ok(None)` when the provider or folder is unknown; `remember` is called with a folder the session started in.
     fn start_session(&self, request: &DesktopStartRequest, settings: &Settings, remember: &dyn Fn(&str)) -> Result<Option<HostLaunchResult>, String>;
     fn restart_session<'a>(&'a self, host: &'a HostRecord, info: &'a SessionInfo, settings: Settings) -> BoxFuture<'a, Result<HostRestartResult, String>>;
+    fn hibernate_session<'a>(&'a self, host: &'a HostRecord, info: &'a SessionInfo) -> BoxFuture<'a, Result<(), String>> {
+        let _ = (host, info);
+        Box::pin(async { Err("hibernation is not wired".into()) })
+    }
+    fn wake_session<'a>(
+        &'a self,
+        host: &'a HostRecord,
+        info: &'a SessionInfo,
+        settings: Settings,
+        prompt: String,
+    ) -> BoxFuture<'a, Result<HostRestartResult, String>> {
+        let _ = (host, info, settings, prompt);
+        Box::pin(async { Err("wake is not wired".into()) })
+    }
+    fn read_hibernated_transcript(&self, host: &HostRecord) -> HibernatedTranscript {
+        HibernatedTranscript { session: host.session_id.clone(), title: host.title.clone(), lines: Vec::new() }
+    }
     fn is_restarting(&self, host_id: &str) -> bool;
     fn end_session(&self, host: &HostRecord, live_session_id: &str);
     fn host_alive(&self, host: &HostRecord) -> bool;
@@ -227,11 +268,46 @@ pub struct DesktopDaemonContext {
     backend: Arc<dyn DesktopBackend>,
     options: DesktopContextOptions,
     host_replaced: Mutex<Vec<HostReplacedCallback>>,
+    shown_hosts: Mutex<Vec<String>>,
 }
 
 impl DesktopDaemonContext {
     pub fn new(backend: Arc<dyn DesktopBackend>, options: DesktopContextOptions) -> Arc<Self> {
-        Arc::new(Self { backend, options, host_replaced: Mutex::new(Vec::new()) })
+        Arc::new(Self { backend, options, host_replaced: Mutex::new(Vec::new()), shown_hosts: Mutex::new(Vec::new()) })
+    }
+
+    fn is_shown_host(&self, host_id: &str) -> bool {
+        self.shown_hosts.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|h| h.eq_ignore_ascii_case(host_id))
+    }
+
+    /// Re-verifies right before hibernating that the host was not just activated, did not start a
+    /// turn, and has no active work (prevents TOCTOU races during multi-host hibernation batches).
+    fn ready_for_idle_hibernate(&self, host_id: &str) -> Option<HostDetail> {
+        if self.is_shown_host(host_id) {
+            return None;
+        }
+        let detail = self.backend.host_detail(host_id)?;
+        let fresh = self.backend.reload_host_record(&detail.host);
+        let check = fresh.as_ref().unwrap_or(&detail.host);
+        if check.hibernated || check.has_exited() || check.pending {
+            return None;
+        }
+        let fresh_status = check.agent_status.trim().to_ascii_lowercase();
+        if matches!(fresh_status.as_str(), "busy" | "waiting" | "scheduled") {
+            return None;
+        }
+        let row = self.backend.desktop_sessions().sessions.into_iter().find(|e| e.host_id.eq_ignore_ascii_case(host_id))?;
+        if row.host_exited
+            || row.hibernated
+            || row.kind != chat_stream::KIND
+            || row.state != "Completed"
+            || row.subagents > 0
+            || row.background_tasks > 0
+            || row.background_work > 0
+        {
+            return None;
+        }
+        Some(detail)
     }
 
     /// A host was replaced by a restart, asked for or unattended. The new host's entry is `None` when no scan has
@@ -286,9 +362,11 @@ impl DesktopDaemonContext {
     }
 
     pub async fn handle(&self, method: &str, path: &str, body: Vec<u8>) -> DesktopResponse {
-        let host = host_route().captures(path).filter(|_| path != "/desktop/sessions/adopt");
+        let host = host_route()
+            .captures(path)
+            .filter(|_| path != "/desktop/sessions/adopt" && path != "/desktop/sessions/hibernate-idle");
         let route = match &host {
-            Some(c) => self.host_action(method, c.get(1).map_or("", |m| m.as_str()), c.get(2).map_or("", |m| m.as_str())),
+            Some(c) => self.host_action(method, c.get(1).map_or("", |m| m.as_str()), c.get(2).map_or("", |m| m.as_str()), &body),
             None => self.route(method, path, &body),
         };
         let Some(route) = route else {
@@ -300,9 +378,13 @@ impl DesktopDaemonContext {
         route.await
     }
 
-    fn host_action<'a>(&'a self, method: &str, host_id: &'a str, action: &str) -> Option<Handler<'a>> {
+    fn host_action<'a>(&'a self, method: &str, host_id: &'a str, action: &str, body: &'a [u8]) -> Option<Handler<'a>> {
         match (method, action) {
             ("POST", "restart") => Some(Box::pin(self.restart(host_id))),
+            ("POST", "hibernate") => Some(Box::pin(self.hibernate(host_id))),
+            ("POST", "wake") => Some(Box::pin(self.wake(host_id, body))),
+            ("POST", "rename") => Some(later(move || self.rename(host_id, body))),
+            ("GET", "transcript") => Some(Box::pin(self.transcript(host_id))),
             ("POST", "end") => Some(later(move || self.end(host_id))),
             ("DELETE", "") => Some(later(move || self.remove(host_id))),
             _ => None,
@@ -316,6 +398,7 @@ impl DesktopDaemonContext {
             ("POST", "/desktop/sessions") => later(move || self.start(body)),
             ("POST", "/desktop/sessions/adopt") => later(move || self.adopt(body)),
             ("POST", "/desktop/sessions/mcp-auth") => later(move || self.mcp_auth(body)),
+            ("POST", "/desktop/sessions/hibernate-idle") => Box::pin(self.hibernate_idle()),
             ("POST", "/desktop/read") => later(move || self.read(body)),
             ("POST", "/desktop/read-all") => later(move || DesktopResponse::of(200, &json!({ "count": b.mark_all_read() }))),
             ("PUT", "/desktop/groups") => later(move || self.groups(body)),
@@ -377,6 +460,110 @@ impl DesktopDaemonContext {
         Ok(true)
     }
 
+    /// Unattended hibernation from upkeep: stops an idle chat host and leaves it dormant at 0 MB.
+    pub async fn auto_hibernate(&self, host_id: &str) -> Result<bool, String> {
+        let Some(detail) = self.ready_for_idle_hibernate(host_id) else { return Ok(false) };
+        self.backend.hibernate_session(&detail.host, &detail.info).await?;
+        let backend = self.backend.clone();
+        let _ = tokio::task::spawn_blocking(move || backend.rebuild()).await;
+        Ok(true)
+    }
+
+    fn rename(&self, host_id: &str, body: &[u8]) -> DesktopResponse {
+        let Some(name) = text_of(body, "name") else { return DesktopResponse::bad_json() };
+        let Some(detail) = self.backend.host_detail(host_id) else { return DesktopResponse::not_found() };
+        match self.backend.rename_hibernated_session(&detail.host, &name) {
+            Ok(actual) => {
+                self.rebuild_soon();
+                DesktopResponse::of(200, &json!({ "name": actual }))
+            }
+            Err(message) => DesktopResponse::error(400, message),
+        }
+    }
+
+    /// Wakes a hibernated session and emits `hostReplaced`, for desktop, CLI, and mobile callers.
+    pub async fn wake_host(&self, host_id: &str, prompt: &str) -> Result<HostRestartResult, String> {
+        let Some(detail) = self.backend.host_detail(host_id) else {
+            return Err(format!("no session for host {host_id}"));
+        };
+        self.wake_core(&detail.host, &detail.info, prompt).await
+    }
+
+    async fn hibernate(&self, host_id: &str) -> DesktopResponse {
+        let Some(detail) = self.backend.host_detail(host_id) else { return DesktopResponse::not_found() };
+        match self.backend.hibernate_session(&detail.host, &detail.info).await {
+            Ok(()) => {
+                let backend = self.backend.clone();
+                let _ = tokio::task::spawn_blocking(move || backend.rebuild()).await;
+                DesktopResponse::no_content()
+            }
+            Err(message) => DesktopResponse::error(if self.backend.is_restarting(host_id) { 409 } else { 400 }, message),
+        }
+    }
+
+    async fn wake(&self, host_id: &str, body: &[u8]) -> DesktopResponse {
+        let Some(detail) = self.backend.host_detail(host_id) else { return DesktopResponse::not_found() };
+        let prompt = if body.is_empty() {
+            String::new()
+        } else {
+            let Some(doc) = parse(body) else { return DesktopResponse::bad_json() };
+            serde_json::from_value::<WakeRequest>(doc).map(|r| r.prompt).unwrap_or_default()
+        };
+        match self.wake_core(&detail.host, &detail.info, &prompt).await {
+            Ok(result) => DesktopResponse::of(200, &result),
+            Err(message) => DesktopResponse::error(if self.backend.is_restarting(host_id) { 409 } else { 400 }, message),
+        }
+    }
+
+    async fn wake_core(&self, host: &HostRecord, info: &SessionInfo, prompt: &str) -> Result<HostRestartResult, String> {
+        let result = self.backend.wake_session(host, info, self.backend.settings_snapshot(), prompt.to_string()).await?;
+        if result.old_host_id != result.new_host_id {
+            self.backend.register_successor(&result.old_host_id, &result.new_host_id);
+            let entry = self.entry_after_rebuild(&result.new_host_id).await;
+            let callbacks = self.host_replaced.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            for callback in callbacks {
+                callback(&result.old_host_id, &result.new_host_id, entry.as_ref());
+            }
+        }
+        Ok(result)
+    }
+
+    async fn transcript(&self, host_id: &str) -> DesktopResponse {
+        let Some(detail) = self.backend.host_detail(host_id) else { return DesktopResponse::not_found() };
+        let backend = self.backend.clone();
+        let host = detail.host;
+        let transcript = tokio::task::spawn_blocking(move || backend.read_hibernated_transcript(&host))
+            .await
+            .unwrap_or_default();
+        DesktopResponse::of(200, &transcript)
+    }
+
+    async fn hibernate_idle(&self) -> DesktopResponse {
+        use futures_util::stream::{self, StreamExt};
+        let candidates = self.upkeep_candidates(&|provider, id, tx, is_chat| self.backend.can_auto_resume(provider, id, tx, is_chat));
+        let host_ids: Vec<String> = candidates
+            .into_iter()
+            .filter(|c| c.can_hibernate && !self.is_shown_host(&c.host_id))
+            .map(|c| c.host_id)
+            .collect();
+        let results: Vec<bool> = stream::iter(host_ids)
+            .map(|host_id| async move {
+                let Some(detail) = self.ready_for_idle_hibernate(&host_id) else {
+                    return false;
+                };
+                self.backend.hibernate_session(&detail.host, &detail.info).await.is_ok()
+            })
+            .buffer_unordered(8)
+            .collect()
+            .await;
+        let count = results.into_iter().filter(|&ok| ok).count() as i32;
+        if count > 0 {
+            let backend = self.backend.clone();
+            let _ = tokio::task::spawn_blocking(move || backend.rebuild()).await;
+        }
+        DesktopResponse::of(200, &HibernateIdleResponse { count })
+    }
+
     async fn restart_core(&self, host: &HostRecord, info: &SessionInfo) -> Result<HostRestartResult, String> {
         let result = self.backend.restart_session(host, info, self.backend.settings_snapshot()).await?;
         self.backend.register_successor(&result.old_host_id, &result.new_host_id);
@@ -405,7 +592,7 @@ impl DesktopDaemonContext {
     fn end(&self, host_id: &str) -> DesktopResponse {
         let Some(detail) = self.backend.host_detail(host_id) else { return DesktopResponse::not_found() };
         self.backend.end_session(&detail.host, &detail.live_session_id);
-        if detail.host.has_exited() {
+        if detail.host.has_exited() || detail.host.hibernated {
             self.rebuild_soon();
         } else {
             self.rebuild_after_exit(detail.host);
@@ -415,7 +602,7 @@ impl DesktopDaemonContext {
 
     fn remove(&self, host_id: &str) -> DesktopResponse {
         let Some(detail) = self.backend.host_detail(host_id) else { return DesktopResponse::not_found() };
-        if !detail.host.has_exited() && self.backend.host_alive(&detail.host) {
+        if !detail.host.has_exited() && !detail.host.hibernated && self.backend.host_alive(&detail.host) {
             return DesktopResponse::error(409, "The session is still running; end it first.");
         }
         self.backend.forget_exited_host(&detail.host, &detail.live_session_id);
@@ -526,9 +713,27 @@ impl DesktopDaemonContext {
 
     fn visibility(&self, body: &[u8]) -> DesktopResponse {
         let Some(doc) = parse(body) else { return DesktopResponse::bad_json() };
+        let visible = flag(&doc, "visible");
+        let focused = flag(&doc, "focused");
         let active = text(&doc, "activeHostId").filter(|id| !id.is_empty());
-        self.backend.prs_set_visibility(flag(&doc, "visible"), flag(&doc, "hasPrPane"));
-        self.backend.upkeep_set_desktop_focus(active.as_deref(), flag(&doc, "focused"));
+        let mut shown: Vec<String> = property(&doc, "shownHostIds")
+            .and_then(Value::as_array)
+            .map(|a| a.iter().filter_map(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string).collect())
+            .unwrap_or_default();
+        if let Some(a) = &active
+            && !shown.iter().any(|h| h.eq_ignore_ascii_case(a))
+        {
+            shown.push(a.clone());
+        }
+        *self.shown_hosts.lock().unwrap_or_else(|e| e.into_inner()) = shown.clone();
+        self.backend.prs_set_visibility(visible, flag(&doc, "hasPrPane"));
+        self.backend.upkeep_set_desktop_focus(active.as_deref(), focused);
+        self.backend.upkeep_set_shown_hosts(&shown);
+        if visible && focused {
+            for host_id in &shown {
+                self.backend.touch_viewed(host_id);
+            }
+        }
         DesktopResponse::no_content()
     }
 
@@ -571,9 +776,17 @@ impl DesktopDaemonContext {
             let Some(provider) = SessionProvider::parse_ci(&e.provider) else { continue };
             let Some(state) = SessionState::parse_exact(&e.state) else { continue };
             let is_chat = e.kind == chat_stream::KIND;
-            let candidate = !e.host_exited && e.can_restart && state == SessionState::Completed && e.subagents == 0;
-            let can_restart = candidate && can_auto_resume(provider, &e.session_id, &e.transcript_path, is_chat);
+            let pending = self.backend.host_detail(&e.host_id).is_some_and(|d| d.host.pending);
+            let has_active_work = e.subagents > 0 || e.background_tasks > 0 || e.background_work > 0 || pending;
+            let candidate = !e.host_exited && !e.hibernated && e.can_restart && state == SessionState::Completed && !has_active_work;
+            let resumable = candidate && can_auto_resume(provider, &e.session_id, &e.transcript_path, is_chat);
+            let can_restart = resumable;
+            let can_hibernate = candidate
+                && is_chat
+                && (resumable || (matches!(provider, SessionProvider::OpenCode | SessionProvider::Aeh) && !e.session_id.is_empty()));
             let since = (e.state_updated_at_ms > 0).then(|| DateTime::from_timestamp_millis(e.state_updated_at_ms)).flatten().unwrap_or_else(min_value);
+            let read_at = (e.read_at_ms > 0).then(|| DateTime::from_timestamp_millis(e.read_at_ms)).flatten();
+            let woken_at = self.backend.woken_at(&e.host_id);
             list.push(UpkeepCandidate {
                 host_id: e.host_id,
                 session_id: e.session_id,
@@ -583,10 +796,15 @@ impl DesktopDaemonContext {
                 chat_revision: e.chat_revision,
                 is_chat,
                 has_exited: e.host_exited,
+                hibernated: e.hibernated,
                 state,
                 state_since: since,
+                read_at,
+                woken_at,
                 env_behind: e.env_behind,
                 can_restart,
+                can_hibernate,
+                has_active_work,
             });
         }
         list
@@ -674,7 +892,7 @@ fn min_value() -> DateTime<Utc> {
 
 fn host_route() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"^/desktop/sessions/([A-Za-z0-9]+)(?:/(restart|end))?$").expect("valid regex"))
+    RE.get_or_init(|| Regex::new(r"^/desktop/sessions/([A-Za-z0-9]+)(?:/(restart|end|hibernate|wake|rename|transcript))?$").expect("valid regex"))
 }
 
 fn parse(body: &[u8]) -> Option<Value> {
@@ -724,6 +942,11 @@ pub(crate) mod fake_backend {
         pub successors: Vec<(String, String)>,
         pub ended: Vec<String>,
         pub forgotten: Vec<String>,
+        pub hibernated: Vec<String>,
+        pub woken: Vec<(String, String)>,
+        pub renamed: Vec<(String, String)>,
+        pub viewed: Vec<String>,
+        pub transcripts: std::collections::HashMap<String, Vec<String>>,
         pub read: Vec<String>,
         pub remembered: Vec<String>,
         pub layouts: i32,
@@ -840,6 +1063,9 @@ pub(crate) mod fake_backend {
         fn mark_read(&self, session_id: &str) {
             self.s().read.push(session_id.into());
         }
+        fn touch_viewed(&self, host_id: &str) {
+            self.s().viewed.push(host_id.into());
+        }
         fn mark_all_read(&self) -> i32 {
             3
         }
@@ -921,6 +1147,39 @@ pub(crate) mod fake_backend {
                 }
                 Ok(HostRestartResult { old_host_id: host.id.clone(), new_host_id: format!("{}next", host.id), ..Default::default() })
             })
+        }
+        fn hibernate_session<'a>(&'a self, host: &'a HostRecord, _info: &'a SessionInfo) -> BoxFuture<'a, Result<(), String>> {
+            Box::pin(async move {
+                self.s().hibernated.push(host.id.clone());
+                Ok(())
+            })
+        }
+        fn wake_session<'a>(
+            &'a self,
+            host: &'a HostRecord,
+            _info: &'a SessionInfo,
+            _settings: Settings,
+            prompt: String,
+        ) -> BoxFuture<'a, Result<HostRestartResult, String>> {
+            Box::pin(async move {
+                self.s().woken.push((host.id.clone(), prompt));
+                Ok(HostRestartResult {
+                    old_host_id: host.id.clone(),
+                    new_host_id: format!("{}awake", host.id),
+                    port: 41234,
+                    token: "live-tok".into(),
+                    kind: host.kind.clone(),
+                    provider: host.provider.clone(),
+                })
+            })
+        }
+        fn read_hibernated_transcript(&self, host: &HostRecord) -> HibernatedTranscript {
+            let lines = self.s().transcripts.get(&host.id).cloned().unwrap_or_default();
+            HibernatedTranscript { session: host.session_id.clone(), title: host.title.clone(), lines }
+        }
+        fn rename_hibernated_session(&self, host: &HostRecord, name: &str) -> Result<String, String> {
+            self.s().renamed.push((host.id.clone(), name.to_string()));
+            Ok(name.trim().to_string())
         }
         fn is_restarting(&self, host_id: &str) -> bool {
             self.s().restarting.contains(host_id)
@@ -1500,5 +1759,76 @@ mod tests {
         assert_eq!(next_text(&mut events).await, "<close 1001>");
         wait_until(|| rig.server.desktop_claimants() == 0).await;
         assert_eq!(rig.backend.s().releases, 1);
+    }
+
+    #[tokio::test]
+    async fn hibernate_wake_transcript_and_hibernate_idle_routes_work_end_to_end() {
+        let backend = Arc::new(FakeBackend::default());
+        let mut live = detail("h1", "Agy", false);
+        live.host.kind = "chat".into();
+        live.host.session_id = "s1".into();
+        let mut asleep = detail("h2", "Agy", false);
+        asleep.host.kind = "chat".into();
+        asleep.host.session_id = "s2".into();
+        asleep.host.title = "Parked".into();
+        asleep.host.hibernated = true;
+        let mut active = detail("h3", "Agy", false);
+        active.host.kind = "chat".into();
+        active.host.session_id = "s3".into();
+        {
+            let mut s = backend.s();
+            s.hosts = vec![live, asleep, active];
+            s.transcripts.insert("h2".into(), vec!["{\"type\":\"user\"}".into()]);
+            s.sessions.sessions = vec![
+                DesktopSessionEntry { host_id: "h1".into(), session_id: "s1".into(), provider: "Agy".into(), kind: "chat".into(), state: "Completed".into(), state_updated_at_ms: 1, can_restart: true, ..Default::default() },
+                DesktopSessionEntry { host_id: "h3".into(), session_id: "s3".into(), provider: "Agy".into(), kind: "chat".into(), state: "Completed".into(), state_updated_at_ms: 1, can_restart: true, ..Default::default() },
+            ];
+            s.new_host_after = Some(("h2awake".into(), 1));
+        }
+
+        let replaced: Arc<Mutex<Vec<(String, String)>>> = Arc::default();
+        let seen = replaced.clone();
+        let ctx = context(&backend);
+        ctx.on_host_replaced(Arc::new(move |old, new, _| seen.lock().unwrap().push((old.into(), new.into()))));
+
+        // Visibility touches read_at only when visible + focused, for activeHostId and split-column shownHostIds.
+        assert_eq!(call(&ctx, "POST", "/desktop/visibility", r#"{"visible":true,"focused":false,"activeHostId":"h3","shownHostIds":["h3"]}"#).await.status, 204);
+        assert!(backend.s().viewed.is_empty());
+        assert_eq!(call(&ctx, "POST", "/desktop/visibility", r#"{"visible":true,"focused":true,"activeHostId":"h3","shownHostIds":["h3"]}"#).await.status, 204);
+        assert_eq!(backend.s().viewed, vec!["h3"]);
+
+        // Hibernate idle skips shown host h3 and hibernates h1.
+        let bulk = call(&ctx, "POST", "/desktop/sessions/hibernate-idle", "").await;
+        assert_eq!(bulk.status, 200);
+        assert_eq!(body(&bulk)["count"], 1);
+        assert_eq!(backend.s().hibernated, vec!["h1"]);
+
+        // auto_hibernate TOCTOU check skips a host currently shown in a visible column.
+        assert!(!ctx.auto_hibernate("h3").await.unwrap());
+
+        // Direct hibernate route.
+        assert_eq!(call(&ctx, "POST", "/desktop/sessions/h1/hibernate", "").await.status, 204);
+        assert_eq!(backend.s().hibernated, vec!["h1", "h1"]);
+
+        // Rename route updates a hibernated session in place without waking it.
+        let renamed = call(&ctx, "POST", "/desktop/sessions/h2/rename", r#"{"name":"Renamed Nap"}"#).await;
+        assert_eq!(renamed.status, 200);
+        assert_eq!(body(&renamed)["name"], "Renamed Nap");
+        assert_eq!(backend.s().renamed, vec![("h2".into(), "Renamed Nap".into())]);
+
+        // Read-only transcript route for hibernated host.
+        let tx = call(&ctx, "GET", "/desktop/sessions/h2/transcript", "").await;
+        assert_eq!(tx.status, 200);
+        assert_eq!(body(&tx)["title"], "Parked");
+        assert_eq!(body(&tx)["lines"], json!(["{\"type\":\"user\"}"]));
+
+        // Wake route queues prompt, registers successor, and emits hostReplaced.
+        let wake = call(&ctx, "POST", "/desktop/sessions/h2/wake", r#"{"prompt":"pick up here"}"#).await;
+        assert_eq!(wake.status, 200);
+        assert_eq!(body(&wake)["oldHostId"], "h2");
+        assert_eq!(body(&wake)["newHostId"], "h2awake");
+        assert_eq!(backend.s().woken, vec![("h2".into(), "pick up here".into())]);
+        assert_eq!(backend.s().successors, vec![("h2".into(), "h2awake".into())]);
+        assert_eq!(*replaced.lock().unwrap(), vec![("h2".into(), "h2awake".into())]);
     }
 }

@@ -270,6 +270,7 @@ pub enum GlyphKind {
     Scheduled,
     Completed,
     Unread,
+    Hibernated,
     Idle,
 }
 
@@ -282,6 +283,7 @@ pub fn glyph_kind(state: &str, is_unread: bool) -> GlyphKind {
         "Scheduled" => GlyphKind::Scheduled,
         "Idle" => GlyphKind::Idle,
         _ if is_unread => GlyphKind::Unread,
+        "Hibernated" => GlyphKind::Hibernated,
         "Completed" => GlyphKind::Completed,
         _ => GlyphKind::Idle,
     }
@@ -414,14 +416,29 @@ fn row_menu(
                     .disabled(!row.can_restart)
                     .on_click(send(sink, AppCommand::RestartSession(host.clone()))),
             )
+    } else if row.hibernated {
+        menu.item(
+            PopupMenuItem::new("Wake session")
+                .on_click(send(sink, AppCommand::WakeSession { host_id: host.clone(), prompt: None })),
+        )
+        .item(PopupMenuItem::new("End session").on_click(send(sink, AppCommand::EndSession(host.clone()))))
     } else {
         let restart = if row.can_restart {
             PopupMenuItem::new(restart_label(&row)).on_click(send(sink, AppCommand::RestartSession(host.clone())))
         } else {
             unavailable_item(restart_label(&row).into(), RESTART_NOT_READY.into())
         };
-        menu.item(PopupMenuItem::new("End session").on_click(send(sink, AppCommand::EndSession(host.clone()))))
-            .item(restart)
+        let mut m = menu
+            .item(PopupMenuItem::new("End session").on_click(send(sink, AppCommand::EndSession(host.clone()))))
+            .item(restart);
+        let settled = matches!(row.state.as_str(), "Completed" | "Idle")
+            && row.subagents == 0
+            && row.background_tasks == 0
+            && row.background_work == 0;
+        if row.is_chat() && row.can_restart && settled {
+            m = m.item(PopupMenuItem::new("Hibernate session").on_click(send(sink, AppCommand::HibernateSession(host.clone()))));
+        }
+        m
     }
     .separator();
     if row.is_unread {
@@ -873,6 +890,9 @@ impl SidebarView {
             GlyphKind::Working => dot.bg(p.blue).child(Icon::new(IconName::Play).size(self.z(9.)).text_color(white())),
             GlyphKind::Awaiting => dot.border_2().border_color(p.amber),
             GlyphKind::Idle => dot.border_2().border_color(p.slate),
+            GlyphKind::Hibernated => {
+                dot.border_1().border_color(p.fg3).child(div().text_size(self.z(10.)).text_color(p.fg3).child("☾"))
+            }
             GlyphKind::Scheduled => {
                 dot.border_2().border_color(p.blue).child(div().size(self.z(6.)).rounded_full().bg(p.blue))
             }
@@ -1383,6 +1403,8 @@ mod tests {
         assert_eq!(glyph_kind("Error", true), GlyphKind::Error);
         assert_eq!(glyph_kind("Awaiting", false), GlyphKind::Awaiting);
         assert_eq!(glyph_kind("Scheduled", false), GlyphKind::Scheduled);
+        assert_eq!(glyph_kind("Hibernated", false), GlyphKind::Hibernated);
+        assert_eq!(glyph_kind("Hibernated", true), GlyphKind::Unread);
         assert_eq!(glyph_kind("Idle", false), GlyphKind::Idle);
         assert_eq!(glyph_kind("whatever", false), GlyphKind::Idle);
         assert_eq!(glyph_kind("whatever", true), GlyphKind::Unread);

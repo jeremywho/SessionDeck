@@ -160,7 +160,7 @@ async fn state_routes() {
     assert_eq!(settings.unknown["Experimental"], json!({ "on": true }));
     assert_eq!(server.last().json(), json!({ "theme": "Light" }));
 
-    c.set_visibility(&VisibilityRequest { visible: true, focused: true, active_host_id: "a1".into(), has_pr_pane: true }).await.unwrap();
+    c.set_visibility(&VisibilityRequest { visible: true, focused: true, active_host_id: "a1".into(), has_pr_pane: true, ..Default::default() }).await.unwrap();
     assert_eq!(server.last().json(), json!({ "visible": true, "focused": true, "activeHostId": "a1", "hasPrPane": true }));
 }
 

@@ -59,6 +59,7 @@ pub enum SessionState {
     Working,
     Error,
     Scheduled,
+    Hibernated,
 }
 
 impl SessionState {
@@ -70,6 +71,7 @@ impl SessionState {
             Self::Working => "Working",
             Self::Error => "Error",
             Self::Scheduled => "Scheduled",
+            Self::Hibernated => "Hibernated",
         }
     }
 
@@ -78,6 +80,7 @@ impl SessionState {
             "busy" => Self::Working,
             "waiting" => Self::Awaiting,
             "scheduled" => Self::Scheduled,
+            "hibernated" => Self::Hibernated,
             "idle" => Self::Completed,
             "shell" => Self::Working,
             _ => Self::Idle,
@@ -92,6 +95,7 @@ impl SessionState {
             "Working" => Some(Self::Working),
             "Error" => Some(Self::Error),
             "Scheduled" => Some(Self::Scheduled),
+            "Hibernated" => Some(Self::Hibernated),
             _ => None,
         }
     }
@@ -306,10 +310,15 @@ pub struct UpkeepCandidate {
     pub chat_revision: i32,
     pub is_chat: bool,
     pub has_exited: bool,
+    pub hibernated: bool,
     pub state: SessionState,
     pub state_since: DateTime<Utc>,
+    pub read_at: Option<DateTime<Utc>>,
+    pub woken_at: Option<DateTime<Utc>>,
     pub env_behind: bool,
     pub can_restart: bool,
+    pub can_hibernate: bool,
+    pub has_active_work: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -35,17 +35,26 @@ fn span(d: Duration) -> chrono::Duration {
 }
 
 pub type RestartFn = Arc<dyn Fn(UpkeepDecision) -> BoxFuture<'static, bool> + Send + Sync>;
+pub type HibernateFn = Arc<dyn Fn(String) -> BoxFuture<'static, bool> + Send + Sync>;
 pub type Flag = Arc<dyn Fn() -> bool + Send + Sync>;
+pub type Hours = Arc<dyn Fn() -> i32 + Send + Sync>;
 pub type ProviderText = Arc<dyn Fn(SessionProvider) -> String + Send + Sync>;
 pub type Clock = Arc<dyn Fn() -> DateTime<Utc> + Send + Sync>;
 pub type Action = Arc<dyn Fn() + Send + Sync>;
 pub type Candidates = Arc<dyn Fn() -> Vec<UpkeepCandidate> + Send + Sync>;
 
+/// At most this many idle chat hosts are auto-hibernated sequentially on a single upkeep tick, so
+/// catching up after a long absence stays gentle without taking hours.
+const MAX_HIBERNATE_PER_TICK: usize = 5;
+
 /// Everything the service reaches outside itself. `new` fills each with the real thing except
 /// `refresh_environment`, which the owner supplies once the environment refresher is wired in.
 pub struct UpkeepDeps {
     pub on_restart: RestartFn,
+    pub on_hibernate: Option<HibernateFn>,
+    pub on_touch_shown: Option<Arc<dyn Fn(&[String]) + Send + Sync>>,
     pub auto_restart_enabled: Flag,
+    pub hibernate_idle_hours: Hours,
     pub get_candidates: Option<Candidates>,
     pub ledger: Option<AutoRestartLedger>,
     pub installed_version_of: ProviderText,
@@ -62,7 +71,10 @@ impl UpkeepDeps {
     pub fn new(on_restart: RestartFn, auto_restart_enabled: Flag) -> Self {
         Self {
             on_restart,
+            on_hibernate: None,
+            on_touch_shown: None,
             auto_restart_enabled,
+            hibernate_idle_hours: Arc::new(|| 0),
             get_candidates: None,
             ledger: None,
             installed_version_of: Arc::new(installed_versions::for_provider),
@@ -82,6 +94,7 @@ struct State {
     timer: Option<JoinHandle<()>>,
     restart_done: Option<Arc<AtomicBool>>,
     active_host_id: Option<String>,
+    shown_host_ids: Vec<String>,
     desktop_focused: bool,
     disposed: bool,
     subscription: Option<u64>,
@@ -90,7 +103,10 @@ struct State {
 
 struct Inner {
     on_restart: RestartFn,
+    on_hibernate: Option<HibernateFn>,
+    on_touch_shown: Option<Arc<dyn Fn(&[String]) + Send + Sync>>,
     auto_restart_enabled: Flag,
+    hibernate_idle_hours: Hours,
     get_candidates: Option<Candidates>,
     installed_version_of: ProviderText,
     env_target_of: ProviderText,
@@ -114,7 +130,10 @@ impl UpkeepService {
         Self {
             inner: Arc::new(Inner {
                 on_restart: deps.on_restart,
+                on_hibernate: deps.on_hibernate,
+                on_touch_shown: deps.on_touch_shown,
                 auto_restart_enabled: deps.auto_restart_enabled,
+                hibernate_idle_hours: deps.hibernate_idle_hours,
                 get_candidates: deps.get_candidates,
                 installed_version_of: deps.installed_version_of,
                 env_target_of: deps.env_target_of,
@@ -129,6 +148,7 @@ impl UpkeepService {
                     timer: None,
                     restart_done: None,
                     active_host_id: None,
+                    shown_host_ids: Vec::new(),
                     desktop_focused: false,
                     disposed: false,
                     subscription: None,
@@ -150,6 +170,12 @@ impl UpkeepService {
         let mut s = self.inner.lock();
         s.active_host_id = active_host_id.map(str::to_string);
         s.desktop_focused = focused;
+    }
+
+    /// Every front tab currently visible across pinned columns / open flyout, protected from auto-hibernation.
+    pub fn set_shown_hosts(&self, shown: &[String]) {
+        let mut s = self.inner.lock();
+        s.shown_host_ids = shown.to_vec();
     }
 
     /// Needs a tokio runtime: the tick is a task on it.
@@ -248,6 +274,25 @@ impl Inner {
         let this = Arc::clone(&self);
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
             (this.refresh_environment)();
+            if let Some(touch) = &this.on_touch_shown {
+                let shown: Vec<String> = {
+                    let s = this.lock();
+                    if s.desktop_focused {
+                        let mut list = s.shown_host_ids.clone();
+                        if let Some(a) = &s.active_host_id
+                            && !list.iter().any(|h| h.eq_ignore_ascii_case(a))
+                        {
+                            list.push(a.clone());
+                        }
+                        list
+                    } else {
+                        Vec::new()
+                    }
+                };
+                if !shown.is_empty() {
+                    touch(&shown);
+                }
+            }
             if (this.utc_now)() - (this.versions_checked_at)() > span(VERSIONS_MAX_AGE) {
                 (this.refresh_versions)();
                 if (this.auto_restart_enabled)() && (this.codex_needs_update)() {
@@ -275,6 +320,32 @@ impl Inner {
             return ready;
         }
         let now = (self.utc_now)();
+        // Hibernate stale idle chat hosts before auto-restarting them so an untouched host is
+        // unloaded directly instead of wasting a fresh CLI spawn.
+        if self.on_hibernate.is_some() {
+            let hours = (self.hibernate_idle_hours)();
+            let mut protected: Vec<String> = s.shown_host_ids.clone();
+            if let Some(a) = &s.active_host_id
+                && !protected.iter().any(|h| h.eq_ignore_ascii_case(a))
+            {
+                protected.push(a.clone());
+            }
+            let to_hibernate: Vec<String> = select_auto_hibernates_excluding(candidates, &protected, hours, now)
+                .into_iter()
+                .filter(|id| s.failed_at.get(id).is_none_or(|at| now - *at >= span(RETRY_FAILED_AFTER)))
+                .take(MAX_HIBERNATE_PER_TICK)
+                .collect();
+            if !to_hibernate.is_empty() {
+                paths::log_perf(&format!("auto-hibernate hosts={} ({}h idle)", to_hibernate.join(","), hours));
+                let done = Arc::new(AtomicBool::new(false));
+                s.restart_done = Some(Arc::clone(&done));
+                drop(s);
+                let join = handle.spawn(Arc::clone(self).hibernate_batch(to_hibernate, done));
+                return Box::pin(async move {
+                    let _ = join.await;
+                });
+            }
+        }
         let decisions = select_auto_restarts(
             candidates,
             &Selection {
@@ -303,6 +374,40 @@ impl Inner {
         Box::pin(async move {
             let _ = join.await;
         })
+    }
+
+    async fn hibernate_batch(self: Arc<Self>, host_ids: Vec<String>, done: Arc<AtomicBool>) {
+        let _done = DoneOnDrop(done);
+        let Some(on_hibernate) = self.on_hibernate.clone() else { return };
+        tokio::task::yield_now().await;
+        for host_id in host_ids {
+            if self.is_disposed() {
+                return;
+            }
+            let ok = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| on_hibernate(host_id.clone()))) {
+                Ok(fut) => match std::panic::AssertUnwindSafe(fut).catch_unwind().await {
+                    Ok(ok) => ok,
+                    Err(p) => {
+                        paths::log_perf(&format!("upkeep auto-hibernate host={host_id} failed: {}", panic_text(p.as_ref())));
+                        false
+                    }
+                },
+                Err(p) => {
+                    paths::log_perf(&format!("upkeep auto-hibernate host={host_id} failed: {}", panic_text(p.as_ref())));
+                    false
+                }
+            };
+            let mut s = self.lock();
+            if ok {
+                s.failed_at.remove(&host_id);
+            } else {
+                s.failed_at.insert(host_id.clone(), (self.utc_now)());
+                paths::log_perf(&format!(
+                    "auto-hibernate host={host_id} did not complete; retry after {}m",
+                    RETRY_FAILED_AFTER.as_secs() / 60
+                ));
+            }
+        }
     }
 
     async fn restart(self: Arc<Self>, chosen: Vec<UpkeepDecision>, done: Arc<AtomicBool>) {
@@ -373,7 +478,7 @@ pub fn select_auto_restarts(candidates: &[UpkeepCandidate], s: &Selection<'_>) -
         return result;
     }
     for c in candidates {
-        if c.has_exited || !c.can_restart || c.session_id.is_empty() {
+        if c.has_exited || c.hibernated || !c.can_restart || c.session_id.is_empty() {
             continue;
         }
         if c.state != SessionState::Completed {
@@ -413,6 +518,54 @@ pub fn select_auto_restarts(candidates: &[UpkeepCandidate], s: &Selection<'_>) -
                 result.push(decision(REASON_ENV, &kind, &target));
             }
         }
+    }
+    result
+}
+
+/// Idle chat hosts eligible for automatic hibernation: finished their turn, no active subagents or
+/// scheduled work, provably resumable, not the active tab, and untouched (neither activity nor a
+/// view) for at least `hibernate_idle_hours`.
+pub fn select_auto_hibernates(
+    candidates: &[UpkeepCandidate],
+    active_host_id: Option<&str>,
+    hibernate_idle_hours: i32,
+    now: DateTime<Utc>,
+) -> Vec<String> {
+    let protected: Vec<String> = active_host_id.into_iter().map(str::to_string).collect();
+    select_auto_hibernates_excluding(candidates, &protected, hibernate_idle_hours, now)
+}
+
+/// Like [`select_auto_hibernates`], protecting every visible tab in `protected_host_ids` (e.g.
+/// split columns and open flyouts).
+pub fn select_auto_hibernates_excluding(
+    candidates: &[UpkeepCandidate],
+    protected_host_ids: &[String],
+    hibernate_idle_hours: i32,
+    now: DateTime<Utc>,
+) -> Vec<String> {
+    if hibernate_idle_hours <= 0 {
+        return Vec::new();
+    }
+    let threshold = chrono::Duration::hours(i64::from(hibernate_idle_hours.min(720)));
+    let mut result = Vec::new();
+    for c in candidates {
+        if c.has_exited || c.hibernated || !c.is_chat || !c.can_hibernate || c.session_id.is_empty() {
+            continue;
+        }
+        if c.state != SessionState::Completed || c.has_active_work {
+            continue;
+        }
+        if protected_host_ids.iter().any(|a| a.eq_ignore_ascii_case(&c.host_id)) {
+            continue;
+        }
+        let mut last_touched = c.read_at.map_or(c.state_since, |r| r.max(c.state_since));
+        if let Some(w) = c.woken_at {
+            last_touched = last_touched.max(w);
+        }
+        if now - last_touched < threshold {
+            continue;
+        }
+        result.push(c.host_id.clone());
     }
     result
 }
@@ -520,10 +673,15 @@ mod tests {
                 chat_revision: self.chat_revision,
                 is_chat: self.is_chat,
                 has_exited: self.exited,
+                hibernated: false,
                 state: self.state,
                 state_since: t0() - self.idle_for,
+                read_at: None,
+                woken_at: None,
                 env_behind: self.env_behind,
                 can_restart: self.can_restart,
+                can_hibernate: self.is_chat && self.can_restart,
+                has_active_work: false,
             }
         }
     }
@@ -830,5 +988,79 @@ mod tests {
         svc.set_desktop_focus(Some("h1"), false);
         svc.run_check(&candidates).await;
         assert_eq!(1, restarts.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn select_auto_hibernates_picks_only_idle_resumable_chats_past_threshold() {
+        let mut eligible = C { host: "h-ok", session: "s-ok", is_chat: true, idle_for: chrono::Duration::hours(25), ..C::default() }.build();
+        eligible.read_at = Some(t0() - chrono::Duration::hours(24));
+
+        let mut viewed_recently = C { host: "h-viewed", session: "s-v", is_chat: true, idle_for: chrono::Duration::hours(48), ..C::default() }.build();
+        viewed_recently.read_at = Some(t0() - chrono::Duration::hours(2));
+
+        let mut woken_recently = C { host: "h-woken", session: "s-wk", is_chat: true, idle_for: chrono::Duration::hours(48), ..C::default() }.build();
+        woken_recently.woken_at = Some(t0() - chrono::Duration::minutes(5));
+
+        let too_fresh = C { host: "h-fresh", session: "s-f", is_chat: true, idle_for: chrono::Duration::hours(23), ..C::default() }.build();
+        let terminal = C { host: "h-term", session: "s-t", is_chat: false, idle_for: chrono::Duration::hours(48), ..C::default() }.build();
+        let busy = C { host: "h-busy", session: "s-b", is_chat: true, state: SessionState::Working, idle_for: chrono::Duration::hours(48), ..C::default() }.build();
+        let active_tab = C { host: "h-active", session: "s-a", is_chat: true, idle_for: chrono::Duration::hours(48), ..C::default() }.build();
+        let mut with_subagent = C { host: "h-work", session: "s-w", is_chat: true, idle_for: chrono::Duration::hours(48), ..C::default() }.build();
+        with_subagent.has_active_work = true;
+        let mut unresumable = C { host: "h-nores", session: "s-n", is_chat: true, idle_for: chrono::Duration::hours(48), ..C::default() }.build();
+        unresumable.can_hibernate = false;
+        let mut already_asleep = C { host: "h-sleep", session: "s-z", is_chat: true, idle_for: chrono::Duration::hours(48), ..C::default() }.build();
+        already_asleep.hibernated = true;
+
+        let all = [eligible, viewed_recently, woken_recently, too_fresh, terminal, busy, active_tab, with_subagent, unresumable, already_asleep];
+        assert_eq!(select_auto_hibernates(&all, Some("h-active"), 24, t0()), vec!["h-ok"]);
+        assert!(select_auto_hibernates(&all, None, 0, t0()).is_empty(), "0 disables auto-hibernation");
+
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = ledger_in(&dir);
+        let mut asleep_outdated = C { host: "h-sleep", session: "s-z", is_chat: true, version: "2.0.0", ..C::default() }.build();
+        asleep_outdated.hibernated = true;
+        assert!(select(&ledger, &[asleep_outdated], None, false, true).is_empty(), "hibernated hosts are never auto-restarted");
+    }
+
+    #[tokio::test]
+    async fn upkeep_hibernates_idle_chats_before_restarting_and_backs_off_on_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let restarts = Arc::new(Mutex::new(Vec::<String>::new()));
+        let hibernated = Arc::new(Mutex::new(Vec::<String>::new()));
+        let (r_seen, h_seen) = (Arc::clone(&restarts), Arc::clone(&hibernated));
+        let mut deps = UpkeepDeps::new(
+            Arc::new(move |d| {
+                r_seen.lock().unwrap().push(d.host_id);
+                Box::pin(async { true })
+            }),
+            Arc::new(|| true),
+        );
+        deps.ledger = Some(ledger_in(&dir));
+        deps.installed_version_of = Arc::new(installed_of);
+        deps.env_target_of = Arc::new(env_of);
+        deps.refresh_versions = Arc::new(|| {});
+        deps.codex_needs_update = Arc::new(|| false);
+        deps.ensure_codex_current = Arc::new(|| Box::pin(async { true }));
+        deps.refresh_environment = Arc::new(|| {});
+        deps.versions_checked_at = Arc::new(t0);
+        deps.utc_now = Arc::new(t0);
+        deps.hibernate_idle_hours = Arc::new(|| 24);
+        deps.on_hibernate = Some(Arc::new(move |id| {
+            h_seen.lock().unwrap().push(id.clone());
+            Box::pin(async move { id != "h-fail" })
+        }));
+        let svc = UpkeepService::new(deps);
+        let candidates = [
+            C { host: "h-idle", session: "s1", is_chat: true, version: "2.0.0", idle_for: chrono::Duration::hours(30), ..C::default() }.build(),
+            C { host: "h-fail", session: "s2", is_chat: true, idle_for: chrono::Duration::hours(30), ..C::default() }.build(),
+        ];
+
+        svc.run_check(&candidates).await;
+        assert_eq!(*hibernated.lock().unwrap(), vec!["h-idle", "h-fail"]);
+        assert!(restarts.lock().unwrap().is_empty(), "a host hibernated this tick is not also restarted");
+
+        svc.run_check(&[candidates[1].clone()]).await;
+        assert_eq!(*hibernated.lock().unwrap(), vec!["h-idle", "h-fail"], "a failed hibernate backs off");
     }
 }

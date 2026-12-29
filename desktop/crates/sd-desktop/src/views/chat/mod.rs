@@ -153,6 +153,7 @@ pub struct ChatView {
     callbacks: ChatCallbacks,
     model: ChatModel,
     connected: bool,
+    hibernated: bool,
     title: String,
     focus: FocusHandle,
     zoom: f32,
@@ -183,6 +184,8 @@ pub struct ChatView {
     link_slop: crate::views::ClickSlop,
     asks: AskState,
     composer: Composer,
+    /// Pending optimistic message sent while waking a hibernated session: rolled back if the wake fails.
+    pending_wake: Option<(ItemKey, String, u64)>,
 
     _subscriptions: Vec<Subscription>,
     _clock: Task<()>,
@@ -224,7 +227,10 @@ impl ChatView {
             let s = state.read(cx);
             (s.chat_zoom, s.chat_column_width)
         };
-        let mut subscriptions = vec![cx.observe(&state, |_, _, cx| cx.notify())];
+        let mut subscriptions = vec![cx.observe_in(&state, window, |this, state, window, cx| {
+            this.check_wake_failure(state, window, cx);
+            cx.notify();
+        })];
         subscriptions.extend(composer_subs);
         subscriptions.extend(find_subs);
 
@@ -244,6 +250,7 @@ impl ChatView {
             callbacks,
             model,
             connected: false,
+            hibernated: false,
             title: String::new(),
             focus: cx.focus_handle(),
             zoom,
@@ -270,6 +277,7 @@ impl ChatView {
             link_slop: crate::views::ClickSlop::default(),
             asks: AskState::default(),
             composer,
+            pending_wake: None,
             _subscriptions: subscriptions,
             _clock: clock,
             rewind_timer: None,
@@ -378,9 +386,60 @@ impl ChatView {
         if self.title.is_empty() {
             self.title = title.to_string();
         }
+        self.hibernated = false;
         self.model.exited(None);
         self.restore_draft(cx);
         self.after_model_change(cx);
+    }
+
+    /// A hibernated chat: never opens a host socket; keeps the composer enabled so sending a message
+    /// (or clicking Wake) wakes the session on demand.
+    pub fn show_hibernated(&mut self, session_id: &str, title: &str, cx: &mut Context<Self>) {
+        if self.model.stream.session.is_empty() {
+            self.model.stream.session = session_id.to_string();
+        }
+        if self.title.is_empty() {
+            self.title = title.to_string();
+        }
+        self.hibernated = true;
+        self.connected = false;
+        self.restore_draft(cx);
+        self.after_model_change(cx);
+    }
+
+    /// Feeds cached/disk JSONL chat lines into a hibernated pane so the conversation stays readable at 0 MB.
+    pub fn apply_hibernated_transcript(&mut self, lines: &[String], cx: &mut Context<Self>) {
+        if !self.hibernated || lines.is_empty() {
+            return;
+        }
+        let mut bytes = Vec::new();
+        for line in lines {
+            bytes.extend_from_slice(line.as_bytes());
+            bytes.push(b'\n');
+        }
+        self.model.ingest_bytes(&bytes);
+        self.model.settle_hibernated();
+        self.after_model_change(cx);
+    }
+
+    pub fn is_hibernated(&self) -> bool {
+        self.hibernated
+    }
+
+    fn check_wake_failure(&mut self, state: Entity<AppState>, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.hibernated {
+            self.pending_wake = None;
+            return;
+        }
+        let Some((key, text, seen)) = self.pending_wake.clone() else {
+            return;
+        };
+        if state.read(cx).wake_failure_seq(&self.host_id) > seen {
+            self.pending_wake = None;
+            self.model.cancel_pending_user(key);
+            self.set_box(&text, window, cx);
+            self.after_model_change(cx);
+        }
     }
 
     fn set_title(&mut self, title: String) {
@@ -1434,7 +1493,7 @@ mod tests {
         let (chat, cx) = chat_window(&mut app);
         frame(cx);
         assert!(cx.debug_bounds("chat-composer-status").is_some(), "a pane not yet connected says so");
-        assert_eq!(chat.read_with(cx, |chat, _| chat.composer_status_text()).as_deref(), Some("Reconnecting…"));
+        assert_eq!(chat.read_with(cx, |chat, cx| chat.composer_status_text(cx)).as_deref(), Some("Reconnecting…"));
         let _sent = host_lines(&chat, cx);
         chat.update(cx, |_, cx| cx.notify());
         frame(cx);
@@ -1617,7 +1676,7 @@ mod tests {
         });
         frame(cx);
         assert_eq!(sent.lock().unwrap().len(), 1, "the reload is asked for: {:?}", sent.lock().unwrap());
-        assert_eq!(chat.read_with(cx, |chat, _| chat.composer_status_text()).as_deref(), Some("Reloading skills…"));
+        assert_eq!(chat.read_with(cx, |chat, cx| chat.composer_status_text(cx)).as_deref(), Some("Reloading skills…"));
         let notes = |cx: &mut gpui_test::VisualTestContext| chat.read_with(cx, |chat, _| format!("{:?}", chat.model.items()).matches("Timed out reloading skills.").count());
 
         cx.executor().advance_clock(composer::SKILLS_WAIT - std::time::Duration::from_secs(1));
@@ -1627,7 +1686,7 @@ mod tests {
         cx.executor().advance_clock(std::time::Duration::from_secs(2));
         frame(cx);
         assert_eq!(notes(cx), 1);
-        assert_eq!(chat.read_with(cx, |chat, _| chat.composer_status_text()), None, "the status lets go of it");
+        assert_eq!(chat.read_with(cx, |chat, cx| chat.composer_status_text(cx)), None, "the status lets go of it");
     }
 
     #[test]
@@ -2631,5 +2690,80 @@ mod tests {
             f32::from(rec.top() - label.top()).abs() <= 6.0,
             "recommended badge stays aligned with line 1 when a label wraps: rec={rec:?} label={label:?}"
         );
+    }
+
+    #[test]
+    fn a_hibernated_chat_shows_saved_history_and_wakes_only_on_click_or_message() {
+        let mut app = TestAppContext::single();
+        app.update(gpui_kit::init);
+        let (sink, sent) = recording_sink();
+        let (state, chat, cx) = {
+            let mut state_slot = None;
+            let (chat, cx) = app.add_window_view(|window, cx| {
+                let state = cx.new(|_| AppState::default());
+                state_slot = Some(state.clone());
+                let mut chat = ChatView::for_host("h-nap".into(), state, sink, ChatCallbacks::default(), window, cx);
+                chat.show_hibernated("s-nap", "Old chat", cx);
+                chat
+            });
+            (state_slot.unwrap(), chat, cx)
+        };
+        let lines = vec![
+            r#"{"type":"user","history":true,"message":{"role":"user","content":[{"type":"text","text":"earlier question"}]}}"#.to_string(),
+            r#"{"type":"assistant","history":true,"message":{"role":"assistant","content":[{"type":"text","text":"earlier answer"}]}}"#.to_string(),
+        ];
+        chat.update(cx, |chat, cx| chat.apply_hibernated_transcript(&lines, cx));
+        frame(cx);
+
+        assert!(sent.lock().unwrap().is_empty(), "opening and loading history never wakes the session");
+        assert_eq!(chat.read_with(cx, |c, _| c.model.items().len()), 2);
+        assert!(cx.debug_bounds("chat-wake").is_some(), "Wake button is drawn above the composer");
+
+        // Clicking Wake dispatches WakeSession { prompt: None }.
+        click(cx, "chat-wake");
+        assert_eq!(*sent.lock().unwrap(), vec![AppCommand::WakeSession { host_id: "h-nap".into(), prompt: None }]);
+        sent.lock().unwrap().clear();
+
+        // /rename in a hibernated chat renames without waking.
+        submit_text(&chat, cx, "/rename Better Name");
+        assert_eq!(
+            *sent.lock().unwrap(),
+            vec![AppCommand::RenameHibernatedSession { host_id: "h-nap".into(), name: "Better Name".into() }]
+        );
+        sent.lock().unwrap().clear();
+
+        // Submitting a message dispatches WakeSession with the prompt and adds a pending user bubble.
+        submit_text(&chat, cx, "resume this please");
+        assert_eq!(
+            *sent.lock().unwrap(),
+            vec![AppCommand::WakeSession { host_id: "h-nap".into(), prompt: Some("resume this please".into()) }]
+        );
+        assert!(
+            chat.read_with(cx, |c, _| c.model.items().iter().any(|i| matches!(&i.body, sd_chat_core::model::ItemBody::User(u) if u.text == "resume this please"))),
+            "submitted prompt is shown optimistically as a pending user bubble"
+        );
+
+        // If the wake fails, the phantom pending user bubble is removed and the typed text is restored to the box.
+        state.update(cx, |s, cx| {
+            s.apply_inbound(crate::state::DaemonInbound::WakeFailed { host_id: "h-nap".into(), error: "offline".into() });
+            cx.notify();
+        });
+        frame(cx);
+        assert!(
+            !chat.read_with(cx, |c, _| c.model.items().iter().any(|i| matches!(&i.body, sd_chat_core::model::ItemBody::User(u) if u.text == "resume this please"))),
+            "failed wake rolls back the optimistic user bubble"
+        );
+        assert_eq!(chat.read_with(cx, |c, cx| c.composer.text(cx)), "resume this please", "typed message is restored on wake failure");
+
+        // Once waking is in flight, clicking Wake or submitting again is ignored.
+        sent.lock().unwrap().clear();
+        state.update(cx, |s, cx| {
+            s.handle(AppCommand::WakeSession { host_id: "h-nap".into(), prompt: None });
+            cx.notify();
+        });
+        frame(cx);
+        click(cx, "chat-wake");
+        submit_text(&chat, cx, "duplicate");
+        assert!(sent.lock().unwrap().is_empty());
     }
 }

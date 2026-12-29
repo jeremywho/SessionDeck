@@ -78,7 +78,7 @@ pub fn promote_hosted_codex_chats(codex: &mut [SessionInfo], hosts: &[HostRecord
 
 fn non_claude_host_pids(hosts: &[HostRecord]) -> HashSet<u32> {
     let mut pids = HashSet::new();
-    for h in hosts.iter().filter(|h| !h.has_exited() && !h.provider.eq_ignore_ascii_case("Claude")) {
+    for h in hosts.iter().filter(|h| !h.has_exited() && !h.hibernated && !h.provider.eq_ignore_ascii_case("Claude")) {
         if h.host_pid != 0 {
             pids.insert(h.host_pid);
         }
@@ -103,6 +103,32 @@ pub fn pair(scan: &ScanResult, claimed: &mut HashSet<usize>) -> Vec<(HostRecord,
 }
 
 pub fn apply_hook_state(h: &HostRecord, info: &mut SessionInfo) {
+    if h.hibernated {
+        info.status = "hibernated".into();
+        if let Some(at) = h.status_at {
+            info.status_updated_at = Some(at);
+            info.updated_at = Some(at);
+        }
+        if info.session_id.is_empty() && !h.session_id.is_empty() {
+            info.session_id = h.session_id.clone();
+        }
+        if info.transcript_path.is_empty() && !h.transcript_path.is_empty() {
+            info.transcript_path = h.transcript_path.clone();
+        }
+        if info.model.is_empty() && !h.model.is_empty() {
+            info.model = h.model.clone();
+        }
+        if info.effort.is_empty() {
+            info.effort = if !h.effort.is_empty() { h.effort.clone() } else { effort_of_model(&info.model) };
+        }
+        if info.context_tokens == 0 && h.context_tokens > 0 {
+            info.context_tokens = h.context_tokens;
+            if h.context_window > 0 {
+                info.context_window = h.context_window;
+            }
+        }
+        return;
+    }
     let Some(at) = h.status_at else { return };
     if h.agent_status == "ended" || h.has_exited() {
         return;

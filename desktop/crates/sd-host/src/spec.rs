@@ -122,6 +122,8 @@ pub struct HostRecord {
     pub context_tokens: i64,
     pub context_window: i64,
     pub protocol: i32,
+    pub hibernated: bool,
+    pub hibernated_at: Option<DateTime<Utc>>,
 }
 
 impl Default for HostRecord {
@@ -160,6 +162,8 @@ impl Default for HostRecord {
             context_tokens: 0,
             context_window: 0,
             protocol: 0,
+            hibernated: false,
+            hibernated_at: None,
         }
     }
 }
@@ -173,6 +177,10 @@ impl HostRecord {
 
     pub fn has_exited(&self) -> bool {
         self.exit_code.is_some()
+    }
+
+    pub fn is_hibernated(&self) -> bool {
+        self.hibernated
     }
 
     pub fn was_killed(&self) -> bool {

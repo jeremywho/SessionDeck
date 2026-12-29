@@ -8,13 +8,14 @@ use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
 use base64::Engine;
+use chrono::{DateTime, Utc};
 use futures_util::future::BoxFuture;
 use regex::Regex;
 use sd_host::HostRecord;
 use sd_host::chat_frames::CHAT_KIND;
 use sd_protocol::{
-    AdoptRequest, ClaudeProfileDto, DesktopStartRequest, FirewallResult, HostLaunchResult, HostRestartResult, OpenLinkResult, ProfilesResult,
-    Settings,
+    AdoptRequest, ClaudeProfileDto, DesktopStartRequest, FirewallResult, HibernatedTranscript, HostLaunchResult, HostRestartResult, OpenLinkResult,
+    ProfilesResult, Settings,
 };
 
 use crate::orphan_restore::SessionCommands;
@@ -140,6 +141,13 @@ pub struct ActionHooks {
     /// `WindowActivator.Activate`.
     pub activate: Hook<ActivateFn>,
     pub delay: Hook<dyn Fn(Duration) -> BoxFuture<'static, ()> + Send + Sync>,
+    pub capture_chat_snapshot: Hook<dyn Fn(&HostRecord) -> BoxFuture<'static, Option<Vec<u8>>> + Send + Sync>,
+    pub save_hibernated_chat: Hook<dyn Fn(&str, &[u8]) -> bool + Send + Sync>,
+    pub remove_hibernated_chat: Hook<dyn Fn(&str) + Send + Sync>,
+    pub write_hibernated_host: Hook<dyn Fn(&HostRecord, DateTime<Utc>) -> Result<HostRecord, String> + Send + Sync>,
+    pub read_hibernated_transcript: Hook<dyn Fn(&HostRecord) -> HibernatedTranscript + Send + Sync>,
+    pub rename_hibernated_host: Hook<dyn Fn(&HostRecord, &str) -> Result<String, String> + Send + Sync>,
+    pub utc_now: Hook<dyn Fn() -> DateTime<Utc> + Send + Sync>,
     pub log: Hook<dyn Fn(&str) + Send + Sync>,
     pub log_error: Hook<dyn Fn(&str) + Send + Sync>,
     pub home_dir: String,
@@ -224,6 +232,17 @@ impl Default for ActionHooks {
             launch: Arc::new(|_| Err("launching is not wired".into())),
             activate: Arc::new(|_| Ok(false)),
             delay: Arc::new(|d| Box::pin(tokio::time::sleep(d))),
+            capture_chat_snapshot: Arc::new(|_| Box::pin(async { None })),
+            save_hibernated_chat: Arc::new(|_, _| false),
+            remove_hibernated_chat: Arc::new(|_| {}),
+            write_hibernated_host: Arc::new(|_, _| Err("hibernating hosts is not wired".into())),
+            read_hibernated_transcript: Arc::new(|h| HibernatedTranscript {
+                session: h.session_id.clone(),
+                title: h.title.clone(),
+                lines: Vec::new(),
+            }),
+            rename_hibernated_host: Arc::new(|_, _| Err("renaming hibernated sessions is not wired".into())),
+            utc_now: Arc::new(Utc::now),
             log: Arc::new(crate::paths::log_perf),
             log_error: Arc::new(crate::paths::log_error),
             home_dir: crate::paths::user_home().to_string_lossy().into_owned(),
@@ -368,18 +387,15 @@ impl DesktopActions {
         }))
     }
 
-    // ---------------- restart ----------------
+    // ---------------- restart / hibernate / wake ----------------
 
-    /// End the host's child and start the same session in a new host, which is spawned before the
-    /// old record is forgotten. Where the new host's tab and row go is the caller's. `spawn_override`,
-    /// when given, is handed the built command and starts the replacement instead of `spawn`.
-    pub async fn restart_session_async(
+    async fn build_resume_plan(
         &self,
         host: &HostRecord,
         info: Option<&SessionInfo>,
         settings: &Settings,
-        spawn_override: Option<&SpawnOverrideFn>,
-    ) -> Result<HostRestartResult, ActionError> {
+        prompt: &str,
+    ) -> Result<(String, StartPlan), ActionError> {
         let shell = host.provider.eq_ignore_ascii_case("Shell");
         let session_id = match info {
             Some(i) if !i.session_id.is_empty() => i.session_id.clone(),
@@ -397,16 +413,12 @@ impl DesktopActions {
             }
         };
 
-        if !self.restarting.lock().unwrap_or_else(|e| e.into_inner()).insert(host.id.clone()) {
-            return Err(refused("That session is already restarting."));
-        }
-        let _restarting = Restarting { set: &self.restarting, host_id: host.id.clone() };
-
         let plan = if shell {
             StartPlan {
                 provider: "Shell".into(),
                 cwd: host.cwd.clone(),
                 title: Some(if host.title.is_empty() { "Terminal".into() } else { host.title.clone() }),
+                prompt: prompt.to_string(),
                 ..Default::default()
             }
         } else {
@@ -419,7 +431,14 @@ impl DesktopActions {
                 Some(i) if !i.transcript_path.is_empty() => i.transcript_path.clone(),
                 _ => host.transcript_path.clone(),
             };
-            let has_transcript = (self.hooks.can_resume)(&transcript, host.is_chat());
+            let has_transcript = if !transcript.is_empty() {
+                (self.hooks.can_resume)(&transcript, host.is_chat())
+            } else if provider == SessionProvider::Claude {
+                let config_dir = (self.hooks.config_dir_for)(&host.profile);
+                (self.hooks.has_transcript)(&session_id, &host.cwd, host.is_chat(), &config_dir)
+            } else {
+                false
+            };
             let commands = &self.hooks.commands;
             let command = if host.is_chat() && provider != SessionProvider::Claude {
                 commands.translated_chat_command(provider)
@@ -441,14 +460,41 @@ impl DesktopActions {
                 command,
                 cwd: host.cwd.clone(),
                 title: Some(host.title.clone()),
-                prompt: String::new(),
+                prompt: prompt.to_string(),
                 kind: host.kind.clone(),
                 restore: ChatRestore::of(host),
                 profile: host.profile.clone(),
             }
         };
+        Ok((session_id, plan))
+    }
 
-        if !host.has_exited() {
+    /// End the host's child and start the same session in a new host, which is spawned before the
+    /// old record is forgotten. Where the new host's tab and row go is the caller's. `spawn_override`,
+    /// when given, is handed the built command and starts the replacement instead of `spawn`.
+    pub async fn restart_session_async(
+        &self,
+        host: &HostRecord,
+        info: Option<&SessionInfo>,
+        settings: &Settings,
+        spawn_override: Option<&SpawnOverrideFn>,
+    ) -> Result<HostRestartResult, ActionError> {
+        let shell = host.provider.eq_ignore_ascii_case("Shell");
+        let check_id = match info {
+            Some(i) if !i.session_id.is_empty() => i.session_id.as_str(),
+            _ => host.session_id.as_str(),
+        };
+        if !shell && check_id.is_empty() {
+            return Err(refused("The session has no id yet, so there is nothing to resume."));
+        }
+        if !self.restarting.lock().unwrap_or_else(|e| e.into_inner()).insert(host.id.clone()) {
+            return Err(refused("That session is already restarting."));
+        }
+        let _restarting = Restarting { set: &self.restarting, host_id: host.id.clone() };
+
+        let (session_id, plan) = self.build_resume_plan(host, info, settings, "").await?;
+
+        if !host.has_exited() && !host.hibernated {
             (self.hooks.kill_host)(host);
             for _ in 0..KILL_POLLS {
                 (self.hooks.delay)(KILL_POLL).await;
@@ -473,6 +519,184 @@ impl DesktopActions {
             kind: next.kind,
             provider: next.provider,
         })
+    }
+
+    /// Captures the chat scrollback ring, stops the host and agent process to release memory, and
+    /// leaves a dormant `Hibernated: true` host record in place under the same host id so the tab
+    /// stays open at 0 MB until woken.
+    pub async fn hibernate_session_async(&self, host: &HostRecord, info: Option<&SessionInfo>) -> Result<(), ActionError> {
+        let fresh = (self.hooks.reload_host)(host);
+        let current = fresh.as_ref().unwrap_or(host);
+        if !current.is_chat() {
+            return Err(refused("Only chat sessions can be hibernated."));
+        }
+        if current.has_exited() {
+            return Err(refused("An ended session cannot be hibernated."));
+        }
+        if current.hibernated {
+            return Ok(());
+        }
+        if current.pending {
+            return Err(refused("A session that is still starting cannot be hibernated."));
+        }
+        let status = current.agent_status.trim().to_ascii_lowercase();
+        if matches!(status.as_str(), "busy" | "waiting" | "scheduled") {
+            return Err(refused("A busy or scheduled session cannot be hibernated."));
+        }
+        if let Some(i) = info {
+            let info_status = i.status.trim().to_ascii_lowercase();
+            if matches!(info_status.as_str(), "busy" | "waiting" | "scheduled")
+                || i.subagents_active > 0
+                || i.background_tasks > 0
+                || i.background_work > 0
+            {
+                return Err(refused("A session with active work cannot be hibernated."));
+            }
+        }
+        let session_id = match info {
+            Some(i) if !i.session_id.is_empty() => i.session_id.clone(),
+            _ => current.session_id.clone(),
+        };
+        if session_id.is_empty() {
+            return Err(refused("The session has no id yet, so it cannot be hibernated."));
+        }
+
+        if !self.restarting.lock().unwrap_or_else(|e| e.into_inner()).insert(current.id.clone()) {
+            return Err(refused("That session is already restarting or hibernating."));
+        }
+        let _restarting = Restarting { set: &self.restarting, host_id: current.id.clone() };
+
+        // Capture the live chat scrollback before killing the host so the tab stays readable at 0 MB.
+        if let Some(bytes) = (self.hooks.capture_chat_snapshot)(current).await {
+            let _ = (self.hooks.save_hibernated_chat)(&current.id, &bytes);
+        }
+
+        let mut snapshot = current.clone();
+        snapshot.session_id = session_id.clone();
+        if let Some(i) = info {
+            let preferred_title = if !i.name.trim().is_empty() {
+                Some(i.name.trim().to_string())
+            } else if !i.title.trim().is_empty() && !crate::session_row::looks_like_id(&i.title) {
+                let cleaned = sd_host::title_marks::strip(&i.title);
+                (!cleaned.is_empty()).then_some(cleaned)
+            } else {
+                None
+            };
+            if let Some(t) = preferred_title {
+                snapshot.title = t;
+            }
+            if snapshot.model.is_empty() && !i.model.is_empty() {
+                snapshot.model = i.model.clone();
+            }
+            if snapshot.effort.is_empty() && !i.effort.is_empty() {
+                snapshot.effort = i.effort.clone();
+            }
+            if snapshot.transcript_path.is_empty() && !i.transcript_path.is_empty() {
+                snapshot.transcript_path = i.transcript_path.clone();
+            }
+            if snapshot.context_tokens == 0 && i.context_tokens > 0 {
+                snapshot.context_tokens = i.context_tokens;
+                if i.context_window > 0 {
+                    snapshot.context_window = i.context_window;
+                }
+            }
+            if let Some(at) = i.status_updated_at.or(i.updated_at) {
+                snapshot.status_at = Some(match snapshot.status_at {
+                    Some(prev) if prev > at => prev,
+                    _ => at,
+                });
+            }
+        }
+
+        let is_still_alive = || match (self.hooks.reload_host)(host) {
+            Some(fresh) => (self.hooks.host_alive)(&fresh),
+            None => (self.hooks.host_alive)(host),
+        };
+        (self.hooks.kill_host)(host);
+        let mut still_alive = is_still_alive();
+        if still_alive {
+            for _ in 0..KILL_POLLS {
+                (self.hooks.delay)(KILL_POLL).await;
+                still_alive = is_still_alive();
+                if !still_alive {
+                    break;
+                }
+            }
+        }
+        if still_alive && host.host_pid > 0 {
+            let _ = (self.hooks.kill_process_tree)(host.host_pid as i32);
+            for _ in 0..10 {
+                (self.hooks.delay)(KILL_POLL).await;
+                still_alive = is_still_alive();
+                if !still_alive {
+                    break;
+                }
+            }
+        }
+        if still_alive {
+            (self.hooks.remove_hibernated_chat)(&host.id);
+            return Err(refused("The host process did not exit in time; left it running."));
+        }
+
+        if let Err(err) = (self.hooks.write_hibernated_host)(&snapshot, (self.hooks.utc_now)()) {
+            (self.hooks.remove_hibernated_chat)(&host.id);
+            return Err(refused(err));
+        }
+        (self.hooks.log)(&format!("hibernate host={} session={session_id}", host.id));
+        Ok(())
+    }
+
+    pub fn rename_hibernated_session(&self, host: &HostRecord, name: &str) -> Result<String, ActionError> {
+        if !host.hibernated {
+            return Err(refused("Only hibernated sessions can be renamed through this endpoint."));
+        }
+        (self.hooks.rename_hibernated_host)(host, name).map_err(refused)
+    }
+
+    /// Wakes a hibernated session into a fresh live host, optionally queuing `prompt` to send as
+    /// soon as the conversation finishes loading.
+    pub async fn wake_session_async(
+        &self,
+        host: &HostRecord,
+        info: Option<&SessionInfo>,
+        settings: &Settings,
+        prompt: &str,
+    ) -> Result<HostRestartResult, ActionError> {
+        if host.has_exited() {
+            return Err(refused("An ended session cannot be woken; restart it instead."));
+        }
+        if !host.hibernated {
+            return Ok(HostRestartResult {
+                old_host_id: host.id.clone(),
+                new_host_id: host.id.clone(),
+                port: host.port,
+                token: host.token.clone(),
+                kind: host.kind.clone(),
+                provider: host.provider.clone(),
+            });
+        }
+        if !self.restarting.lock().unwrap_or_else(|e| e.into_inner()).insert(host.id.clone()) {
+            return Err(refused("That session is already waking."));
+        }
+        let _restarting = Restarting { set: &self.restarting, host_id: host.id.clone() };
+
+        let (session_id, plan) = self.build_resume_plan(host, info, settings, prompt).await?;
+
+        let next = (self.hooks.spawn)(plan).map_err(refused)?;
+        (self.hooks.forget_host)(host);
+        (self.hooks.log)(&format!("wake host={} -> {} session={session_id}", host.id, next.id));
+        Ok(HostRestartResult {
+            old_host_id: host.id.clone(),
+            new_host_id: next.id,
+            port: next.port,
+            token: next.token,
+            kind: next.kind,
+            provider: next.provider,
+        })
+    }
+
+    pub fn read_hibernated_transcript(&self, host: &HostRecord) -> HibernatedTranscript {
+        (self.hooks.read_hibernated_transcript)(host)
     }
 
     /// Resumed when there is a transcript, started fresh under its own id when nothing was ever
@@ -507,7 +731,7 @@ impl DesktopActions {
 
     pub fn end_session(&self, host: &HostRecord, live_session_id: Option<&str>) {
         (self.hooks.forget_session)(live_session_id.filter(|s| !s.is_empty()).unwrap_or(&host.session_id));
-        if host.has_exited() {
+        if host.has_exited() || host.hibernated {
             (self.hooks.forget_host)(host);
         } else {
             (self.hooks.kill_host)(host);
@@ -1478,5 +1702,127 @@ mod tests {
         let res = declined.allow_firewall(7420);
         assert!(!res.ok);
         assert!(res.error.starts_with("Firewall rule not added: "));
+    }
+
+    // ---------------- hibernate / wake ----------------
+
+    #[tokio::test]
+    async fn hibernating_captures_scrollback_kills_the_live_host_and_writes_a_dormant_record() {
+        let r = rig();
+        let saved_chat: Arc<Mutex<Vec<(String, Vec<u8>)>>> = Arc::default();
+        let written: Arc<Mutex<Vec<HostRecord>>> = Arc::default();
+        let (sc, wr) = (saved_chat.clone(), written.clone());
+        let svc = DesktopActions::new(ActionHooks {
+            capture_chat_snapshot: Arc::new(|_| Box::pin(async { Some(b"{\"type\":\"user\"}\n".to_vec()) })),
+            save_hibernated_chat: Arc::new(move |id, bytes| {
+                sc.lock().unwrap().push((id.to_string(), bytes.to_vec()));
+                true
+            }),
+            write_hibernated_host: Arc::new(move |host, _| {
+                wr.lock().unwrap().push(host.clone());
+                Ok(host.clone())
+            }),
+            ..r.hooks()
+        });
+
+        let host = r.live_host("Agy", CHAT_KIND, ID);
+        let info = SessionInfo { session_id: ID.into(), model: "gemini-4-neon".into(), effort: "high".into(), ..Default::default() };
+        svc.hibernate_session_async(&host, Some(&info)).await.unwrap();
+
+        assert_eq!(r.rec.calls(), vec!["kill:old"]);
+        assert_eq!(saved_chat.lock().unwrap().len(), 1);
+        assert_eq!(saved_chat.lock().unwrap()[0].0, "old");
+        let persisted = written.lock().unwrap();
+        assert_eq!(persisted.len(), 1);
+        assert_eq!((persisted[0].id.as_str(), persisted[0].model.as_str(), persisted[0].effort.as_str()), ("old", "gemini-4-neon", "high"));
+
+        // Non-chat and exited hosts are refused.
+        let term = r.live_host("Claude", "", ID);
+        assert!(svc.hibernate_session_async(&term, None).await.is_err());
+        let exited = HostRecord { exit_code: Some(0), ..host.clone() };
+        assert!(svc.hibernate_session_async(&exited, None).await.is_err());
+        // Already hibernated is a no-op.
+        let asleep = HostRecord { hibernated: true, ..host };
+        svc.hibernate_session_async(&asleep, None).await.unwrap();
+        assert_eq!(r.rec.calls(), vec!["kill:old"]);
+    }
+
+    #[tokio::test]
+    async fn waking_a_hibernated_chat_spawns_with_the_queued_prompt_and_forgets_the_dormant_record() {
+        let r = rig();
+        let asleep = HostRecord { hibernated: true, port: 0, token: String::new(), host_pid: 0, ..r.live_host("Agy", CHAT_KIND, ID) };
+        let res = r.service().wake_session_async(&asleep, None, &flags(), "continue please").await.unwrap();
+        assert_eq!(res.old_host_id, "old");
+        assert_eq!(res.new_host_id, "new1");
+        assert_eq!(r.rec.calls(), vec!["spawn", "forget-host:old"]);
+        let plan = r.rec.only_plan();
+        assert_eq!((plan.provider.as_str(), plan.session_id.as_str(), plan.kind.as_str(), plan.prompt.as_str()), ("Agy", ID, CHAT_KIND, "continue please"));
+
+        // Ending a hibernated host forgets without killing a live process.
+        let r2 = rig();
+        r2.service().end_session(&asleep, None);
+        assert_eq!(r2.rec.calls(), vec![format!("forget-session:{ID}"), "forget-host:old".into()]);
+    }
+
+    #[tokio::test]
+    async fn waking_a_reboot_restored_claude_chat_without_transcript_path_still_resumes_from_disk() {
+        let r = rig();
+        let asleep = HostRecord {
+            hibernated: true,
+            port: 0,
+            token: String::new(),
+            host_pid: 0,
+            transcript_path: String::new(),
+            ..r.live_host("Claude", CHAT_KIND, ID)
+        };
+        let svc = DesktopActions::new(ActionHooks {
+            can_resume: Arc::new(|p, _| !p.is_empty()),
+            has_transcript: Arc::new(|sid, _, chat, _| sid == ID && chat),
+            ..r.hooks()
+        });
+        svc.wake_session_async(&asleep, None, &flags(), "").await.unwrap();
+        assert!(
+            r.rec.only_plan().command.starts_with("resume_claude_chat("),
+            "must use --resume even when reboot-restored HostRecord.transcript_path was empty: {}",
+            r.rec.only_plan().command
+        );
+    }
+
+    #[tokio::test]
+    async fn hibernating_refuses_busy_or_unkillable_hosts_and_never_clobbers_a_live_record() {
+        let r = rig();
+        let mut busy = r.live_host("Agy", CHAT_KIND, ID);
+        busy.agent_status = "busy".into();
+        assert!(r.service().hibernate_session_async(&busy, None).await.is_err());
+
+        let mut pending = r.live_host("Agy", CHAT_KIND, ID);
+        pending.pending = true;
+        assert!(r.service().hibernate_session_async(&pending, None).await.is_err());
+
+        let idle = r.live_host("Agy", CHAT_KIND, ID);
+        let sub_info = SessionInfo { session_id: ID.into(), subagents_active: 1, ..Default::default() };
+        assert!(r.service().hibernate_session_async(&idle, Some(&sub_info)).await.is_err());
+
+        // If host_alive stays true even after fallback tree kill, refuse and remove cached snapshot without writing dormant record.
+        let removed: Arc<Mutex<Vec<String>>> = Arc::default();
+        let written: Arc<Mutex<Vec<HostRecord>>> = Arc::default();
+        let (rm, wr) = (removed.clone(), written.clone());
+        let mut stubborn = r.live_host("Agy", CHAT_KIND, ID);
+        stubborn.host_pid = 4242;
+        let svc = DesktopActions::new(ActionHooks {
+            host_alive: Arc::new(|_| true),
+            capture_chat_snapshot: Arc::new(|_| Box::pin(async { Some(b"{}\n".to_vec()) })),
+            save_hibernated_chat: Arc::new(|_, _| true),
+            remove_hibernated_chat: Arc::new(move |id| rm.lock().unwrap().push(id.to_string())),
+            write_hibernated_host: Arc::new(move |h, _| {
+                wr.lock().unwrap().push(h.clone());
+                Ok(h.clone())
+            }),
+            ..r.hooks()
+        });
+        assert!(svc.hibernate_session_async(&stubborn, None).await.is_err());
+        assert!(r.rec.calls().contains(&"kill-tree:4242".to_string()), "falls back to process-tree kill");
+        assert!(written.lock().unwrap().is_empty(), "must never overwrite live host record while process is still alive");
+        assert_eq!(*removed.lock().unwrap(), vec!["old"]);
     }
 }

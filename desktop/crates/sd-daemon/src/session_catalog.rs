@@ -122,7 +122,7 @@ pub fn entry(r: &SessionRow, read_at_ms: i64) -> CatalogEntry {
         sort_priority: r.sort_priority(),
         cwd: r.cwd().to_string(),
         host_exited: r.host_exited(),
-        mobile_ready: host.protocol >= 4 && !host.has_exited() && !host.is_chat(),
+        mobile_ready: host.protocol >= 4 && !host.has_exited() && !host.hibernated && !host.is_chat(),
         read_at_ms,
         kind: host.kind.clone(),
         chat_ready: host.is_chat() && !host.has_exited(),

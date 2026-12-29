@@ -293,6 +293,9 @@ impl SessionRow {
         if self.host.has_exited() {
             return SessionState::Idle;
         }
+        if self.host.hibernated {
+            return SessionState::Hibernated;
+        }
         if self.info.api_error {
             return SessionState::Error;
         }
@@ -308,6 +311,9 @@ impl SessionRow {
         if self.host.has_exited() {
             return "Ended";
         }
+        if self.host.hibernated {
+            return if self.is_unread() { "Hibernated · Unread" } else { "Hibernated" };
+        }
         match self.state() {
             SessionState::Working => "Working",
             SessionState::Awaiting => "Awaiting you",
@@ -320,6 +326,7 @@ impl SessionRow {
                 }
             }
             SessionState::Error => "Error",
+            SessionState::Hibernated => "Hibernated",
             SessionState::Idle => "Idle",
         }
     }
@@ -362,7 +369,7 @@ impl SessionRow {
 
     /// Finished a turn since it was last in view: results are waiting.
     pub fn is_unread(&self) -> bool {
-        if self.state() != SessionState::Completed || self.host.has_exited() {
+        if !matches!(self.state(), SessionState::Completed | SessionState::Hibernated) || self.host.has_exited() {
             return false;
         }
         match self.read_at {
@@ -514,6 +521,8 @@ impl SessionRow {
         }
         if self.host.has_exited() {
             lines.insert(1, "Session ended — click the X to remove".into());
+        } else if self.host.hibernated {
+            lines.insert(1, "Hibernated (0 MB) — send a message or click Wake to resume".into());
         }
         let api = if s.api_error { " · API ERROR" } else { "" };
         let tool = if self.last_tool().is_empty() { String::new() } else { format!(" · {}", self.last_tool()) };
@@ -667,17 +676,17 @@ impl SessionRow {
 
     /// The CLI on disk is newer than the one this session is running; a restart picks it up.
     pub fn update_pending(&self) -> bool {
-        !self.host.has_exited() && (self.env.is_behind)(self.info.provider, &self.info.version)
+        !self.host.has_exited() && !self.host.hibernated && (self.env.is_behind)(self.info.provider, &self.info.version)
     }
 
     /// The host runs from a copy older than this deck and lacks something the deck now relies on.
     pub fn host_behind(&self) -> bool {
-        !self.host.has_exited() && is_behind(&self.host)
+        !self.host.has_exited() && !self.host.hibernated && is_behind(&self.host)
     }
 
     /// The host started with a different routing variable than the current Registry value.
     pub fn env_behind(&self) -> bool {
-        !self.host.has_exited() && is_env_behind(&self.host, &self.env)
+        !self.host.has_exited() && !self.host.hibernated && is_env_behind(&self.host, &self.env)
     }
 
     /// What an automatic restart for routing-env drift is recorded against, per provider.
@@ -715,6 +724,7 @@ pub fn sort_priority_of(state: SessionState) -> i32 {
         SessionState::Scheduled => 3,
         SessionState::Completed => 4,
         SessionState::Idle => 5,
+        SessionState::Hibernated => 6,
     }
 }
 
@@ -730,7 +740,7 @@ pub fn provider_of(host_provider: &str) -> SessionProvider {
 }
 
 /// A bare uuid or hex handle is not a name worth showing; the provider's word is.
-fn looks_like_id(s: &str) -> bool {
+pub(crate) fn looks_like_id(s: &str) -> bool {
     static ID: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$|^[0-9a-fA-F]{12,}$").expect("valid id pattern")
     });

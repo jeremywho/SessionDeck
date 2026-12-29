@@ -26,6 +26,7 @@ use serde_json::{Map, Value, json};
 use super::blocks::{diff_box, small_button};
 use super::transcript::{CHAT_SIDE_PADDING, COMPOSER_BOTTOM_PAD, COMPOSER_TOP_PAD, ago, chat_body};
 use super::{ChatView, OwnsPress as _, keep_draft, now_ms};
+use crate::state::AppCommand;
 use crate::theme::{DeckPalette, chat_mono_font, with_alpha};
 
 pub const MAX_FILE_BYTES: u64 = 20 * 1024 * 1024;
@@ -430,7 +431,7 @@ impl Composer {
         }
     }
 
-    fn text(&self, cx: &App) -> String {
+    pub(super) fn text(&self, cx: &App) -> String {
         self.input.read(cx).value().to_string()
     }
 }
@@ -528,7 +529,7 @@ impl ChatView {
         cx.notify();
     }
 
-    fn set_box(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn set_box(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
         let owned = text.to_string();
         let end = owned.len();
         self.composer.input.update(cx, |s, cx| {
@@ -640,6 +641,31 @@ impl ChatView {
     }
 
     pub(super) fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.hibernated {
+            let text = self.composer.text(cx).trim().to_string();
+            if text.is_empty() || self.state.read(cx).is_waking(&self.host_id) {
+                return;
+            }
+            if let Some(new_name) = rename_asked(&text) {
+                if new_name.is_empty() {
+                    self.note(Tone::Plain, "Give the session a name: /rename <name>", cx);
+                } else {
+                    self.set_box("", window, cx);
+                    (self.sink)(AppCommand::RenameHibernatedSession { host_id: self.host_id.clone(), name: new_name });
+                }
+                return;
+            }
+            self.seed_recall();
+            self.composer.recall.push(&text);
+            let seen = self.state.read(cx).wake_failure_seq(&self.host_id);
+            let key = self.model.add_pending_user(&text, Vec::new(), Vec::new(), Vec::new());
+            self.pending_wake = Some((key, text.clone(), seen));
+            self.set_box("", window, cx);
+            self.jump_to_latest(window, cx);
+            self.after_model_change(cx);
+            (self.sink)(AppCommand::WakeSession { host_id: self.host_id.clone(), prompt: Some(text) });
+            return;
+        }
         if self.slash_open() {
             self.complete_slash(true, window, cx);
             return;
@@ -799,10 +825,17 @@ impl ChatView {
 
     pub(super) fn send_button(&self, cx: &App) -> SendState {
         let nothing = self.composer.text(cx).trim().is_empty() && self.composer.shelf.is_empty();
+        if self.hibernated {
+            let waking = self.state.read(cx).is_waking(&self.host_id);
+            return SendState { stop: false, disabled: nothing || waking };
+        }
         send_state(self.model.state(), self.connected, nothing, self.preparing(), self.composer.resume.is_some())
     }
 
-    pub(super) fn composer_status_text(&self) -> Option<String> {
+    pub(super) fn composer_status_text(&self, cx: &App) -> Option<String> {
+        if self.hibernated {
+            return Some(if self.state.read(cx).is_waking(&self.host_id) { "Waking…".into() } else { "Hibernated".into() });
+        }
         let resuming = self.composer.resume.as_ref().is_some_and(|r| r.resuming.is_some());
         composer_status(self.preparing(), resuming, self.composer.skills_request.is_some(), self.model.state(), self.model.exit_code(), self.connected)
     }
@@ -815,7 +848,7 @@ impl ChatView {
 
     /// Attachments go to a host that has said what is in force (so it takes images) and a session still running.
     pub(super) fn takes_attachments(&self) -> bool {
-        self.model.host_takes_images() && self.model.state() != ChatState::Ended
+        !self.hibernated && self.model.host_takes_images() && self.model.state() != ChatState::Ended
     }
 
     // ---- /resume ----
@@ -1059,6 +1092,40 @@ impl ChatView {
 
     fn render_bars(&self, p: &DeckPalette, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let mut bars = Vec::new();
+        if self.hibernated {
+            let waking = self.state.read(cx).is_waking(&self.host_id);
+            let sink = self.sink.clone();
+            let host_id = self.host_id.clone();
+            let words = if waking {
+                "Waking session — restoring conversation…"
+            } else {
+                "Session hibernated (0 MB) — send a message or click Wake to resume."
+            };
+            bars.push(
+                bar_shell(p)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(div().flex_1().min_w_0().truncate().text_xs().text_color(p.chat_fg2).child(words))
+                            .child(
+                                super::blocks::primary_button("chat-wake", if waking { "Waking…" } else { "Wake" }, p)
+                                    .debug_selector(|| "chat-wake".into())
+                                    .text_xs()
+                                    .py(rems(0.125))
+                                    .when(waking, |d| d.opacity(0.45).cursor_default())
+                                    .on_click(move |_, _, _| {
+                                        if !waking {
+                                            sink(AppCommand::WakeSession { host_id: host_id.clone(), prompt: None });
+                                        }
+                                    }),
+                            ),
+                    )
+                    .into_any_element(),
+            );
+            return bars;
+        }
         if self.model.btw.visible() {
             bars.push(self.render_btw(p, cx));
         }
@@ -1560,7 +1627,9 @@ impl ChatView {
 
     fn render_box(&mut self, p: &DeckPalette, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let ended = self.model.state() == ChatState::Ended;
-        let placeholder = if self.composer.resume.is_some() {
+        let placeholder = if self.hibernated {
+            "Session hibernated — send a message to wake…".to_string()
+        } else if self.composer.resume.is_some() {
             "Type to filter, Enter to open, Esc to close".to_string()
         } else if self.model.catalog.agent.is_empty() {
             "Message".to_string()
@@ -1696,7 +1765,7 @@ impl ChatView {
         let diff = diff_summary(&self.model.turn_diff);
         let queued = self.model.queue_count;
         let send = self.send_button(cx);
-        let status = self.composer_status_text();
+        let status = self.composer_status_text(cx);
         let urgent = matches!(status.as_deref(), Some("Answer required" | "Reconnecting…"));
         let show_bg = catalog.bg_tasks && self.connected && self.model.state() == ChatState::Busy;
         let (fill, ink) = if send.stop { (p.chat_tint, p.chat_fg) } else { (p.chat_accent, p.chat_onaccent) };

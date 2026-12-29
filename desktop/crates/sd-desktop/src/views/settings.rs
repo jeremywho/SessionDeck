@@ -27,6 +27,7 @@ const QR_QUIET_MODULES: usize = 4;
 enum Field {
     Font,
     FontSize,
+    HibernateHours,
     Port,
     RelayUrl,
     RelayKey,
@@ -34,8 +35,24 @@ enum Field {
     CodexFlags,
 }
 
-const FIELDS: [Field; 7] =
-    [Field::Font, Field::FontSize, Field::Port, Field::RelayUrl, Field::RelayKey, Field::ClaudeFlags, Field::CodexFlags];
+const FIELDS: [Field; 8] = [
+    Field::Font,
+    Field::FontSize,
+    Field::HibernateHours,
+    Field::Port,
+    Field::RelayUrl,
+    Field::RelayKey,
+    Field::ClaudeFlags,
+    Field::CodexFlags,
+];
+
+pub const HIBERNATE_HOURS_MAX: i32 = 720;
+
+/// Hours before an untouched chat session hibernates (0 disables auto-hibernation; up to 30 days).
+pub fn hibernate_hours_value(typed: &str) -> Option<i32> {
+    let v: i32 = typed.trim().parse().ok()?;
+    (0..=HIBERNATE_HOURS_MAX).contains(&v).then_some(v)
+}
 
 /// A dev build says where the switch takes effect instead of promising what it cannot do.
 pub fn run_on_login_hint(applies: bool) -> &'static str {
@@ -93,6 +110,10 @@ fn field_patch(field: Field, typed: &str, s: &Settings) -> Result<Option<Setting
             let v = font_size_value(typed).ok_or(())?;
             changed(SettingsPatch { terminal_font_size: Some(v), ..SettingsPatch::default() }, v == s.terminal_font_size)
         }
+        Field::HibernateHours => {
+            let v = hibernate_hours_value(typed).ok_or(())?;
+            changed(SettingsPatch { hibernate_idle_hours: Some(v), ..SettingsPatch::default() }, v == s.hibernate_idle_hours)
+        }
         Field::Port => {
             let v = port_value(typed).ok_or(())?;
             changed(gateway(GatewayPatch { port: Some(v), ..GatewayPatch::default() }), v == s.gateway.port)
@@ -120,6 +141,7 @@ fn saved_text(field: Field, s: &Settings) -> String {
     match field {
         Field::Font => s.terminal_font.clone(),
         Field::FontSize => format!("{}", s.terminal_font_size),
+        Field::HibernateHours => s.hibernate_idle_hours.to_string(),
         Field::Port => s.gateway.port.to_string(),
         Field::RelayUrl => s.gateway.relay.public_url.clone(),
         Field::RelayKey => s.gateway.relay.key.clone(),
@@ -314,6 +336,7 @@ impl SettingsView {
         let specs = [
             (Field::Font, "e.g. CaskaydiaCove NF", false),
             (Field::FontSize, "12", false),
+            (Field::HibernateHours, "24", false),
             (Field::Port, "7420", false),
             (Field::RelayUrl, "https://sessiondeck.example", false),
             (Field::RelayKey, "generate one, then put the same key in the phone build", true),
@@ -578,6 +601,20 @@ impl SettingsView {
                     auto_restart_on_update: Some(v),
                     ..SettingsPatch::default()
                 }),
+                p,
+            ))
+            .child(self.setting_row(
+                "Hibernate idle chats (hours)",
+                "Unload idle chat processes after this many hours without activity or viewing (0 = off). Tabs stay open at 0 MB and wake when you send a message or click Wake.",
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(div().w(px(64.)).child(Input::new(self.input(Field::HibernateHours))))
+                    .child(button("sd-set-hibernate-now", "Hibernate idle now", Tone::Plain, true, {
+                        let sink = self.sink.clone();
+                        move |_, _| sink(AppCommand::HibernateIdle)
+                    })),
                 p,
             ))
             .child(self.setting_row(
@@ -932,6 +969,12 @@ mod tests {
         assert_eq!(relay_url_value(" sessiondeck.example/ "), "https://sessiondeck.example");
         assert_eq!(relay_url_value("http://box:8080//"), "http://box:8080");
         assert_eq!(relay_url_value(""), RelaySettings::default().public_url);
+        assert_eq!(hibernate_hours_value("24"), Some(24));
+        assert_eq!(hibernate_hours_value("0"), Some(0));
+        assert_eq!(hibernate_hours_value("720"), Some(720));
+        assert_eq!(hibernate_hours_value("999"), None);
+        assert_eq!(hibernate_hours_value("-1"), None);
+        assert_eq!(hibernate_hours_value("abc"), None);
     }
 
     #[test]

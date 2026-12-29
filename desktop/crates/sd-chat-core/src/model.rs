@@ -956,6 +956,19 @@ impl ChatModel {
         key
     }
 
+    /// Removes a pending user message whose send/wake failed before the host accepted it.
+    pub fn cancel_pending_user(&mut self, key: ItemKey) -> bool {
+        self.pending.retain(|&k| k != key);
+        let Some(pos) = self.items.iter().position(|i| i.key == key) else {
+            return false;
+        };
+        self.items.remove(pos);
+        self.removed.push(key);
+        self.dirty.retain(|&k| k != key);
+        self.dirty_set.remove(&key);
+        true
+    }
+
     // ---- lines from the host ----
 
     /// A line kept in the host's scrollback: the conversation itself.
@@ -1904,6 +1917,31 @@ impl ChatModel {
     pub fn disconnected(&mut self) {
         self.history_request = None;
         self.rewind_waiters.clear();
+    }
+
+    /// Marks any open tools, requests, drafts, or background work settled for a read-only hibernated transcript.
+    pub fn settle_hibernated(&mut self) {
+        self.busy = false;
+        self.settle_drafts();
+        self.close_open_requests();
+        for idx in 0..self.tools.len() {
+            if self.tools[idx].result.is_none() && !self.tools[idx].stopped {
+                self.tools[idx].stopped = true;
+                self.touch_tool(idx);
+            }
+        }
+        self.bg_tasks.clear();
+        if let Some(key) = self.swarm {
+            if let Some(ChatItem { body: ItemBody::SwarmRoster(s), .. }) = self.item_mut(key) {
+                s.ended = true;
+                for m in &mut s.members {
+                    if m.state.eq_ignore_ascii_case("working") {
+                        m.state = "waiting".into();
+                    }
+                }
+            }
+            self.touch_item(key);
+        }
     }
 
     pub fn apply_snapshot(&mut self, snap: &Snapshot) -> SnapshotOutcome {

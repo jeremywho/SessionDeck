@@ -366,6 +366,7 @@ pub struct SessionDeckApp {
     deck: Entity<DeckView>,
     _pane_host: Option<Entity<PaneHost>>,
     reported_active: Option<String>,
+    reported_shown: Vec<String>,
     window_visible_seen: Option<bool>,
     status_seen: u64,
     status_clear: Option<Task<()>>,
@@ -477,6 +478,7 @@ impl SessionDeckApp {
             deck,
             _pane_host: pane_host,
             reported_active: None,
+            reported_shown: Vec::new(),
             window_visible_seen: None,
             status_seen,
             status_clear: None,
@@ -650,14 +652,15 @@ impl SessionDeckApp {
         }
     }
 
-    /// The daemon's idle auto-restart skips the tab in front, so it hears whenever that changes.
+    /// The daemon's idle upkeep skips every visible tab, so it hears whenever the active or shown tabs change.
     fn follow_active_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let state = self.state.read(cx);
         if !state.has_snapshot {
             return;
         }
         let active = state.active_host_id().map(str::to_string);
-        if active != self.reported_active {
+        let shown: Vec<String> = state.shown_hosts().into_iter().map(str::to_string).collect();
+        if active != self.reported_active || shown != self.reported_shown {
             self.report_visibility(window, cx);
         }
     }
@@ -795,6 +798,7 @@ impl SessionDeckApp {
         }
         let request = self.state.read(cx).visibility(visible, visible && window.is_window_active());
         self.reported_active = Some(request.active_host_id.clone()).filter(|id| !id.is_empty());
+        self.reported_shown = request.shown_host_ids.clone();
         self.send(DaemonRequest::Visibility(request));
     }
 

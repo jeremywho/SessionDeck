@@ -118,6 +118,7 @@ pub type McpProbeFn = Arc<dyn Fn(String) -> ProbeFuture + Send + Sync>;
 pub type McpCommandFn = Arc<dyn Fn(&str, &str) -> bool + Send + Sync>;
 pub type HookFn = Arc<dyn Fn() + Send + Sync>;
 pub type AsyncHookFn = Arc<dyn Fn() -> BoxFuture<'static, ()> + Send + Sync>;
+pub type WakeSessionFn = Arc<dyn Fn(String) -> BoxFuture<'static, Option<HostRecord>> + Send + Sync>;
 
 /// What the process plugs in after construction; every field may change while the server runs.
 #[derive(Clone, Default)]
@@ -128,6 +129,8 @@ pub struct GatewayHooks {
     pub mark_read: Option<IdFn>,
     /// A phone closed a session and ended it, by host id; false when there is no such host. Unset is 501.
     pub end_session: Option<IdFn>,
+    /// Wakes a hibernated host on demand when a phone opens its attach socket.
+    pub wake_session: Option<WakeSessionFn>,
     pub folders: Option<FoldersFn>,
     pub machine: Option<MachineFn>,
     /// The one page of this machine a phone may read, when `pages` is unset.
@@ -224,6 +227,11 @@ pub struct GatewayServer {
     static_cache: Mutex<HashMap<String, Arc<StaticAsset>>>,
     mobile_slots: Arc<Semaphore>,
     relay_slots: Arc<Semaphore>,
+    /// Maps old host ids replaced by wake/restart to their successor so already-open mobile pages
+    /// can keep reconnecting and calling `/swarm`, `/mcp`, and `/end`.
+    host_redirects: Mutex<HashMap<String, String>>,
+    /// Single-flight guard for concurrent mobile `/attach` wakes of the same hibernated host.
+    waking: Mutex<HashMap<String, Arc<tokio::sync::watch::Receiver<Option<Result<HostRecord, ()>>>>>>,
     stop: Cancel,
     mobile: Mutex<Option<Listening>>,
     relay_listener: Mutex<Option<Listening>>,
@@ -259,6 +267,8 @@ impl GatewayServer {
             static_cache: Mutex::new(HashMap::new()),
             mobile_slots: Arc::new(Semaphore::new(MAX_MOBILE_CONNECTIONS)),
             relay_slots: Arc::new(Semaphore::new(MAX_RELAY_CONNECTIONS)),
+            host_redirects: Mutex::new(HashMap::new()),
+            waking: Mutex::new(HashMap::new()),
             stop: Cancel::new(),
             mobile: Mutex::new(None),
             relay_listener: Mutex::new(None),
@@ -455,7 +465,42 @@ impl GatewayServer {
         self.broadcast_desktop(|| DesktopFrames::relay(status));
     }
 
+    fn record_redirect(&self, old_host_id: &str, new_host_id: &str) {
+        if old_host_id.is_empty() || new_host_id.is_empty() || old_host_id.eq_ignore_ascii_case(new_host_id) {
+            return;
+        }
+        let mut map = lock(&self.host_redirects);
+        if map.len() >= 512 {
+            map.clear();
+        }
+        map.insert(old_host_id.to_ascii_lowercase(), new_host_id.to_string());
+    }
+
+    fn resolve_host_id(&self, host_id: &str) -> String {
+        let map = lock(&self.host_redirects);
+        let mut cur = host_id.to_string();
+        for _ in 0..8 {
+            let Some(next) = map.get(&cur.to_ascii_lowercase()) else {
+                break;
+            };
+            cur = next.clone();
+        }
+        cur
+    }
+
+    fn lookup_host(&self, host_id: &str) -> Option<HostRecord> {
+        if let Some(h) = (self.host_by_id)(host_id) {
+            return Some(h);
+        }
+        let resolved = self.resolve_host_id(host_id);
+        if !resolved.eq_ignore_ascii_case(host_id) {
+            return (self.host_by_id)(&resolved);
+        }
+        None
+    }
+
     pub fn host_replaced(&self, old_host_id: &str, new_host_id: &str, host: Option<&DesktopSessionEntry>) {
+        self.record_redirect(old_host_id, new_host_id);
         self.broadcast_desktop(|| DesktopFrames::host_replaced(old_host_id, new_host_id, host));
     }
 
@@ -735,7 +780,8 @@ impl GatewayServer {
             let Some(end) = self.hook().end_session else {
                 return mini_http::write_status_cancel(&mut s, 501, "Not Implemented", "", listener_cancel).await;
             };
-            return if end(&c[1]) {
+            let target = self.resolve_host_id(&c[1]);
+            return if end(&c[1]) || (!target.eq_ignore_ascii_case(&c[1]) && end(&target)) {
                 mini_http::write_status_cancel(&mut s, 204, "No Content", "", listener_cancel).await
             } else {
                 mini_http::write_status_cancel(&mut s, 404, "Not Found", "", listener_cancel).await
@@ -966,7 +1012,7 @@ impl GatewayServer {
         if r.method != "GET" {
             return mini_http::write_status_cancel(s, 405, "Method Not Allowed", "", listener_cancel).await;
         }
-        let Some(host) = (self.host_by_id)(host_id).filter(|h| h.provider.eq_ignore_ascii_case("Agy")) else {
+        let Some(host) = self.lookup_host(host_id).filter(|h| h.provider.eq_ignore_ascii_case("Agy")) else {
             return mini_http::write_status_cancel(s, 404, "Not Found", "", listener_cancel).await;
         };
         let etag = r.query_value("etag").map(str::to_string);
@@ -988,7 +1034,7 @@ impl GatewayServer {
         if r.method != "GET" && r.method != "POST" {
             return mini_http::write_status_cancel(s, 405, "Method Not Allowed", "", listener_cancel).await;
         }
-        let Some(host) = (self.host_by_id)(host_id).filter(|h| h.provider.eq_ignore_ascii_case("Agy")) else {
+        let Some(host) = self.lookup_host(host_id).filter(|h| h.provider.eq_ignore_ascii_case("Agy")) else {
             return mini_http::write_status_cancel(s, 404, "Not Found", "", listener_cancel).await;
         };
         let do_probe = r.query_value("probe") != Some("0");
@@ -1038,6 +1084,52 @@ impl GatewayServer {
         self.unregister(id);
     }
 
+    async fn wake_single_flight(&self, host_id: &str) -> Option<HostRecord> {
+        struct WakingGuard<'a> {
+            map: &'a Mutex<HashMap<String, Arc<tokio::sync::watch::Receiver<Option<Result<HostRecord, ()>>>>>>,
+            key: String,
+        }
+        impl Drop for WakingGuard<'_> {
+            fn drop(&mut self) {
+                lock(self.map).remove(&self.key);
+            }
+        }
+
+        enum WakeRole<'a> {
+            Wait(tokio::sync::watch::Receiver<Option<Result<HostRecord, ()>>>),
+            Lead(tokio::sync::watch::Sender<Option<Result<HostRecord, ()>>>, WakingGuard<'a>),
+        }
+
+        let key = host_id.to_ascii_lowercase();
+        let role = {
+            let mut map = lock(&self.waking);
+            if let Some(rx_arc) = map.get(&key) {
+                WakeRole::Wait((**rx_arc).clone())
+            } else {
+                let (tx, rx) = tokio::sync::watch::channel(None);
+                map.insert(key.clone(), Arc::new(rx));
+                WakeRole::Lead(tx, WakingGuard { map: &self.waking, key })
+            }
+        };
+        let (tx, _guard) = match role {
+            WakeRole::Wait(mut rx) => {
+                let _ = rx.wait_for(|v| v.is_some()).await;
+                return rx.borrow().clone().and_then(Result::ok);
+            }
+            WakeRole::Lead(tx, guard) => (tx, guard),
+        };
+        let Some(wake) = self.hook().wake_session else {
+            let _ = tx.send(Some(Err(())));
+            return None;
+        };
+        let woken = wake(host_id.to_string()).await.filter(|w| !w.has_exited() && w.port > 0);
+        if let Some(ref w) = woken {
+            self.record_redirect(host_id, &w.id);
+        }
+        let _ = tx.send(Some(woken.clone().ok_or(())));
+        woken
+    }
+
     async fn attach(
         &self,
         mut s: TcpStream,
@@ -1047,10 +1139,29 @@ impl GatewayServer {
         host_id: &str,
         listener_cancel: &Cancel,
     ) -> io::Result<()> {
-        let host = match (self.host_by_id)(host_id) {
+        let mut host = match self.lookup_host(host_id) {
             Some(h) if !h.has_exited() => h,
             _ => return mini_http::write_status_cancel(&mut s, 404, "Not Found", "", listener_cancel).await,
         };
+        if host.hibernated {
+            if self.hook().wake_session.is_none() {
+                return mini_http::write_json_cancel(&mut s, 503, "Service Unavailable", r#"{"error":"session is hibernated"}"#, listener_cancel)
+                    .await;
+            }
+            host = match self.wake_single_flight(&host.id).await {
+                Some(woken) => woken,
+                None => {
+                    return mini_http::write_json_cancel(
+                        &mut s,
+                        503,
+                        "Service Unavailable",
+                        r#"{"error":"could not wake hibernated session"}"#,
+                        listener_cancel,
+                    )
+                    .await;
+                }
+            };
+        }
         if host.protocol < 4 {
             return mini_http::write_json_cancel(&mut s, 409, "Conflict", r#"{"error":"restart from the desktop to open here"}"#, listener_cancel).await;
         }
@@ -2420,5 +2531,28 @@ mod tests {
         for p in ["/desktopx", "/desk", "/mobile/desktop/x", ""] {
             assert!(!is_desktop_path(p), "{p}");
         }
+    }
+
+    #[test]
+    fn host_replaced_records_redirect_for_mobile_reconnects_and_control_routes() {
+        let devices = Arc::new(test_support::FakeDevices::default());
+        let hosts: Arc<Mutex<Vec<HostRecord>>> = Arc::new(Mutex::new(vec![HostRecord {
+            id: "awake1".into(),
+            provider: "Agy".into(),
+            port: 44444,
+            ..Default::default()
+        }]));
+        let h = hosts.clone();
+        let config = GatewayConfig::new(
+            devices,
+            Arc::new(Vec::new),
+            Arc::new(move |id| h.lock().unwrap().iter().find(|r| r.id.eq_ignore_ascii_case(id)).cloned()),
+            "ADM",
+        );
+        let server = GatewayServer::new(config);
+        assert!(server.lookup_host("hib1").is_none());
+        server.host_replaced("hib1", "awake1", None);
+        assert_eq!(server.resolve_host_id("hib1"), "awake1");
+        assert_eq!(server.lookup_host("hib1").unwrap().id, "awake1");
     }
 }

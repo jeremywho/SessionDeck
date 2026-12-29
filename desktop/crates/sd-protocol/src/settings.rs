@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 
 pub const DEFAULT_CLAUDE_FLAGS: &str = "--dangerously-skip-permissions";
 pub const DEFAULT_CODEX_FLAGS: &str = "--dangerously-bypass-approvals-and-sandbox";
+pub const DEFAULT_HIBERNATE_IDLE_HOURS: i32 = 24;
 pub const ROW_ORDER_STATE: &str = "State";
 pub const ROW_ORDER_NAME: &str = "Name";
 pub const PR_PANEL: &str = "prs";
@@ -80,6 +81,9 @@ pub struct Settings {
     pub last_codex_effort: String,
     #[serde(alias = "AutoRestartOnUpdate")]
     pub auto_restart_on_update: bool,
+    /// Unload idle chat processes after this many hours without activity or viewing; 0 disables auto-hibernation.
+    #[serde(alias = "HibernateIdleHours")]
+    pub hibernate_idle_hours: i32,
     #[serde(alias = "RowOrder")]
     pub row_order: String,
     /// Session id -> unix ms last in view; null until the first launch with the feature seeds it.
@@ -139,6 +143,7 @@ impl Default for Settings {
             last_codex_model: String::new(),
             last_codex_effort: String::new(),
             auto_restart_on_update: true,
+            hibernate_idle_hours: DEFAULT_HIBERNATE_IDLE_HOURS,
             row_order: ROW_ORDER_STATE.into(),
             read_at: None,
             session_groups: Vec::new(),
@@ -352,6 +357,8 @@ pub struct SettingsPatch {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub auto_restart_on_update: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub hibernate_idle_hours: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub row_order: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub resume_flags: Option<String>,
@@ -455,6 +462,7 @@ mod tests {
   "lastCodexModel": "",
   "lastCodexEffort": "",
   "autoRestartOnUpdate": true,
+  "hibernateIdleHours": 24,
   "rowOrder": "State",
   "readAt": {"0b341f64-fa57-447d-9714-69ffdcf01e2d": 1766048400000},
   "sessionGroups": [
@@ -550,6 +558,7 @@ mod tests {
         assert_eq!(s.theme, "Dark");
         assert_eq!(s.zoom, 1.0);
         assert!(s.show_in_taskbar && s.run_on_login && s.auto_restart_on_update);
+        assert_eq!(s.hibernate_idle_hours, DEFAULT_HIBERNATE_IDLE_HOURS);
         assert_eq!(s.terminal_font_size, 12.0);
         assert_eq!(s.terminal_opacity, 100);
         assert_eq!(s.resume_flags, DEFAULT_CLAUDE_FLAGS);

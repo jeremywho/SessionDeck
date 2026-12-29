@@ -411,7 +411,9 @@ pub fn wire_phone(server: &GatewayServer, state: &Arc<DesktopState>, phone_read:
         let Some(host) = ended.host_by_id(host_id) else { return false };
         // Written before the host is told: the deck forgets the session even if the gateway goes away now.
         phone_ended.mark(&host.id, &host.session_id, Utc::now());
-        if !host.has_exited() {
+        if host.hibernated {
+            host_manager::forget(&host);
+        } else if !host.has_exited() {
             host_manager::kill(&host);
         }
         log(&format!("a phone ended host {}", host.id));
@@ -446,7 +448,10 @@ pub fn wire_phone(server: &GatewayServer, state: &Arc<DesktopState>, phone_read:
 // ---------------- sessions a reboot took ----------------
 
 fn running_hosts() -> Vec<HostRecord> {
-    host_manager::discover(true).into_iter().filter(|h| !h.has_exited() && host_manager::is_alive(h)).collect()
+    host_manager::discover(true)
+        .into_iter()
+        .filter(|h| h.hibernated || (!h.has_exited() && host_manager::is_alive(h)))
+        .collect()
 }
 
 fn hosted_and_children(running: &[HostRecord]) -> (Vec<String>, Vec<String>) {
@@ -505,13 +510,67 @@ fn orphans_to_resume(daemon: bool, registry: &SessionRegistry, data_dir: &Path) 
     orphans
 }
 
-/// Starts a host for each orphan, on this thread: the resume lock is owned by the thread that takes it.
+/// Starts a host (or writes a dormant hibernated record for stale chats) for each orphan, on this
+/// thread: the resume lock is owned by the thread that takes it.
 fn resume_orphans(orphans: &[SavedSession], settings: &Settings) {
     if orphans.is_empty() {
         return;
     }
     let home = paths::user_home().to_string_lossy().into_owned();
     let commands = HostCommands;
+    let now = Utc::now();
+    let now_ms = now.timestamp_millis();
+    let can_resume_saved = |s: &SavedSession| -> bool {
+        let cwd = if s.cwd.trim().is_empty() { home.as_str() } else { s.cwd.as_str() };
+        match s.provider {
+            crate::types::SessionProvider::Agy => sd_host::agy_disk::AgyDisk::default_has_transcript(&s.id),
+            crate::types::SessionProvider::OpenCode | crate::types::SessionProvider::Aeh => !s.id.is_empty(),
+            crate::types::SessionProvider::Codex => codex_scanner::has_rollout(&s.id),
+            crate::types::SessionProvider::Claude => {
+                session_scanner::has_transcript(&s.id, cwd, true, &claude_profiles::config_dir_for(&s.profile))
+            }
+        }
+    };
+    let mut to_spawn = Vec::new();
+    let mut hibernated = 0usize;
+    for s in orphans {
+        if orphan_restore::should_restore_hibernated(s, settings, now_ms, &can_resume_saved) {
+            let guard = match orphan_restore::resume_lock() {
+                Ok(g) => g,
+                Err(e) => {
+                    log(&format!("auto-resume hibernate lock failed session={}: {e}", s.id));
+                    continue;
+                }
+            };
+            if !hosted_now(&s.id) {
+                let cwd = if s.cwd.trim().is_empty() { home.as_str() } else { s.cwd.as_str() };
+                let transcript = match s.provider {
+                    crate::types::SessionProvider::Claude => {
+                        session_scanner::transcript_path_for_config(&s.id, cwd, &claude_profiles::config_dir_for(&s.profile))
+                    }
+                    crate::types::SessionProvider::Codex => codex_scanner::rollout_path_for(&s.id),
+                    _ => String::new(),
+                };
+                let dormant = orphan_restore::hibernated_host_for(s, settings, &home, &commands, &transcript, now);
+                if let Err(e) = host_manager::write_hibernated_record(&dormant, now) {
+                    log(&format!("auto-resume hibernate failed session={}: {e}", s.id));
+                } else {
+                    hibernated += 1;
+                }
+            }
+            drop(guard);
+        } else {
+            to_spawn.push(s.clone());
+        }
+    }
+    if hibernated > 0 {
+        let msg = format!("auto-resume after reboot/crash restored {hibernated} idle chat(s) hibernated");
+        log(&msg);
+        paths::log_perf(&msg);
+    }
+    if to_spawn.is_empty() {
+        return;
+    }
     let mut plan = |s: &SavedSession| {
         orphan_restore::plan_resume(s, settings, &home, &commands, &session_scanner::has_transcript, &claude_profiles::command_for)
     };
@@ -523,7 +582,7 @@ fn resume_orphans(orphans: &[SavedSession], settings: &Settings) {
     };
     let mut failed = |s: &SavedSession, e: String| log(&format!("auto-resume failed session={}: {e}", s.id));
     let mut exclusive = || orphan_restore::resume_lock().map(|l| Box::new(l) as Exclusive);
-    orphan_restore::resume_all(orphans, &mut plan, &mut spawn, &mut hosted, &mut write, &mut failed, Some(&mut exclusive));
+    orphan_restore::resume_all(&to_spawn, &mut plan, &mut spawn, &mut hosted, &mut write, &mut failed, Some(&mut exclusive));
 }
 
 // ---------------- the process ----------------
@@ -621,6 +680,26 @@ async fn serve(settings: Settings, registry: Arc<SessionRegistry>, data_dir: Pat
         hooks.machine = Some(Arc::new(move || m.latest()));
         let q = quit.clone();
         hooks.quit_requested = Some(Arc::new(move || q.notify_one()));
+        let wake_ctx = daemon.context.clone();
+        let wake_state = state.clone();
+        hooks.wake_session = Some(Arc::new(move |host_id: String| {
+            let ctx = wake_ctx.clone();
+            let st = wake_state.clone();
+            Box::pin(async move {
+                let res = ctx.wake_host(&host_id, "").await.ok()?;
+                st.host_by_id(&res.new_host_id).or_else(|| {
+                    Some(HostRecord {
+                        id: res.new_host_id,
+                        port: res.port,
+                        token: res.token,
+                        kind: res.kind,
+                        provider: res.provider,
+                        protocol: HostRecord::CURRENT_PROTOCOL,
+                        ..Default::default()
+                    })
+                })
+            })
+        }));
     }
 
     let freeze: Arc<Mutex<Option<ShutdownFreeze>>> = Arc::new(Mutex::new(None));

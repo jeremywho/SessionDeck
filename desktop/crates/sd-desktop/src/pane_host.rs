@@ -98,8 +98,9 @@ enum PaneMsg {
 struct PaneSlot {
     port: u16,
     token: String,
+    hibernated: bool,
     pane: LivePane,
-    /// `None` for a chat mounted after its host had ended: nothing was attached.
+    /// `None` for a chat mounted after its host had ended or hibernated: nothing was attached.
     sender: Option<HostSender>,
     _pump: Task<()>,
     /// A chat's turn, watched so its MCP manager knows when a reconnect would cut a turn off.
@@ -422,16 +423,20 @@ impl PaneHost {
         if let Some(slot) = self.panes.get(&tab.host_id)
             && slot.port == tab.port
             && slot.token == tab.token
-            && (tab.exited || !slot.is_unattached())
+            && slot.hibernated == tab.hibernated
+            && (tab.exited || tab.hibernated || !slot.is_unattached())
         {
             return Some(slot.pane.element());
         }
         let ended_chat = tab.exited && tab.is_chat();
-        if !ended_chat && (tab.exited || tab.port == 0 || tab.token.is_empty()) {
+        let hibernated_chat = tab.hibernated && tab.is_chat();
+        if !ended_chat && !hibernated_chat && (tab.exited || tab.hibernated || tab.port == 0 || tab.token.is_empty()) {
             return None;
         }
         self.drop_pane(&tab.host_id);
-        let slot = if ended_chat {
+        let slot = if hibernated_chat {
+            self.hibernated_chat_pane(tab, window, cx)
+        } else if ended_chat {
             self.ended_chat_pane(tab, window, cx)
         } else if tab.is_chat() {
             self.chat_pane(tab, window, cx)
@@ -587,7 +592,44 @@ impl PaneHost {
             chat.show_ended(&tab.session_id, &tab.title, cx);
             chat
         });
-        PaneSlot { port: tab.port, token: tab.token.clone(), pane: LivePane::Chat(chat), sender: None, _pump: Task::ready(()), _turn: None }
+        PaneSlot {
+            port: tab.port,
+            token: tab.token.clone(),
+            hibernated: false,
+            pane: LivePane::Chat(chat),
+            sender: None,
+            _pump: Task::ready(()),
+            _turn: None,
+        }
+    }
+
+    /// The pane for a hibernated chat: never wakes the agent on open; fetches its saved transcript from
+    /// the daemon so the conversation stays readable at 0 MB until the user sends a message or clicks Wake.
+    fn hibernated_chat_pane(&mut self, tab: &TabItem, window: &mut Window, cx: &mut Context<Self>) -> PaneSlot {
+        let callbacks = self.chat_callbacks(&tab.host_id, None);
+        let (state, sink, host_id) = (self.state.clone(), self.sink.clone(), tab.host_id.clone());
+        let chat = cx.new(|cx| {
+            let mut chat = ChatView::for_host(host_id.clone(), state, sink, callbacks, window, cx);
+            chat.show_hibernated(&tab.session_id, &tab.title, cx);
+            chat
+        });
+        let reply = self.bridge.hibernated_transcript(tab.host_id.clone());
+        let weak = chat.downgrade();
+        let pump = cx.spawn_in(window, async move |_, cx| {
+            let Tagged { result, .. } = reply.await;
+            if let Ok(transcript) = result {
+                let _ = weak.update(cx, |chat, cx| chat.apply_hibernated_transcript(&transcript.lines, cx));
+            }
+        });
+        PaneSlot {
+            port: tab.port,
+            token: tab.token.clone(),
+            hibernated: true,
+            pane: LivePane::Chat(chat),
+            sender: None,
+            _pump: pump,
+            _turn: None,
+        }
     }
 
     /// Tells the chat's MCP manager, when it has one, whether a turn is running.
@@ -622,7 +664,15 @@ impl PaneHost {
                 }
             }
         });
-        PaneSlot { port: tab.port, token: tab.token.clone(), pane: LivePane::Chat(chat), sender: Some(sender), _pump: pump, _turn: Some(turn) }
+        PaneSlot {
+            port: tab.port,
+            token: tab.token.clone(),
+            hibernated: false,
+            pane: LivePane::Chat(chat),
+            sender: Some(sender),
+            _pump: pump,
+            _turn: Some(turn),
+        }
     }
 
     fn terminal_pane(&mut self, tab: &TabItem, window: &mut Window, cx: &mut Context<Self>) -> PaneSlot {
@@ -684,7 +734,15 @@ impl PaneHost {
                 }
             }
         });
-        PaneSlot { port: tab.port, token: tab.token.clone(), pane: LivePane::Terminal(term), sender: Some(sender), _pump: pump, _turn: None }
+        PaneSlot {
+            port: tab.port,
+            token: tab.token.clone(),
+            hibernated: false,
+            pane: LivePane::Terminal(term),
+            sender: Some(sender),
+            _pump: pump,
+            _turn: None,
+        }
     }
 
     fn drop_pane(&mut self, host_id: &str) {

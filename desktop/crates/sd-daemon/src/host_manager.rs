@@ -8,11 +8,15 @@ use std::process::{Command, Stdio};
 use std::sync::{Arc, LazyLock, RwLock};
 use std::time::{Duration, UNIX_EPOCH};
 
+use chrono::{DateTime, Utc};
 use regex::Regex;
+use sd_host::agy_disk::{AgyDisk, AgyStep};
 use sd_host::chat_frames::{CHAT_KIND, SESSION_PLACEHOLDER, is_session_id};
 use sd_host::chat_stream::PROTOCOL_FLAGS;
+use sd_host::chat_transcript;
 use sd_host::hooks;
 use sd_host::{HostRecord, HostSpec, liveness};
+use sd_protocol::HibernatedTranscript;
 
 use crate::claude_profiles::{self, ClaudeWrapper, WRAPPER_FLAGS};
 use crate::fresh_env::{self, EnvMap};
@@ -631,7 +635,7 @@ pub fn discover_in(hosts: &Path, prune: bool) -> Vec<HostRecord> {
                 }
             }
             Some(rec) => {
-                if is_alive_in(&rec, &table, boot) {
+                if rec.hibernated || is_alive_in(&rec, &table, boot) {
                     list.push(rec);
                 } else if prune {
                     let _ = std::fs::remove_file(&path);
@@ -686,9 +690,305 @@ pub fn reload(rec: &HostRecord) -> Option<HostRecord> {
     read_record(&hosts_dir().join(format!("{}.json", rec.id)))
 }
 
-/// Drops an exited host's record so its row goes away.
+/// Drops an exited or hibernated host's record (and any cached hibernated transcript) so its row goes away.
 pub fn forget(rec: &HostRecord) {
     let _ = std::fs::remove_file(hosts_dir().join(format!("{}.json", rec.id)));
+    remove_hibernated_chat(&rec.id);
+}
+
+const HIBERNATED_CHAT_MAX_BYTES: usize = 4 * 1024 * 1024;
+const HIBERNATED_SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(3);
+
+pub fn hibernated_chat_path(host_id: &str) -> PathBuf {
+    hibernated_chat_path_in(&crate::paths::hibernated_chat_dir(), host_id)
+}
+
+pub fn hibernated_chat_path_in(dir: &Path, host_id: &str) -> PathBuf {
+    dir.join(format!("{host_id}.jsonl"))
+}
+
+pub fn save_hibernated_chat(host_id: &str, bytes: &[u8]) -> bool {
+    save_hibernated_chat_in(&crate::paths::hibernated_chat_dir(), host_id, bytes)
+}
+
+pub fn save_hibernated_chat_in(dir: &Path, host_id: &str, bytes: &[u8]) -> bool {
+    if bytes.is_empty() {
+        return false;
+    }
+    let slice = if bytes.len() > HIBERNATED_CHAT_MAX_BYTES {
+        let start = bytes.len() - HIBERNATED_CHAT_MAX_BYTES;
+        match bytes[start..].iter().position(|&b| b == b'\n') {
+            Some(nl) => &bytes[start + nl + 1..],
+            None => &bytes[start..],
+        }
+    } else {
+        bytes
+    };
+    let text = String::from_utf8_lossy(slice);
+    crate::atomic_file::write(&hibernated_chat_path_in(dir, host_id), &text)
+}
+
+pub fn read_hibernated_chat(host_id: &str) -> Option<Vec<u8>> {
+    read_hibernated_chat_in(&crate::paths::hibernated_chat_dir(), host_id)
+}
+
+pub fn read_hibernated_chat_in(dir: &Path, host_id: &str) -> Option<Vec<u8>> {
+    std::fs::read(hibernated_chat_path_in(dir, host_id)).ok().filter(|b| !b.is_empty())
+}
+
+pub fn remove_hibernated_chat(host_id: &str) {
+    remove_hibernated_chat_in(&crate::paths::hibernated_chat_dir(), host_id);
+}
+
+pub fn remove_hibernated_chat_in(dir: &Path, host_id: &str) {
+    let _ = std::fs::remove_file(hibernated_chat_path_in(dir, host_id));
+}
+
+/// Converts a live (or restored) host record into its dormant on-disk representation (`Hibernated: true`,
+/// no live pid/port/token/host_bin) while keeping its id, conversation id, title, model, effort, mode,
+/// context usage, and last settled timestamp intact.
+pub fn hibernated_record_of(host: &HostRecord, now: DateTime<Utc>) -> HostRecord {
+    HostRecord {
+        host_pid: 0,
+        host_start_ticks: 0,
+        child_pid: 0,
+        port: 0,
+        token: String::new(),
+        exit_code: None,
+        exited_at: None,
+        agent_status: "hibernated".into(),
+        host_bin: String::new(),
+        pending: false,
+        hibernated: true,
+        hibernated_at: Some(now),
+        ..host.clone()
+    }
+}
+
+pub fn write_hibernated_record(host: &HostRecord, now: DateTime<Utc>) -> Result<HostRecord, String> {
+    write_hibernated_record_in(&hosts_dir(), host, now)
+}
+
+pub fn write_hibernated_record_in(hosts: &Path, host: &HostRecord, now: DateTime<Utc>) -> Result<HostRecord, String> {
+    std::fs::create_dir_all(hosts).map_err(|e| format!("could not create {}: {e}", hosts.display()))?;
+    let dormant = hibernated_record_of(host, now);
+    let json = serde_json::to_string_pretty(&dormant).map_err(|e| e.to_string())?;
+    let path = hosts.join(format!("{}.json", dormant.id));
+    if !crate::atomic_file::write(&path, &json) {
+        return Err(format!("could not write {}", path.display()));
+    }
+    Ok(dormant)
+}
+
+/// Fetches the current chat scrollback ring from a live host over its loopback attach socket before
+/// hibernating it. Works against both Rust and legacy .NET hosts; returns `None` if unreachable or empty.
+pub async fn capture_chat_snapshot(rec: &HostRecord) -> Option<Vec<u8>> {
+    if rec.port == 0 || rec.token.is_empty() || !rec.is_chat() {
+        return None;
+    }
+    let url = format!("ws://127.0.0.1:{}/attach?token={}&after=0&passive=1", rec.port, rec.token);
+    let work = async {
+        use futures_util::StreamExt;
+        use tokio_tungstenite::tungstenite::Message;
+        let (mut ws, _) = tokio_tungstenite::connect_async(url.as_str()).await.ok()?;
+        let mut expected: Option<usize> = None;
+        let mut buf = Vec::new();
+        while let Some(msg) = ws.next().await {
+            match msg.ok()? {
+                Message::Text(text) => {
+                    if expected.is_none()
+                        && let Ok(v) = serde_json::from_str::<serde_json::Value>(text.as_str())
+                        && v.get("type").and_then(|t| t.as_str()) == Some("snapshot")
+                    {
+                        let start = v.get("start").and_then(|n| n.as_i64()).unwrap_or(0);
+                        let end = v.get("end").and_then(|n| n.as_i64()).unwrap_or(start);
+                        let len = (end - start).max(0) as usize;
+                        if len == 0 {
+                            return None;
+                        }
+                        expected = Some(len.min(HIBERNATED_CHAT_MAX_BYTES));
+                    }
+                }
+                Message::Binary(bytes) => {
+                    buf.extend_from_slice(&bytes);
+                    if let Some(want) = expected {
+                        if buf.len() >= want {
+                            break;
+                        }
+                    } else if !buf.is_empty() {
+                        break;
+                    }
+                }
+                Message::Close(_) => break,
+                _ => {}
+            }
+        }
+        let _ = ws.close(None).await;
+        (!buf.is_empty()).then_some(buf)
+    };
+    tokio::time::timeout(HIBERNATED_SNAPSHOT_TIMEOUT, work).await.ok().flatten()
+}
+
+/// Read-only chat transcript lines for a hibernated chat host: prefers the captured scrollback cache
+/// (`hibernated-chat/<id>.jsonl`) and falls back to reading Claude's JSONL or Antigravity's `AgyDisk`.
+pub fn read_hibernated_transcript(host: &HostRecord) -> HibernatedTranscript {
+    read_hibernated_transcript_in(&crate::paths::hibernated_chat_dir(), host, None)
+}
+
+pub fn read_hibernated_transcript_in(cache_dir: &Path, host: &HostRecord, agy_brain: Option<&Path>) -> HibernatedTranscript {
+    if let Some(raw) = read_hibernated_chat_in(cache_dir, &host.id) {
+        let text = String::from_utf8_lossy(&raw);
+        let lines: Vec<String> = text.lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_string).collect();
+        if !lines.is_empty() {
+            return HibernatedTranscript { session: host.session_id.clone(), title: host.title.clone(), lines };
+        }
+    }
+    let lines = if host.provider.eq_ignore_ascii_case("Claude") {
+        let path = if !host.transcript_path.is_empty() {
+            host.transcript_path.clone()
+        } else {
+            crate::session_scanner::transcript_path_for_config(
+                &host.session_id,
+                &host.cwd,
+                &claude_profiles::config_dir_for(&host.profile),
+            )
+        };
+        if !path.is_empty() {
+            chat_transcript::before(Path::new(&path), i64::MAX, 2 * 1024 * 1024, 1000)
+                .lines
+                .into_iter()
+                .filter_map(|b| String::from_utf8(b).ok())
+                .collect()
+        } else {
+            Vec::new()
+        }
+    } else if host.provider.eq_ignore_ascii_case("Agy") && !host.session_id.is_empty() {
+        agy_steps_to_chat_lines(&AgyDisk::new(agy_brain).steps(&host.session_id))
+    } else {
+        Vec::new()
+    };
+    HibernatedTranscript { session: host.session_id.clone(), title: host.title.clone(), lines }
+}
+
+/// Renames a hibernated chat session in place without waking it, updating both the dormant host
+/// record and the provider's persistent title store so the name survives subsequent wakes.
+pub fn rename_hibernated_host(host: &HostRecord, name: &str) -> Result<String, String> {
+    rename_hibernated_host_in(&hosts_dir(), &crate::paths::data_dir(), host, name)
+}
+
+pub fn rename_hibernated_host_in(hosts: &Path, data_dir: &Path, host: &HostRecord, name: &str) -> Result<String, String> {
+    if !host.hibernated {
+        return Err("host is not hibernated".into());
+    }
+    let trimmed = sd_host::chat_names::clean(name);
+    if trimmed.is_empty() {
+        return Err("session name cannot be empty".into());
+    }
+    let path = hosts.join(format!("{}.json", host.id));
+    let Some(mut updated) = read_record(&path).filter(|r| r.hibernated) else {
+        return Err("hibernated host record no longer exists or has already woken".into());
+    };
+    if sd_host::acp_chat::speaks(&updated.provider) && !updated.session_id.is_empty() {
+        use sd_host::chat_names::{ChatNameStore, FileChatNames};
+        let mut names = FileChatNames::new(data_dir, &updated.provider);
+        names.set(&updated.session_id, &trimmed);
+    } else if updated.provider.eq_ignore_ascii_case("Claude") && !updated.session_id.is_empty() {
+        let tx = if !updated.transcript_path.is_empty() {
+            updated.transcript_path.clone()
+        } else {
+            crate::session_scanner::transcript_path_for_config(
+                &updated.session_id,
+                &updated.cwd,
+                &claude_profiles::config_dir_for(&updated.profile),
+            )
+        };
+        if !tx.is_empty() && Path::new(&tx).is_file() {
+            let line = serde_json::json!({
+                "type": "custom-title",
+                "customTitle": trimmed,
+                "sessionId": updated.session_id,
+            })
+            .to_string();
+            if let Ok(mut f) = std::fs::OpenOptions::new().append(true).open(&tx) {
+                let _ = writeln!(f, "{line}");
+            }
+        }
+    } else if updated.provider.eq_ignore_ascii_case("Codex") && !updated.session_id.is_empty() {
+        let index = crate::codex_scanner::index_file_path();
+        if index.parent().is_some_and(Path::is_dir) {
+            let line = serde_json::json!({
+                "id": updated.session_id,
+                "thread_name": trimmed,
+                "updated_at": Utc::now().to_rfc3339(),
+            })
+            .to_string();
+            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&index) {
+                let _ = writeln!(f, "{line}");
+            }
+        }
+    }
+    updated.title = trimmed.clone();
+    let json = serde_json::to_string_pretty(&updated).map_err(|e| e.to_string())?;
+    if !crate::atomic_file::write(&path, &json) {
+        return Err(format!("could not update {}", path.display()));
+    }
+    Ok(trimmed)
+}
+
+/// Translates Antigravity `transcript.jsonl` steps into standard `ChatModel` history lines as a fallback
+/// when a session was hibernated without a live WS ring capture (e.g., directly after a reboot).
+pub fn agy_steps_to_chat_lines(steps: &[AgyStep]) -> Vec<String> {
+    let mut out = Vec::new();
+    for step in steps {
+        let ts = step.at.map(crate::mini_http::utc_text);
+        let stamp = |mut v: serde_json::Value| -> String {
+            if let (Some(t), Some(obj)) = (&ts, v.as_object_mut()) {
+                obj.insert("timestamp".into(), serde_json::Value::String(t.clone()));
+            }
+            v.to_string()
+        };
+        match step.kind.as_str() {
+            AgyStep::USER_INPUT => {
+                if !step.content.trim().is_empty() {
+                    out.push(stamp(serde_json::json!({
+                        "type": "user",
+                        "history": true,
+                        "message": { "role": "user", "content": [{ "type": "text", "text": step.content }] },
+                    })));
+                }
+            }
+            AgyStep::PLANNER => {
+                let mut blocks = Vec::new();
+                if !step.thinking.trim().is_empty() {
+                    blocks.push(serde_json::json!({ "type": "thinking", "thinking": step.thinking }));
+                }
+                if !step.content.trim().is_empty() {
+                    blocks.push(serde_json::json!({ "type": "text", "text": step.content }));
+                }
+                if !blocks.is_empty() {
+                    out.push(stamp(serde_json::json!({
+                        "type": "assistant",
+                        "history": true,
+                        "message": { "role": "assistant", "content": blocks },
+                    })));
+                }
+            }
+            AgyStep::ERROR_MESSAGE => {
+                let msg = if !step.error.trim().is_empty() { &step.error } else { &step.content };
+                if !msg.trim().is_empty() {
+                    out.push(stamp(serde_json::json!({
+                        "type": "result",
+                        "subtype": "error",
+                        "is_error": true,
+                        "history": true,
+                        "result": msg,
+                    })));
+                }
+            }
+            _ => {}
+        }
+    }
+    out
 }
 
 /// Reads a record, retrying briefly past a writer mid-replace.
@@ -1096,5 +1396,62 @@ mod tests {
         assert!(terminal.command_line.contains("-NoExit -Command \"claude\""));
         assert_eq!((terminal.restore_mode.as_str(), terminal.chat_resume_command.as_str()), ("", ""));
         reset_locators();
+    }
+
+    #[test]
+    fn hibernated_records_survive_discover_prune_and_transcript_prefers_cache_then_agy_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let hosts = dir.path().join("hosts");
+        let cache = dir.path().join("hibernated-chat");
+        let brain = dir.path().join("brain");
+        let now = chrono::Utc::now();
+
+        let live = HostRecord {
+            id: "hib1".into(),
+            session_id: ID.into(),
+            provider: "Agy".into(),
+            kind: CHAT_KIND.into(),
+            title: "Parked chat".into(),
+            cwd: r"C:\work".into(),
+            host_pid: 999999,
+            port: 54321,
+            token: "secret".into(),
+            host_bin: r"C:\old\host-bin".into(),
+            started_at: now,
+            ..Default::default()
+        };
+        let dormant = write_hibernated_record_in(&hosts, &live, now).unwrap();
+        assert!(dormant.hibernated);
+        assert_eq!((dormant.host_pid, dormant.port, dormant.token.as_str(), dormant.host_bin.as_str()), (0, 0, "", ""));
+
+        let found = discover_in(&hosts, true);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].id, "hib1");
+        assert!(found[0].hibernated);
+
+        // Fallback to AgyDisk when no ring cache exists.
+        let logs = brain.join(ID).join(".system_generated").join("logs");
+        std::fs::create_dir_all(&logs).unwrap();
+        let agy_lines = concat!(
+            r#"{"type":"USER_INPUT","created_at":"2026-12-20T10:00:00Z","content":"hello agy"}"#, "\n",
+            r#"{"type":"PLANNER_RESPONSE","created_at":"2026-12-20T10:00:05Z","thinking":"hmm","content":"hi there"}"#, "\n"
+        );
+        std::fs::write(logs.join("transcript.jsonl"), agy_lines).unwrap();
+        let from_disk = read_hibernated_transcript_in(&cache, &dormant, Some(&brain));
+        assert_eq!(from_disk.session, ID);
+        assert_eq!(from_disk.title, "Parked chat");
+        assert_eq!(from_disk.lines.len(), 2);
+        assert!(from_disk.lines[0].contains("hello agy"));
+        assert!(from_disk.lines[1].contains("hi there"));
+        assert!(from_disk.lines[1].contains("thinking"));
+
+        // Ring cache takes precedence once saved.
+        let cached = "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"from cache\"}}\n";
+        assert!(save_hibernated_chat_in(&cache, "hib1", cached.as_bytes()));
+        let from_cache = read_hibernated_transcript_in(&cache, &dormant, Some(&brain));
+        assert_eq!(from_cache.lines, vec![cached.trim()]);
+
+        remove_hibernated_chat_in(&cache, "hib1");
+        assert!(read_hibernated_chat_in(&cache, "hib1").is_none());
     }
 }

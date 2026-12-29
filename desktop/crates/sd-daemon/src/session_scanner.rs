@@ -256,9 +256,17 @@ fn enrich(details: &mut HashMap<String, Detail>, s: &mut SessionInfo) {
 
 /// Whether the session is brought back with `--resume` ([`can_resume`]), looked up by id and folder.
 pub fn has_transcript(session_id: &str, cwd: &str, chat: bool, config_dir: &str) -> bool {
+    can_resume(&transcript_path_for_config(session_id, cwd, config_dir), chat)
+}
+
+/// Resolves a Claude session's on-disk transcript path given its id, working folder, and optional profile config dir.
+pub fn transcript_path_for_config(session_id: &str, cwd: &str, config_dir: &str) -> String {
+    if session_id.is_empty() {
+        return String::new();
+    }
     let config_dir = if same_as_home(config_dir) { String::new() } else { config_dir.to_string() };
     let s = SessionInfo { session_id: session_id.into(), cwd: cwd.into(), config_dir, ..Default::default() };
-    can_resume(&transcript_path(&s), chat)
+    transcript_path(&s)
 }
 
 fn same_as_home(config_dir: &str) -> bool {

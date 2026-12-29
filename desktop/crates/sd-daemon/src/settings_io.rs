@@ -25,6 +25,7 @@ const SUPPORTED_PATCH_KEYS: &[&str] = &[
     "terminalFontSize",
     "terminalScheme",
     "autoRestartOnUpdate",
+    "hibernateIdleHours",
     "rowOrder",
     "resumeFlags",
     "codexFlags",
@@ -240,6 +241,9 @@ pub fn apply_patch(current: &Settings, patch: &Value) -> Result<(Settings, bool)
     }
     let updated: Settings = serde_json::from_value(root)
         .map_err(|e| format!("The settings patch has a value of the wrong type: {e}"))?;
+    if !(0..=720).contains(&updated.hibernate_idle_hours) {
+        return Err("hibernateIdleHours must be between 0 and 720.".to_string());
+    }
     let gateway_changed =
         serde_json::to_string(&current.gateway).ok() != serde_json::to_string(&updated.gateway).ok();
     Ok((updated, gateway_changed))

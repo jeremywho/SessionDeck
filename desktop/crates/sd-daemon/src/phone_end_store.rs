@@ -93,7 +93,8 @@ pub fn plan<'a>(ended: &BTreeMap<String, Ended>, hosts: impl IntoIterator<Item =
             continue;
         };
         let session = if host.session_id.is_empty() { end.session_id.clone() } else { host.session_id.clone() };
-        steps.push(Step { host: host.clone(), session_id: session, kill: !host.has_exited(), remove: host.has_exited() });
+        let stopped = host.has_exited() || host.hibernated;
+        steps.push(Step { host: host.clone(), session_id: session, kill: !stopped, remove: stopped });
     }
     steps
 }

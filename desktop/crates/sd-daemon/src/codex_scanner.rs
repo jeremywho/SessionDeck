@@ -53,6 +53,24 @@ fn index_file() -> PathBuf {
     home().join("session_index.jsonl")
 }
 
+/// The Codex `session_index.jsonl` file that persists thread renames.
+pub fn index_file_path() -> PathBuf {
+    index_file()
+}
+
+/// Returns the rollout path for a thread id if one exists in the rollout tree.
+pub fn rollout_path_for(session_id: &str) -> String {
+    if session_id.trim().is_empty() {
+        return String::new();
+    }
+    rollout_for(session_id)
+}
+
+/// Whether a Codex thread has a rollout file on disk and can be resumed.
+pub fn has_rollout(session_id: &str) -> bool {
+    !rollout_path_for(session_id).is_empty()
+}
+
 /// Aggregate, privacy-safe results from one rollout ownership probe pass.
 #[derive(Clone, Debug, Default)]
 pub struct CodexProbeStats {

@@ -11,7 +11,9 @@ use sd_client::{
     ClientError, DaemonClient, DaemonEndpoint, DaemonEventStream, DaemonStreamEvent, EndpointSource, HostEvent, HostPool,
     HostSender, ensure_daemon, read_gateway_record,
 };
-use sd_protocol::{IncomingDesktopEvent, McpMutateRequest, McpSnapshot, SwarmBoardSnapshot, SwarmMemberTranscript};
+use sd_protocol::{
+    HibernatedTranscript, IncomingDesktopEvent, McpMutateRequest, McpSnapshot, SwarmBoardSnapshot, SwarmMemberTranscript,
+};
 use tokio::runtime::{Handle, Runtime};
 
 use crate::app::{DaemonConnector, DaemonLink};
@@ -130,6 +132,10 @@ impl LiveBridgeHandle {
         probe: bool,
     ) -> impl Future<Output = Tagged<McpSnapshot>> + Send + 'static {
         self.call(host_id, move |client, host| async move { client.mcp_mutate(&host, &request, probe).await })
+    }
+
+    pub fn hibernated_transcript(&self, host_id: String) -> impl Future<Output = Tagged<HibernatedTranscript>> + Send + 'static {
+        self.call(host_id, move |client, host| async move { client.hibernated_transcript(&host).await })
     }
 
     /// Runs a daemon call on the runtime; the returned future can be awaited from any executor.
@@ -375,6 +381,7 @@ fn failed(label: &str, error: &ClientError) -> DaemonInbound {
 fn unanswered(request: DaemonRequest, error: &ClientError) -> DaemonInbound {
     match request {
         DaemonRequest::RevokeDevice(device_id) => DaemonInbound::Revoked { device_id, error: Some(error.to_string()) },
+        DaemonRequest::WakeSession { host_id, .. } => DaemonInbound::WakeFailed { host_id, error: error.to_string() },
         other => failed(request_label(&other), error),
     }
 }
@@ -401,6 +408,10 @@ pub fn request_label(request: &DaemonRequest) -> &'static str {
     match request {
         DaemonRequest::StartSession(_) => "Start session",
         DaemonRequest::RestartSession { .. } => "Restart session",
+        DaemonRequest::HibernateSession(_) => "Hibernate session",
+        DaemonRequest::WakeSession { .. } => "Wake session",
+        DaemonRequest::RenameHibernatedSession { .. } => "Rename session",
+        DaemonRequest::HibernateIdle => "Hibernate idle sessions",
         DaemonRequest::EndSession(_) => "End session",
         DaemonRequest::RemoveSession(_) => "Remove session",
         DaemonRequest::Adopt(_) => "Open in deck",
@@ -430,6 +441,9 @@ pub fn is_slow(request: &DaemonRequest) -> bool {
         request,
         DaemonRequest::StartSession(_)
             | DaemonRequest::RestartSession { .. }
+            | DaemonRequest::HibernateSession(_)
+            | DaemonRequest::WakeSession { .. }
+            | DaemonRequest::HibernateIdle
             | DaemonRequest::Adopt(_)
             | DaemonRequest::McpAuth(_)
             | DaemonRequest::AllowFirewall(_)
@@ -452,6 +466,15 @@ pub async fn dispatch(client: &DaemonClient, request: DaemonRequest) -> Result<O
     Ok(match request {
         R::StartSession(req) => Some(In::Launched(client.start_session(&req).await?)),
         R::RestartSession { host_id, .. } => Some(In::Restarted(client.restart_session(&host_id).await?)),
+        R::HibernateSession(host_id) => client.hibernate_session(&host_id).await.map(|()| None)?,
+        R::WakeSession { host_id, prompt } => match client.wake_session(&host_id, &prompt).await {
+            Ok(result) => Some(In::Restarted(result)),
+            Err(e) => Some(In::WakeFailed { host_id, error: e.to_string() }),
+        },
+        R::RenameHibernatedSession { host_id, name } => {
+            client.rename_hibernated_session(&host_id, &name).await.map(|_| None)?
+        }
+        R::HibernateIdle => Some(In::HibernatedIdle(client.hibernate_idle().await?.count)),
         R::EndSession(host_id) => client.end_session(&host_id).await.map(|()| None)?,
         R::RemoveSession(host_id) => client.remove_session(&host_id).await.map(|()| None)?,
         R::Adopt(req) => Some(In::Launched(client.adopt(&req).await?)),

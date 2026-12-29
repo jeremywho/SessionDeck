@@ -82,10 +82,12 @@ pub fn tab_tooltip(tab: &TabItem, info: &TabInfo) -> String {
     let session_id = if info.session_id.is_empty() { tab.session_id.as_str() } else { info.session_id.as_str() };
     let chat = if tab.is_chat() { " chat" } else { "" };
     let profile = if info.profile.is_empty() { String::new() } else { format!(" as {}", info.profile) };
-    format!(
-        "{title}\n{}\n{}{chat}{profile} · session {session_id}\nhost pid {} · child pid {}",
-        info.cwd, tab.provider, info.host_pid, info.child_pid
-    )
+    let tail = if tab.hibernated {
+        "hibernated (0 MB — send a message or click Wake)".to_string()
+    } else {
+        format!("host pid {} · child pid {}", info.host_pid, info.child_pid)
+    };
+    format!("{title}\n{}\n{}{chat}{profile} · session {session_id}\n{tail}", info.cwd, tab.provider)
 }
 
 pub fn mark_color(tone: MarkTone, exited: bool, p: &DeckPalette) -> Hsla {
@@ -313,19 +315,28 @@ pub fn tab_menu(tab: &TabItem, group_idx: usize, info: &TabInfo) -> Vec<MenuEntr
     use AppCommand as C;
     let h = || tab.host_id.clone();
     let restart_label = "Restart session (resume on the installed CLI)";
-    let restart = if info.can_restart {
-        item(restart_label, vec![C::RestartSession(h())])
-    } else {
-        MenuEntry::Unavailable { label: restart_label.into(), why: RESTART_NOT_READY.into() }
-    };
     let (session_id, cwd) = (info.session_id.as_str(), info.cwd.as_str());
-    vec![
+    let mut entries = vec![
         item("Close tab", vec![C::CloseTab(h())]),
         item("Close & end session", vec![C::EndSession(h())]),
         MenuEntry::Separator,
         item("Close other tabs", vec![C::CloseOtherTabs(h())]),
         item("Close all tabs", vec![C::CloseAllTabs]),
-        restart,
+    ];
+    if tab.hibernated {
+        entries.push(item("Wake session", vec![C::WakeSession { host_id: h(), prompt: None }]));
+    } else {
+        let restart = if info.can_restart {
+            item(restart_label, vec![C::RestartSession(h())])
+        } else {
+            MenuEntry::Unavailable { label: restart_label.into(), why: RESTART_NOT_READY.into() }
+        };
+        entries.push(restart);
+        if tab.is_chat() && !tab.exited && info.can_hibernate {
+            entries.push(item("Hibernate session", vec![C::HibernateSession(h())]));
+        }
+    }
+    entries.extend([
         MenuEntry::Separator,
         item("Split right", vec![C::SplitTabRight(h())]),
         item("Unpin column", vec![C::UnpinGroup(group_idx)]),
@@ -334,7 +345,8 @@ pub fn tab_menu(tab: &TabItem, group_idx: usize, info: &TabInfo) -> Vec<MenuEntr
         MenuEntry::Separator,
         item("Copy session id", copy(session_id)),
         item("Copy folder", copy(cwd)),
-    ]
+    ]);
+    entries
 }
 
 pub struct LaunchMenu<'a> {
@@ -558,6 +570,7 @@ pub struct TabInfo {
     pub host_pid: i32,
     pub child_pid: i32,
     pub can_restart: bool,
+    pub can_hibernate: bool,
 }
 
 impl TabInfo {
@@ -570,6 +583,11 @@ impl TabInfo {
                 host_pid: s.host_pid,
                 child_pid: s.child_pid,
                 can_restart: s.can_restart,
+                can_hibernate: s.can_restart
+                    && matches!(s.state.as_str(), "Completed" | "Idle")
+                    && s.subagents == 0
+                    && s.background_tasks == 0
+                    && s.background_work == 0,
             },
             None => Self { session_id: tab.session_id.clone(), ..Self::default() },
         }
@@ -963,7 +981,7 @@ impl DeckView {
             .when_some(fill, |d, fill| d.bg(fill))
             .when(!is_active, |d| d.hover(|s| s.bg(p.row_hover)))
             .cursor_pointer()
-            .child(div().text_size(px(9.5)).text_color(mark_color(tone, tab.exited, p)).child(glyph))
+            .child(div().text_size(px(9.5)).text_color(mark_color(tone, tab.exited || tab.hibernated, p)).child(glyph))
             .child(
                 div()
                     .max_w(px(180.))
@@ -973,6 +991,7 @@ impl DeckView {
                     .child(title.clone()),
             )
             .when(tab.exited, |d| d.child(div().text_size(px(10.)).text_color(p.fg3).child("exited")))
+            .when(tab.hibernated && !tab.exited, |d| d.child(div().text_size(px(10.)).text_color(p.fg3).child("☾")))
             .child(close_button)
             .tooltip(tip(tooltip))
             .on_click(move |_, _, _| activate(AppCommand::ActivateTab(h1.clone())))

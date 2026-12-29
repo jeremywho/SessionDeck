@@ -35,6 +35,7 @@ pub struct TabItem {
     pub port: u16,
     pub token: String,
     pub exited: bool,
+    pub hibernated: bool,
 }
 
 impl TabItem {
@@ -48,6 +49,7 @@ impl TabItem {
             port: e.port,
             token: e.token.clone(),
             exited: e.host_exited,
+            hibernated: e.hibernated,
         }
     }
 
@@ -113,6 +115,10 @@ pub enum AppCommand {
     BrowseSession(String),
     StartSession(DesktopStartRequest),
     RestartSession(String),
+    HibernateSession(String),
+    WakeSession { host_id: String, prompt: Option<String> },
+    RenameHibernatedSession { host_id: String, name: String },
+    HibernateIdle,
     EndSession(String),
     RemoveSession(String),
     /// Session id and whether to adopt it as a chat.
@@ -199,6 +205,10 @@ pub fn channel_sink(tx: async_channel::Sender<AppCommand>) -> AppActionSink {
 pub enum DaemonRequest {
     StartSession(DesktopStartRequest),
     RestartSession { host_id: String, force: bool },
+    HibernateSession(String),
+    WakeSession { host_id: String, prompt: String },
+    RenameHibernatedSession { host_id: String, name: String },
+    HibernateIdle,
     EndSession(String),
     RemoveSession(String),
     Adopt(AdoptRequest),
@@ -227,6 +237,8 @@ pub enum DaemonInbound {
     Event(Box<DesktopEvent>),
     Launched(HostLaunchResult),
     Restarted(HostRestartResult),
+    WakeFailed { host_id: String, error: String },
+    HibernatedIdle(i32),
     PairCode(PairCodeResponse),
     Devices(Vec<DeviceInfo>),
     /// `error` is `None` when the device is gone, revoked now or before.
@@ -267,6 +279,7 @@ pub enum SettingsAction {
     Save,
     Firewall,
     RunOnLogin,
+    HibernateIdle,
 }
 
 impl SettingsAction {
@@ -277,6 +290,7 @@ impl SettingsAction {
             "Revoke device" => Some(Self::Revoke),
             "Save settings" => Some(Self::Save),
             "Firewall rule" => Some(Self::Firewall),
+            "Hibernate idle sessions" => Some(Self::HibernateIdle),
             _ => None,
         }
     }
@@ -344,6 +358,10 @@ pub struct AppState {
     pub exited_tabs: BTreeSet<String>,
     /// Hosts asked to end or be removed, hidden from scans that still list them until one does not.
     pub ending: BTreeSet<String>,
+    /// Hibernated hosts currently waking up (shown as "Waking…" on the composer until `HostReplaced` lands).
+    pub waking: BTreeSet<String>,
+    /// Per-host wake failure counter so a hibernated chat view can restore its draft and drop a pending bubble.
+    pub wake_failures: BTreeMap<String, u64>,
     pub has_snapshot: bool,
 }
 
@@ -383,6 +401,8 @@ impl Default for AppState {
             live_titles: BTreeMap::new(),
             exited_tabs: BTreeSet::new(),
             ending: BTreeSet::new(),
+            waking: BTreeSet::new(),
+            wake_failures: BTreeMap::new(),
             has_snapshot: false,
         }
     }
@@ -410,6 +430,14 @@ impl AppState {
         let mut state = Self::default();
         state.apply_snapshot(snapshot);
         state
+    }
+
+    pub fn is_waking(&self, host_id: &str) -> bool {
+        self.waking.contains(host_id)
+    }
+
+    pub fn wake_failure_seq(&self, host_id: &str) -> u64 {
+        self.wake_failures.get(host_id).copied().unwrap_or(0)
     }
 
     pub fn session(&self, host_id: &str) -> Option<&DesktopSessionEntry> {
@@ -493,6 +521,7 @@ impl AppState {
             focused,
             active_host_id: self.active_host_id().unwrap_or_default().to_string(),
             has_pr_pane: self.deck.pr_pane().is_some(),
+            shown_host_ids: self.shown_hosts().into_iter().map(str::to_string).collect(),
         }
     }
 
@@ -612,6 +641,8 @@ impl AppState {
                 }
             }
             DaemonInbound::Restarted(result) => {
+                self.waking.remove(&result.old_host_id);
+                self.waking.remove(&result.new_host_id);
                 let host = self.session(&result.new_host_id).cloned();
                 let scanned = host.is_some();
                 self.replace_host(&result.old_host_id, &result.new_host_id, host);
@@ -620,6 +651,7 @@ impl AppState {
                     let mut tab = tab.clone();
                     tab.port = result.port;
                     tab.token = result.token.clone();
+                    tab.hibernated = false;
                     if !result.kind.is_empty() {
                         tab.kind = result.kind.clone();
                     }
@@ -628,6 +660,22 @@ impl AppState {
                     }
                     self.deck.replace_host(&result.new_host_id, tab, |h| h);
                 }
+            }
+            DaemonInbound::WakeFailed { host_id, error } => {
+                self.waking.remove(&host_id);
+                let seq = self.wake_failures.entry(host_id).or_insert(0);
+                *seq += 1;
+                let text = if error.is_empty() { "Wake session failed".to_string() } else { format!("Wake session: {error}") };
+                self.set_status(text);
+            }
+            DaemonInbound::HibernatedIdle(count) => {
+                let text = match count {
+                    0 => "No idle chat sessions to hibernate".to_string(),
+                    1 => "Hibernated 1 idle chat session".to_string(),
+                    n => format!("Hibernated {n} idle chat sessions"),
+                };
+                self.tell_settings(SettingsAction::HibernateIdle, text.clone(), false);
+                self.set_status(text);
             }
             DaemonInbound::PairCode(code) => {
                 if self.overlay == ActiveOverlay::Settings {
@@ -765,10 +813,12 @@ impl AppState {
     /// The tab for an entry, carrying the title its host last reported over its socket.
     fn tab_for(&self, entry: &DesktopSessionEntry) -> TabItem {
         let mut tab = TabItem::from_entry(entry);
-        if let Some(title) = self.live_titles.get(&entry.host_id) {
+        if !entry.hibernated
+            && let Some(title) = self.live_titles.get(&entry.host_id)
+        {
             tab.title = title.clone();
         }
-        if self.exited_tabs.contains(&entry.host_id) {
+        if !entry.hibernated && self.exited_tabs.contains(&entry.host_id) {
             tab.exited = true;
         }
         tab
@@ -818,11 +868,21 @@ impl AppState {
 
     fn sync_tabs(&mut self) {
         let gone = |state: &Self, id: &String| state.session(id).is_none() && state.deck.find_by_host(id).is_none();
-        let known: Vec<String> = self.live_titles.keys().filter(|id| gone(self, id)).cloned().collect();
+        let known: Vec<String> = self
+            .live_titles
+            .keys()
+            .filter(|id| gone(self, id) || self.session(id).is_some_and(|s| s.hibernated))
+            .cloned()
+            .collect();
         for id in known {
             self.live_titles.remove(&id);
         }
-        let ended: Vec<String> = self.exited_tabs.iter().filter(|id| gone(self, id)).cloned().collect();
+        let ended: Vec<String> = self
+            .exited_tabs
+            .iter()
+            .filter(|id| gone(self, id) || self.session(id).is_some_and(|s| s.hibernated && !s.host_exited))
+            .cloned()
+            .collect();
         for id in ended {
             self.exited_tabs.remove(&id);
         }
@@ -849,12 +909,17 @@ impl AppState {
     }
 
     fn replace_host(&mut self, old_host_id: &str, new_host_id: &str, host: Option<DesktopSessionEntry>) {
+        self.waking.remove(old_host_id);
+        self.waking.remove(new_host_id);
+        self.wake_failures.remove(old_host_id);
+        self.wake_failures.remove(new_host_id);
         let tab = match &host {
             Some(entry) => TabItem::from_entry(entry),
             None => {
                 let mut tab = self.deck.find_by_host(old_host_id).cloned().unwrap_or_default();
                 tab.host_id = new_host_id.to_string();
                 tab.exited = false;
+                tab.hibernated = false;
                 tab
             }
         };
@@ -980,6 +1045,15 @@ impl AppState {
             C::BrowseSession(host_id) => self.open_session(&host_id, false),
             C::StartSession(req) => daemon(D::StartSession(req)),
             C::RestartSession(host_id) => daemon(D::RestartSession { host_id, force: false }),
+            C::HibernateSession(host_id) => daemon(D::HibernateSession(host_id)),
+            C::WakeSession { host_id, prompt } => {
+                if !self.waking.insert(host_id.clone()) {
+                    return Vec::new();
+                }
+                daemon(D::WakeSession { host_id, prompt: prompt.unwrap_or_default() })
+            }
+            C::RenameHibernatedSession { host_id, name } => daemon(D::RenameHibernatedSession { host_id, name }),
+            C::HibernateIdle => daemon(D::HibernateIdle),
             C::EndSession(host_id) => {
                 let already_exited = self.session(&host_id).is_some_and(|s| s.host_exited)
                     || self.deck.find_by_host(&host_id).is_some_and(|t| t.exited);
@@ -993,7 +1067,7 @@ impl AppState {
             C::SpawnMcpAuth(host_id, server) => daemon(D::McpAuth(McpAuthRequest { host_id, server })),
             C::MarkRead(session_id) => self.mark_read(&session_id),
             C::MarkAllRead => {
-                for s in self.sessions.iter_mut().filter(|s| s.state == "Completed") {
+                for s in self.sessions.iter_mut().filter(|s| s.state == "Completed" || s.state == "Hibernated") {
                     s.is_unread = false;
                 }
                 daemon(D::MarkAllRead)
@@ -1375,6 +1449,7 @@ pub fn apply_settings_patch(s: &mut Settings, p: &SettingsPatch) {
     set(&mut s.terminal_font_size, &p.terminal_font_size);
     set(&mut s.terminal_scheme, &p.terminal_scheme);
     set(&mut s.auto_restart_on_update, &p.auto_restart_on_update);
+    set(&mut s.hibernate_idle_hours, &p.hibernate_idle_hours);
     set(&mut s.row_order, &p.row_order);
     set(&mut s.resume_flags, &p.resume_flags);
     set(&mut s.codex_flags, &p.codex_flags);
@@ -2578,5 +2653,87 @@ mod tests {
             ..Default::default()
         });
         state
+    }
+
+    #[test]
+    fn hibernating_and_waking_track_state_without_waking_on_tab_click() {
+        let mut state = AppState::default();
+        state.apply_snapshot(DesktopSnapshot {
+            sessions: vec![DesktopSessionEntry {
+                host_id: "h1".into(),
+                session_id: "s1".into(),
+                name: "Old Agy".into(),
+                provider: "Agy".into(),
+                kind: "chat".into(),
+                state: "Hibernated".into(),
+                hibernated: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+
+        // Opening / activating a hibernated tab must never emit WakeSession.
+        let open_effects = state.handle(AppCommand::OpenSession("h1".into()));
+        assert!(!open_effects.iter().any(|e| matches!(e, Effect::Daemon(DaemonRequest::WakeSession { .. }))));
+        assert!(!state.is_waking("h1"));
+        assert!(state.deck.find_by_host("h1").unwrap().hibernated);
+
+        // Explicit wake marks the host waking and dispatches WakeSession with the prompt.
+        let wake_effects = state.handle(AppCommand::WakeSession { host_id: "h1".into(), prompt: Some("hi".into()) });
+        assert!(state.is_waking("h1"));
+        assert!(wake_effects.contains(&Effect::Daemon(DaemonRequest::WakeSession { host_id: "h1".into(), prompt: "hi".into() })));
+
+        // A failed wake clears waking ONLY for the failing host and bumps its failure sequence.
+        state.waking.insert("other".into());
+        state.apply_inbound(DaemonInbound::WakeFailed { host_id: "h1".into(), error: "boom".into() });
+        assert!(!state.is_waking("h1"));
+        assert!(state.is_waking("other"), "unrelated waking host stays marked waking");
+        assert_eq!(state.wake_failure_seq("h1"), 1);
+
+        // Re-wake then resolve via DaemonInbound::Restarted.
+        state.handle(AppCommand::WakeSession { host_id: "h1".into(), prompt: None });
+        assert!(state.is_waking("h1"));
+        state.apply_inbound(DaemonInbound::Restarted(HostRestartResult {
+            old_host_id: "h1".into(),
+            new_host_id: "h2".into(),
+            port: 41234,
+            token: "tok".into(),
+            kind: "chat".into(),
+            provider: "Agy".into(),
+        }));
+        assert!(!state.is_waking("h1"));
+        let awake = state.deck.find_by_host("h2").expect("tab swapped to new host");
+        assert!(!awake.hibernated && awake.port == 41234);
+
+        // Transitioning live -> hibernated clears both exited_tabs and stale live_titles so renames show on the tab strip.
+        state.handle(AppCommand::SetTabTitle { host_id: "h2".into(), title: "Stale Live Title".into() });
+        state.handle(AppCommand::SetTabExited("h2".into()));
+        assert!(state.deck.find_by_host("h2").unwrap().exited);
+        state.apply_event(DesktopEvent::Sessions(DesktopSessionsPayload {
+            sessions: vec![DesktopSessionEntry {
+                host_id: "h2".into(),
+                session_id: "s1".into(),
+                name: "Renamed Parked".into(),
+                provider: "Agy".into(),
+                kind: "chat".into(),
+                state: "Hibernated".into(),
+                hibernated: true,
+                host_exited: false,
+                ..Default::default()
+            }],
+            ..Default::default()
+        }));
+        let parked = state.deck.find_by_host("h2").unwrap();
+        assert!(parked.hibernated && !parked.exited);
+        assert_eq!(parked.title, "Renamed Parked", "stale live_titles must clear on hibernation");
+
+        // Bulk hibernate updates both status bar and Settings modal notice.
+        state.handle(AppCommand::OpenSettings);
+        state.apply_inbound(DaemonInbound::HibernatedIdle(3));
+        assert_eq!(state.status_message.as_deref(), Some("Hibernated 3 idle chat sessions"));
+        assert_eq!(
+            state.settings_notice,
+            Some(SettingsNotice { action: SettingsAction::HibernateIdle, text: "Hibernated 3 idle chat sessions".into(), error: false })
+        );
     }
 }

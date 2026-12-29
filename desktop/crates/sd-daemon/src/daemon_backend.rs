@@ -13,8 +13,8 @@ use chrono::{DateTime, Utc};
 use sd_host::HostRecord;
 use sd_host::agy_disk::AgyDisk;
 use sd_protocol::{
-    AdoptRequest, Board, DeckLayout, DesktopSessionsPayload, DesktopStartRequest, FirewallResult, HostLaunchResult, HostRestartResult,
-    OpenLinkResult, ProfilesResult, SessionGroup, Settings, UsageMeterDto, UsageSnapshot,
+    AdoptRequest, Board, DeckLayout, DesktopSessionsPayload, DesktopStartRequest, FirewallResult, HibernatedTranscript, HostLaunchResult,
+    HostRestartResult, OpenLinkResult, ProfilesResult, SessionGroup, Settings, UsageMeterDto, UsageSnapshot,
 };
 use serde_json::Value;
 
@@ -255,6 +255,15 @@ pub fn production_action_hooks(forget_session: Arc<dyn Fn(&str) + Send + Sync>) 
         }),
         launch: Arc::new(launch),
         activate: Arc::new(|s: &SessionInfo| Ok(window_activator::activate(s))),
+        capture_chat_snapshot: Arc::new(|h: &HostRecord| {
+            let rec = h.clone();
+            Box::pin(async move { host_manager::capture_chat_snapshot(&rec).await })
+        }),
+        save_hibernated_chat: Arc::new(host_manager::save_hibernated_chat),
+        remove_hibernated_chat: Arc::new(host_manager::remove_hibernated_chat),
+        write_hibernated_host: Arc::new(host_manager::write_hibernated_record),
+        read_hibernated_transcript: Arc::new(host_manager::read_hibernated_transcript),
+        rename_hibernated_host: Arc::new(host_manager::rename_hibernated_host),
         ..ActionHooks::default()
     }
 }
@@ -367,6 +376,9 @@ impl DesktopBackend for DaemonBackend {
     fn mark_read(&self, session_id: &str) {
         self.state.mark_read(session_id, None);
     }
+    fn touch_viewed(&self, host_id: &str) {
+        self.state.touch_viewed(host_id, None);
+    }
     fn mark_all_read(&self) -> i32 {
         i32::try_from(self.state.mark_all_read(None)).unwrap_or(i32::MAX)
     }
@@ -417,6 +429,23 @@ impl DesktopBackend for DaemonBackend {
             upkeep.set_desktop_focus(active_host_id, focused);
         }
     }
+    fn upkeep_set_shown_hosts(&self, shown: &[String]) {
+        if let Some(upkeep) = &self.upkeep {
+            upkeep.set_shown_hosts(shown);
+        }
+    }
+    fn can_auto_resume(&self, provider: SessionProvider, session_id: &str, transcript_path: &str, is_chat: bool) -> bool {
+        can_auto_resume_on_disk(provider, session_id, transcript_path, is_chat)
+    }
+    fn reload_host_record(&self, host: &HostRecord) -> Option<HostRecord> {
+        (self.actions.hooks().reload_host)(host)
+    }
+    fn woken_at(&self, host_id: &str) -> Option<DateTime<Utc>> {
+        self.state.woken_at(host_id)
+    }
+    fn rename_hibernated_session(&self, host: &HostRecord, name: &str) -> Result<String, String> {
+        self.actions.rename_hibernated_session(host, name).map_err(|e| e.message().to_string())
+    }
 
     fn devices(&self) -> Vec<PairedDevice> {
         self.devices.devices()
@@ -436,6 +465,21 @@ impl DesktopBackend for DaemonBackend {
     }
     fn restart_session<'a>(&'a self, host: &'a HostRecord, info: &'a SessionInfo, settings: Settings) -> BoxFuture<'a, Result<HostRestartResult, String>> {
         Box::pin(async move { self.actions.restart_session_async(host, Some(info), &settings, None).await.map_err(|e| e.message().to_string()) })
+    }
+    fn hibernate_session<'a>(&'a self, host: &'a HostRecord, info: &'a SessionInfo) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(async move { self.actions.hibernate_session_async(host, Some(info)).await.map_err(|e| e.message().to_string()) })
+    }
+    fn wake_session<'a>(
+        &'a self,
+        host: &'a HostRecord,
+        info: &'a SessionInfo,
+        settings: Settings,
+        prompt: String,
+    ) -> BoxFuture<'a, Result<HostRestartResult, String>> {
+        Box::pin(async move { self.actions.wake_session_async(host, Some(info), &settings, &prompt).await.map_err(|e| e.message().to_string()) })
+    }
+    fn read_hibernated_transcript(&self, host: &HostRecord) -> HibernatedTranscript {
+        self.actions.read_hibernated_transcript(host)
     }
     fn is_restarting(&self, host_id: &str) -> bool {
         self.actions.is_restarting(host_id)
@@ -571,7 +615,31 @@ impl Daemon {
             let enabled: upkeep_service::Flag = Arc::new(move || {
                 weak_server.upgrade().is_some_and(|s| s.desktop_subscribers() > 0) && settings.settings_snapshot().auto_restart_on_update
             });
+            let hibernate_slot = context_slot.clone();
+            let on_hibernate: upkeep_service::HibernateFn = Arc::new(move |host_id: String| {
+                let context = hibernate_slot.get().and_then(Weak::upgrade);
+                Box::pin(async move {
+                    let Some(context) = context else { return false };
+                    match context.auto_hibernate(&host_id).await {
+                        Ok(done) => done,
+                        Err(e) => {
+                            crate::paths::log_gateway(&format!("auto-hibernate of host {host_id} failed: {e}"));
+                            false
+                        }
+                    }
+                })
+            });
+            let hib_settings = state.clone();
+            let hibernate_hours: upkeep_service::Hours = Arc::new(move || hib_settings.settings_snapshot().hibernate_idle_hours);
+            let touch_state = state.clone();
             let mut deps = UpkeepDeps::new(on_restart, enabled);
+            deps.on_hibernate = Some(on_hibernate);
+            deps.on_touch_shown = Some(Arc::new(move |hosts: &[String]| {
+                for id in hosts {
+                    touch_state.touch_viewed(id, None);
+                }
+            }));
+            deps.hibernate_idle_hours = hibernate_hours;
             let (slot, can_auto_resume) = (context_slot.clone(), setup.can_auto_resume.clone());
             deps.get_candidates = Some(Arc::new(move || {
                 slot.get().and_then(Weak::upgrade).map(|c| c.upkeep_candidates(&*can_auto_resume)).unwrap_or_default()

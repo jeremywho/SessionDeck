@@ -61,6 +61,8 @@ pub struct DesktopSessionEntry {
     /// The host process and the agent process it runs; `pid` is the CLI's own as the scan found it.
     pub host_pid: i32,
     pub child_pid: i32,
+    /// True while the chat process and host have been unloaded to save memory; wakes on demand.
+    pub hibernated: bool,
 }
 
 impl DesktopSessionEntry {
@@ -120,7 +122,7 @@ pub struct HostLaunchResult {
     pub provider: String,
 }
 
-/// `200` from `POST /desktop/sessions/{id}/restart` (no request body).
+/// `200` from `POST /desktop/sessions/{id}/restart` (no request body) and `/wake`.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct HostRestartResult {
@@ -130,6 +132,30 @@ pub struct HostRestartResult {
     pub token: String,
     pub kind: String,
     pub provider: String,
+}
+
+/// Optional body for `POST /desktop/sessions/{id}/wake`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct WakeRequest {
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub prompt: String,
+}
+
+/// `200` from `POST /desktop/sessions/hibernate-idle`: how many idle chat sessions were hibernated.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct HibernateIdleResponse {
+    pub count: i32,
+}
+
+/// `200` from `GET /desktop/sessions/{id}/transcript`: read-only cached chat stream for a hibernated session.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct HibernatedTranscript {
+    pub session: String,
+    pub title: String,
+    pub lines: Vec<String>,
 }
 
 /// `POST /desktop/sessions/adopt`. The daemon reads only `sessionId` and `chat` and takes the pid,
@@ -230,6 +256,8 @@ pub struct VisibilityRequest {
     pub focused: bool,
     pub active_host_id: String,
     pub has_pr_pane: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shown_host_ids: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -258,7 +286,7 @@ pub(crate) mod tests {
     use crate::test_util::round_trip;
     use serde_json::json;
 
-    pub(crate) const ENTRY_JSON: &str = r#"{"hostId":"a1b2c3d4","sessionId":"0b341f64-fa57-447d-9714-69ffdcf01e2d","provider":"Claude","name":"p2-protocol","modelChip":"Opus 5.5","effort":"high","state":"Working","stateSinceMs":1766048400000,"subagents":2,"group":"SessionDeck","groupOrder":1,"sortPriority":1,"cwd":"C:\\Data\\Repos\\.worktrees\\SessionDeck\\p2-protocol","hostExited":false,"mobileReady":false,"readAtMs":1766048300000,"kind":"chat","chatReady":true,"port":53111,"token":"0f1e2d3c4b5a69788796a5b4c3d2e1f0","protocol":2,"chatRevision":11,"pid":31544,"version":"2.1.330","rawStatus":"busy","contextPct":37,"contextTokens":74000,"contextWindow":200000,"lastTool":"Bash","apiError":false,"errorText":"","subagentsTotal":5,"backgroundTasks":1,"backgroundWork":1,"backgroundShells":0,"isBackgroundAgent":false,"isUnread":true,"updatePending":false,"installedVersion":"2.1.330","hostBehind":false,"envBehind":false,"canRestart":true,"profile":"","transcriptPath":"C:\\Users\\Jeremy\\.claude\\projects\\D--Data-Repos\\0b341f64.jsonl","title":"Implement sd-protocol","rowTooltip":"Working · Bash","stateUpdatedAtMs":1766048401234,"stateTooltip":"Working","modelTooltip":"Claude Code · claude-opus-5-5 · high effort","subagentTooltip":"2 subagents working · 5 this session","hostPid":30100,"childPid":31544}"#;
+    pub(crate) const ENTRY_JSON: &str = r#"{"hostId":"a1b2c3d4","sessionId":"0b341f64-fa57-447d-9714-69ffdcf01e2d","provider":"Claude","name":"p2-protocol","modelChip":"Opus 5.5","effort":"high","state":"Working","stateSinceMs":1766048400000,"subagents":2,"group":"SessionDeck","groupOrder":1,"sortPriority":1,"cwd":"C:\\Data\\Repos\\.worktrees\\SessionDeck\\p2-protocol","hostExited":false,"mobileReady":false,"readAtMs":1766048300000,"kind":"chat","chatReady":true,"port":53111,"token":"0f1e2d3c4b5a69788796a5b4c3d2e1f0","protocol":2,"chatRevision":11,"pid":31544,"version":"2.1.330","rawStatus":"busy","contextPct":37,"contextTokens":74000,"contextWindow":200000,"lastTool":"Bash","apiError":false,"errorText":"","subagentsTotal":5,"backgroundTasks":1,"backgroundWork":1,"backgroundShells":0,"isBackgroundAgent":false,"isUnread":true,"updatePending":false,"installedVersion":"2.1.330","hostBehind":false,"envBehind":false,"canRestart":true,"profile":"","transcriptPath":"C:\\Users\\Jeremy\\.claude\\projects\\D--Data-Repos\\0b341f64.jsonl","title":"Implement sd-protocol","rowTooltip":"Working · Bash","stateUpdatedAtMs":1766048401234,"stateTooltip":"Working","modelTooltip":"Claude Code · claude-opus-5-5 · high effort","subagentTooltip":"2 subagents working · 5 this session","hostPid":30100,"childPid":31544,"hibernated":false}"#;
 
     #[test]
     fn desktop_session_entry_round_trip() {
@@ -322,9 +350,14 @@ pub(crate) mod tests {
         );
         assert_eq!(serde_json::to_value(ReadRequest { session_id: "s".into() }).unwrap(), json!({"sessionId":"s"}));
         assert_eq!(
-            serde_json::to_value(VisibilityRequest { visible: true, focused: false, active_host_id: "h1".into(), has_pr_pane: true })
+            serde_json::to_value(VisibilityRequest { visible: true, focused: false, active_host_id: "h1".into(), has_pr_pane: true, shown_host_ids: Vec::new() })
                 .unwrap(),
             json!({"visible":true,"focused":false,"activeHostId":"h1","hasPrPane":true})
+        );
+        assert_eq!(
+            serde_json::to_value(VisibilityRequest { visible: true, focused: true, active_host_id: "h1".into(), has_pr_pane: false, shown_host_ids: vec!["h1".into(), "h2".into()] })
+                .unwrap(),
+            json!({"visible":true,"focused":true,"activeHostId":"h1","hasPrPane":false,"shownHostIds":["h1","h2"]})
         );
         assert_eq!(serde_json::to_value(FocusExternalRequest { session_id: "s".into() }).unwrap(), json!({"sessionId":"s"}));
         assert_eq!(serde_json::to_value(OpenLinkRequest { uri: "file:///C:/x.png".into() }).unwrap(), json!({"uri":"file:///C:/x.png"}));
@@ -355,5 +388,12 @@ pub(crate) mod tests {
         assert!(fe.focused);
         let e: ErrorResponse = round_trip(r#"{"error":"provider is required"}"#);
         assert_eq!(e.error, "provider is required");
+        let w: WakeRequest = round_trip(r#"{"prompt":"continue"}"#);
+        assert_eq!(w.prompt, "continue");
+        assert_eq!(serde_json::to_value(WakeRequest::default()).unwrap(), json!({}));
+        let hi: HibernateIdleResponse = round_trip(r#"{"count":12}"#);
+        assert_eq!(hi.count, 12);
+        let tr: HibernatedTranscript = round_trip(r#"{"session":"s1","title":"T","lines":["{\"type\":\"user\"}"]}"#);
+        assert_eq!((tr.session.as_str(), tr.title.as_str(), tr.lines.len()), ("s1", "T", 1));
     }
 }

@@ -5,11 +5,11 @@ use std::time::Duration;
 use reqwest::{Method, StatusCode};
 use sd_protocol::{
     AdoptRequest, Board, DeckLayout, DesktopSnapshot, DesktopStartRequest, DeviceInfo, DevicesEnvelope, ErrorResponse,
-    FirewallRequest, FirewallResult,
-    FocusExternalRequest, FocusExternalResponse, GroupsEnvelope, HostLaunchResult, HostRestartResult, McpAuthRequest,
-    McpMutateRequest, McpSnapshot, OpenLinkRequest, OpenLinkResult, PairCodeResponse, PrBoardResponse, ProfilesResult,
-    ReadAllResponse, ReadRequest, SessionGroup, Settings, SettingsPatch, SwarmBoardSnapshot, SwarmMemberTranscript,
-    ToggleSectionRequest, ToggleSeriesRequest, VisibilityRequest,
+    FirewallRequest, FirewallResult, FocusExternalRequest, FocusExternalResponse, GroupsEnvelope, HibernateIdleResponse,
+    HibernatedTranscript, HostLaunchResult, HostRestartResult, McpAuthRequest, McpMutateRequest, McpSnapshot, OpenLinkRequest,
+    OpenLinkResult, PairCodeResponse, PrBoardResponse, ProfilesResult, ReadAllResponse, ReadRequest, SessionGroup, Settings,
+    SettingsPatch, SwarmBoardSnapshot, SwarmMemberTranscript, ToggleSectionRequest, ToggleSeriesRequest, VisibilityRequest,
+    WakeRequest,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -58,6 +58,38 @@ impl DaemonClient {
 
     pub async fn restart_session(&self, host_id: &str) -> Result<HostRestartResult> {
         self.json(Method::POST, &["desktop", "sessions", host_id, "restart"], &[], NO_BODY, Some(RESTART_TIMEOUT)).await
+    }
+
+    pub async fn hibernate_session(&self, host_id: &str) -> Result<()> {
+        self.send(Method::POST, &["desktop", "sessions", host_id, "hibernate"], &[], NO_BODY, Some(RESTART_TIMEOUT))
+            .await
+            .map(drop)
+    }
+
+    pub async fn wake_session(&self, host_id: &str, prompt: &str) -> Result<HostRestartResult> {
+        let body = WakeRequest { prompt: prompt.to_owned() };
+        self.json(Method::POST, &["desktop", "sessions", host_id, "wake"], &[], Some(&body), Some(RESTART_TIMEOUT)).await
+    }
+
+    pub async fn hibernate_idle(&self) -> Result<HibernateIdleResponse> {
+        self.json(Method::POST, &["desktop", "sessions", "hibernate-idle"], &[], NO_BODY, Some(Duration::from_secs(180))).await
+    }
+
+    pub async fn rename_hibernated_session(&self, host_id: &str, name: &str) -> Result<String> {
+        #[derive(serde::Serialize)]
+        struct Body<'a> {
+            name: &'a str,
+        }
+        #[derive(serde::Deserialize)]
+        struct Resp {
+            name: String,
+        }
+        let r: Resp = self.json(Method::POST, &["desktop", "sessions", host_id, "rename"], &[], Some(&Body { name }), None).await?;
+        Ok(r.name)
+    }
+
+    pub async fn hibernated_transcript(&self, host_id: &str) -> Result<HibernatedTranscript> {
+        self.json(Method::GET, &["desktop", "sessions", host_id, "transcript"], &[], NO_BODY, None).await
     }
 
     pub async fn end_session(&self, host_id: &str) -> Result<()> {

@@ -21,12 +21,12 @@ pub fn pair(
     claimed: &mut HashSet<usize>,
 ) -> Vec<(HostRecord, SessionInfo)> {
     let mut ordered: Vec<&HostRecord> = hosts.iter().collect();
-    ordered.sort_by(|a, b| a.has_exited().cmp(&b.has_exited()).then(b.started_at.cmp(&a.started_at)));
+    ordered.sort_by(|a, b| (a.has_exited(), a.hibernated).cmp(&(b.has_exited(), b.hibernated)).then(b.started_at.cmp(&a.started_at)));
 
     // First what is certain: the session with the host's id that runs under the host.
     let mut own: HashMap<usize, usize> = HashMap::new();
     for (hi, h) in ordered.iter().enumerate() {
-        if h.session_id.is_empty() {
+        if h.hibernated || h.session_id.is_empty() {
             continue;
         }
         let mine = live.iter().enumerate().position(|(i, s)| {
@@ -40,6 +40,10 @@ pub fn pair(
 
     let mut pairs = Vec::with_capacity(ordered.len());
     for (hi, h) in ordered.iter().enumerate() {
+        if h.hibernated {
+            pairs.push(((*h).clone(), placeholder(h)));
+            continue;
+        }
         if let Some(&i) = own.get(&hi) {
             pairs.push(((*h).clone(), live[i].clone()));
             continue;
@@ -80,13 +84,26 @@ pub fn can_descend(s: &SessionInfo, h: &HostRecord) -> bool {
 pub(crate) fn placeholder(h: &HostRecord) -> SessionInfo {
     SessionInfo {
         provider: provider_of(&h.provider),
-        pid: h.child_pid,
+        pid: if h.hibernated { 0 } else { h.child_pid },
         session_id: h.session_id.clone(),
         cwd: h.cwd.clone(),
-        status: if h.has_exited() { "exited".into() } else { String::new() },
+        title: if h.hibernated { h.title.clone() } else { String::new() },
+        model: if h.hibernated { h.model.clone() } else { String::new() },
+        effort: if h.hibernated { h.effort.clone() } else { String::new() },
+        transcript_path: if h.hibernated { h.transcript_path.clone() } else { String::new() },
+        context_tokens: if h.hibernated { h.context_tokens } else { 0 },
+        context_window: if h.hibernated { h.context_window } else { 0 },
+        status: if h.hibernated {
+            "hibernated".into()
+        } else if h.has_exited() {
+            "exited".into()
+        } else {
+            String::new()
+        },
         kind: "interactive".into(),
         started_at: Some(h.started_at),
-        updated_at: Some(h.started_at),
+        updated_at: h.status_at.or(Some(h.started_at)),
+        status_updated_at: if h.hibernated { h.status_at.or(Some(h.started_at)) } else { None },
         ..Default::default()
     }
 }

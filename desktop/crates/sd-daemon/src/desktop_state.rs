@@ -180,13 +180,16 @@ fn stamp(path: &Path) -> Stamp {
 struct Succession {
     grouped_as: String,
     last_changed: Option<DateTime<Utc>>,
-    sort_priority: i32,
+    sort_priority: Option<i32>,
 }
 
 struct Inner {
     settings: Settings,
     rows: Vec<SessionRow>,
     successors: HashMap<String, Succession>,
+    /// Timestamps of recent hibernation wakes by new host id (resets the 24h idle-hibernation
+    /// clock independently of `state_since`, preserving exact read/unread status).
+    woken_at: HashMap<String, DateTime<Utc>>,
     phone_ends_done: HashSet<String>,
     chat_sessions: Vec<(String, String)>,
     external: Vec<SessionInfo>,
@@ -335,6 +338,7 @@ impl DesktopState {
                 settings,
                 rows: Vec::new(),
                 successors: HashMap::new(),
+                woken_at: HashMap::new(),
                 phone_ends_done: HashSet::new(),
                 chat_sessions: Vec::new(),
                 external: Vec::new(),
@@ -618,7 +622,7 @@ impl DesktopState {
                 let key = host.id.to_ascii_lowercase();
                 let mut row = SessionRow::with_env(host, info, self.env.clone());
                 if let Some(from) = inner.successors.remove(&key) {
-                    row.inherit(&from.grouped_as, from.last_changed, Some(from.sort_priority));
+                    row.inherit(&from.grouped_as, from.last_changed, from.sort_priority);
                 } else if let Some(f) = &settled_at
                     && !row.live_session_id().is_empty()
                 {
@@ -628,6 +632,7 @@ impl DesktopState {
                 inner.rows.push(row);
             }
             inner.rows.retain(|r| seen.contains(&r.id().to_ascii_lowercase()));
+            inner.woken_at.retain(|id, _| seen.contains(id) || inner.successors.contains_key(id));
             inner.external = external;
             inner.inside_deck = inside_deck;
             inner.unowned = scan.unowned;
@@ -668,14 +673,20 @@ impl DesktopState {
                     continue;
                 }
                 restorable.push(info.clone());
-                settled.push(if matches!(row.state(), SessionState::Completed | SessionState::Idle) { row.last_changed() } else { None });
+                settled.push(
+                    if matches!(row.state(), SessionState::Completed | SessionState::Idle | SessionState::Hibernated) {
+                        row.last_changed()
+                    } else {
+                        None
+                    },
+                );
                 profile_of.push(h.profile.clone());
                 kind_of.push(h.kind.clone());
             }
             chats_now = inner
                 .rows
                 .iter()
-                .filter(|r| r.host().is_chat() && !r.host().has_exited())
+                .filter(|r| r.host().is_chat() && !r.host().has_exited() && !r.host().hibernated)
                 .map(|r| (r.id().to_string(), r.live_session_id().to_string()))
                 .collect();
             chats_before = std::mem::replace(&mut inner.chat_sessions, chats_now.clone());
@@ -779,10 +790,25 @@ impl DesktopState {
         let Some(row) = g.rows.iter().find(|r| same_id(r.id(), old_host_id)) else {
             return false;
         };
-        let succession =
-            Succession { grouped_as: row.grouped_as.clone(), last_changed: row.last_changed(), sort_priority: row.sort_priority() };
-        g.successors.insert(new_host_id.to_ascii_lowercase(), succession);
+        let waking = row.state() == SessionState::Hibernated;
+        // Keep `last_changed` so waking a previously-read session never falsely marks it Unread,
+        // drop the Hibernated sort band, and track `woken_at` separately so upkeep gives it a
+        // fresh idle-hibernation window.
+        let succession = Succession {
+            grouped_as: row.grouped_as.clone(),
+            last_changed: row.last_changed(),
+            sort_priority: if waking { None } else { Some(row.sort_priority()) },
+        };
+        let key = new_host_id.to_ascii_lowercase();
+        g.successors.insert(key.clone(), succession);
+        if waking {
+            g.woken_at.insert(key, (self.hooks.utc_now)());
+        }
         true
+    }
+
+    pub fn woken_at(&self, host_id: &str) -> Option<DateTime<Utc>> {
+        lock(&self.gate).woken_at.get(&host_id.to_ascii_lowercase()).copied()
     }
 
     /// A deck host's record, its scanned session, and the conversation it runs now (which follows
@@ -874,6 +900,35 @@ impl DesktopState {
     }
 
     // ---------------- read ledger ----------------
+
+    /// Records that a live tab was viewed in the focused desktop window, advancing `read_at` at most
+    /// once per 15 minutes so browsing tabs resets their idle-hibernation clock without thrashing disk.
+    pub fn touch_viewed(&self, host_id: &str, now_utc: Option<DateTime<Utc>>) -> bool {
+        if host_id.is_empty() {
+            return false;
+        }
+        let now = now_utc.unwrap_or_else(|| (self.hooks.utc_now)());
+        const THROTTLE_MS: i64 = 15 * 60 * 1000;
+        let session_id = {
+            let g = lock(&self.gate);
+            let Some(row) = g.rows.iter().find(|r| same_id(r.id(), host_id)) else {
+                return false;
+            };
+            if row.host().hibernated || row.host().has_exited() {
+                return false;
+            }
+            let sid = row.live_session_id().to_string();
+            if sid.is_empty() {
+                return false;
+            }
+            let prev = g.settings.read_at.as_ref().and_then(|m| get_ci(m, &sid)).copied().unwrap_or(0);
+            if ms(now) - prev < THROTTLE_MS {
+                return false;
+            }
+            sid
+        };
+        self.mark_read(&session_id, Some(now))
+    }
 
     /// The session is being looked at now. Returns whether its mark moved forward.
     pub fn mark_read(&self, session_id: &str, now_utc: Option<DateTime<Utc>>) -> bool {
@@ -1274,6 +1329,7 @@ pub fn desktop_entry(r: &SessionRow, read_at_ms: i64) -> DesktopSessionEntry {
         subagent_tooltip: r.subagent_tooltip(),
         host_pid: host.host_pid as i32,
         child_pid: host.child_pid as i32,
+        hibernated: host.hibernated,
     }
 }
 
@@ -2392,5 +2448,44 @@ mod tests {
         let stopped = rig.scans.load(Ordering::SeqCst);
         std::thread::sleep(StdDuration::from_millis(200));
         assert_eq!(stopped, rig.scans.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn waking_a_hibernated_successor_resets_idle_clock_and_leaves_the_hibernated_sort_band() {
+        let rig = Rig::new();
+        let read_ms = at(-47 * 60).timestamp_millis();
+        let svc = rig.service(Some(&format!("{{\"ReadAt\":{{\"s1\":{read_ms}}}}}")));
+        let stale = at(-48 * 60);
+        let mut parked = host_with("h-old", "s1", "hibernated", 4, stale);
+        parked.kind = "chat".into();
+        parked.started_at = stale;
+        parked.hibernated = true;
+        parked.hibernated_at = Some(at(-24 * 60));
+        let mut parked_info = info("s1", "hibernated", "parked");
+        parked_info.status_updated_at = Some(stale);
+        parked_info.updated_at = Some(stale);
+        rig.live(vec![(parked, Some(parked_info))]);
+        svc.rebuild(true);
+        let before = entry(&svc, "h-old");
+        assert_eq!(before.state, "Hibernated");
+        assert_eq!(before.sort_priority, 6);
+        assert!(!before.is_unread, "previously-read hibernated session starts read");
+
+        assert!(svc.register_successor("h-old", "h-awake"));
+        let mut live = host_with("h-awake", "s1", "idle", 4, at(30));
+        live.kind = "chat".into();
+        live.last_event.clear();
+        live.started_at = at(30);
+        let mut live_info = info("s1", "idle", "awake");
+        live_info.status_updated_at = Some(at(30));
+        rig.live(vec![(live, Some(live_info))]);
+        svc.rebuild(true);
+        let after = entry(&svc, "h-awake");
+        assert_ne!(after.sort_priority, 6, "woken live host must not stay pinned in Hibernated sort band");
+        assert!(!after.is_unread, "waking a previously-read session without a prompt must not mark it Unread");
+        assert!(
+            svc.woken_at("h-awake").is_some_and(|w| w >= at(29)),
+            "waking records woken_at=now so upkeep does not re-hibernate within 60s"
+        );
     }
 }
